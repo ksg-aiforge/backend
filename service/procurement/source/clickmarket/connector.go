@@ -136,7 +136,7 @@ func (c *Connector) summary(record requestRecord) entities.ProcurementSummary {
 		status = entities.ProcurementStatusOpen
 	case "review", "closed", "cancelled", "canceled", "completed", "archived":
 		status = entities.ProcurementStatusClosed
-	case "checkout":
+	case "checkout", "auction":
 		if deadline != nil && !deadline.After(time.Now()) {
 			status = entities.ProcurementStatusClosed
 		}

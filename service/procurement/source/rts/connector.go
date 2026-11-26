@@ -3,10 +3,12 @@ package rts
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/net/html"
 
@@ -15,10 +17,11 @@ import (
 )
 
 const (
-	ID         = "rts"
-	DefaultURL = "https://www.b2b-center.ru"
-	channel    = "b2b-center"
-	cardClass  = "card-item"
+	ID          = "rts"
+	DefaultURL  = "https://www.b2b-center.ru"
+	channel     = "b2b-center"
+	cardClass   = "card-item"
+	listTimeout = 90 * time.Second
 )
 
 type Connector struct {
@@ -39,6 +42,10 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	if err != nil {
 		return source.ListPage{}, err
 	}
+	// Leave time to store the page before the poll lease expires.
+	ctx, cancel := context.WithTimeout(ctx, listTimeout)
+	defer cancel()
+
 	address := c.endpoint.JoinPath("search/etps/rts-tender")
 	address.Path += "/"
 	address.RawQuery = url.Values{"page": {strconv.Itoa(page)}}.Encode()
@@ -70,10 +77,43 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	if err != nil {
 		return result, err
 	}
+	confirmed, err := c.confirmStatuses(ctx, result.Observations)
+	if err != nil {
+		result.Observations = nil
+		return result, err
+	}
 
 	result.SetPageBoundary(query, page, last)
+	result.Observations = confirmed
 
 	return result, nil
+}
+
+func (c *Connector) confirmStatuses(
+	ctx context.Context, records []entities.ProcurementSummary,
+) ([]entities.ProcurementSummary, error) {
+
+	confirmed := make([]entities.ProcurementSummary, 0, len(records))
+	for _, record := range records {
+		if record.Status == entities.ProcurementStatusUnknown && record.CardURL != "" {
+			card, err := c.Card(ctx, source.CardQuery{Key: record.Key, CardURL: record.CardURL, Summary: record})
+			if err != nil {
+				var response *source.HTTPError
+				if errors.As(err, &response) &&
+					(response.Status == http.StatusNotFound || response.Status == http.StatusGone) {
+
+					continue
+				}
+				return nil, fmt.Errorf("confirming RTS procurement %s status: %w", record.Number, err)
+			}
+			record.Status = card.Record.Status
+			record.OriginalStatus = card.Record.OriginalStatus
+		}
+		if record.Status != entities.ProcurementStatusUnknown {
+			confirmed = append(confirmed, record)
+		}
+	}
+	return confirmed, nil
 }
 
 func endOfResults(root *html.Node, page, cards int) (bool, error) {

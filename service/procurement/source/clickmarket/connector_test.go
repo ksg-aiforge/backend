@@ -61,7 +61,7 @@ func TestReviewIsClosedForSubmissions(t *testing.T) {
 	require.Equal(t, "review", record.OriginalStatus)
 }
 
-func TestCheckoutStatusUsesSubmissionDeadline(t *testing.T) {
+func TestPostSubmissionStatusUsesSubmissionDeadline(t *testing.T) {
 	endpoint, err := url.Parse(DefaultURL)
 	require.NoError(t, err)
 	connector := New(http.DefaultClient, endpoint)
@@ -86,11 +86,13 @@ func TestCheckoutStatusUsesSubmissionDeadline(t *testing.T) {
 			want: entities.ProcurementStatusUnknown,
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			record := connector.summary(requestRecord{Status: "checkout", Deadline: tt.deadline})
-			require.Equal(t, tt.want, record.Status)
-			require.Equal(t, "checkout", record.OriginalStatus)
-		})
+	for _, status := range []string{"checkout", "auction"} {
+		for _, tt := range tests {
+			t.Run(status+"/"+tt.name, func(t *testing.T) {
+				record := connector.summary(requestRecord{Status: status, Deadline: tt.deadline})
+				require.Equal(t, tt.want, record.Status)
+				require.Equal(t, status, record.OriginalStatus)
+			})
+		}
 	}
 }

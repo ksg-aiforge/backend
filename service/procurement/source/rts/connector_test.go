@@ -13,7 +13,8 @@ import (
 )
 
 func TestRTSOriginalIdentity(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := http.NewServeMux()
+	handler.HandleFunc("GET /search/etps/rts-tender/", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(
 			[]byte(`<input name="Page" value="1"><input name="PageSize" value="20"><input name="AllCount" value="1">
 			<div class="card-item">
@@ -24,7 +25,17 @@ func TestRTSOriginalIdentity(t *testing.T) {
 			<a class="card-item__button" href="/search/number/l15463332-3-9-1/">Details</a>
 		</div>`),
 		)
-	}))
+	})
+	handler.HandleFunc("GET /search/number/l15463332-3-9-1/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<div class="card-item">
+			<a href="https://market-lk.rts-tender.ru/Handler.ashx?Id=10914444">Original</a>
+			<div data-annotation="PurchaseName">Test procurement</div>
+			<div class="card-item__properties-cell">
+				<div class="card-item__properties-name">Статус</div>
+				<div class="card-item__properties-desc">Прием заявок</div>
+			</div></div>`))
+	})
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	endpoint, err := url.Parse(server.URL)
 	require.NoError(t, err)
@@ -39,7 +50,8 @@ func TestRTSOriginalIdentity(t *testing.T) {
 	require.Equal(t, "https://market-lk.rts-tender.ru/Handler.ashx?Id=10914444", got.URL)
 	require.Equal(t, server.URL+"/search/number/l15463332-3-9-1/", got.CardURL)
 	require.NotNil(t, got.Deadline)
-	require.Equal(t, entities.ProcurementStatusUnknown, got.Status)
+	require.Equal(t, entities.ProcurementStatusOpen, got.Status)
+	require.Equal(t, "Прием заявок", got.OriginalStatus)
 }
 
 func TestCardRecognizesOpenForSubmissions(t *testing.T) {
@@ -77,4 +89,54 @@ func TestTruncatedListCannotCompletePoll(t *testing.T) {
 	result, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
 	require.Error(t, err)
 	require.False(t, result.End)
+}
+
+func TestListPublishesOnlyConfirmedStatuses(t *testing.T) {
+	tests := []struct {
+		name       string
+		httpStatus int
+		wantError  bool
+	}{
+		{name: "missing_status", httpStatus: http.StatusOK},
+		{name: "removed_card", httpStatus: http.StatusGone},
+		{name: "temporary_failure", httpStatus: http.StatusServiceUnavailable, wantError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := http.NewServeMux()
+			handler.HandleFunc("GET /search/etps/rts-tender/", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`
+					<input name="Page" value="1"><input name="PageSize" value="1"><input name="AllCount" value="2">
+					<div class="card-item">
+					<a href="https://market-lk.rts-tender.ru/Handler.ashx?Id=10917953">Original</a>
+					<div data-annotation="PurchaseName">Test procurement</div>
+					<a href="/search/number/l15466928-3-9-1/">Details</a>
+					</div>`))
+			})
+			handler.HandleFunc("GET /search/number/l15466928-3-9-1/", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.httpStatus)
+				_, _ = w.Write([]byte(`<div class="card-item">
+					<a href="https://market-lk.rts-tender.ru/Handler.ashx?Id=10917953">Original</a>
+					<div data-annotation="PurchaseName">Test procurement</div></div>`))
+			})
+			server := httptest.NewServer(handler)
+			t.Cleanup(server.Close)
+			endpoint, err := url.Parse(server.URL)
+			require.NoError(t, err)
+
+			page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
+			require.NotEmpty(t, page.Raw)
+			require.Empty(t, page.Observations)
+			require.False(t, page.End)
+			if tt.wantError {
+				var statusErr *source.HTTPError
+				require.ErrorAs(t, err, &statusErr)
+				require.Equal(t, tt.httpStatus, statusErr.Status)
+				require.Empty(t, page.NextCursor)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "2", page.NextCursor)
+		})
+	}
 }
