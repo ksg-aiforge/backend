@@ -29,7 +29,7 @@ Helm откатывает образ и ссылку на конфигураци
 
 ## Ручной импорт каталога Softline
 
-После успешного `deploy_selectel` задание `catalog_import_template` публикует
+После успешного Helm upgrade то же задание `deploy_selectel` публикует
 в `ai-forge` шаблон `CronJob/ai-forge-catalog-import` с `suspend: true`. По
 расписанию импорт не запускается. Образ закреплён по digest, конфигурация —
 по имени неизменяемого ConfigMap. При обновлении шаблона уже созданный Job

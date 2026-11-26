@@ -127,36 +127,41 @@ wait_job() {
 
 [[ ${NAMESPACE:-} == ai-forge ]] || die 'Catalog Jobs require namespace ai-forge'
 
-operation=${1:-}
-case $operation in
-  publish-template)
-    publish_import_template
-    exit
-    ;;
-  status)
-    [[ ${CI_JOB_ID:-} =~ ^[0-9]+$ ]] || die 'Missing CI job ID'
-    name=ai-forge-catalog-status-$CI_JOB_ID deadline=300 ttl=300
-    args=()
-    ;;
-  feed)
-    name=ai-forge-catalog-feed deadline=1800 ttl=300
-    args=()
-    if [[ ${CATALOG_FEED_PUBLISH_LATEST:-false} == true ]]; then
-      args+=(--publish-latest)
-    fi
-    ;;
-  logs)
-    job=$(kube get job "$import_job" -o json)
-    jq '{active: .status.active, succeeded: .status.succeeded, failed: .status.failed,
-      conditions: [.status.conditions[]? | {type, status, reason, lastTransitionTime}]}' <<< "$job"
-    logs_for_uid "$(job_uid <<< "$job")"
-    exit
-    ;;
-  *) die 'Usage: catalog_job.sh publish-template|status|feed|logs';;
-esac
+catalog_job() {
+  local operation=${1:-} name deadline ttl job uid manifest
+  local -a args=()
+  case $operation in
+    publish-template)
+      publish_import_template
+      return
+      ;;
+    status)
+      [[ ${CI_JOB_ID:-} =~ ^[0-9]+$ ]] || die 'Missing CI job ID'
+      name=ai-forge-catalog-status-$CI_JOB_ID deadline=300 ttl=300
+      ;;
+    feed)
+      name=ai-forge-catalog-feed deadline=1800 ttl=300
+      if [[ ${CATALOG_FEED_PUBLISH_LATEST:-false} == true ]]; then
+        args+=(--publish-latest)
+      fi
+      ;;
+    logs)
+      job=$(kube get job "$import_job" -o json)
+      jq '{active: .status.active, succeeded: .status.succeeded, failed: .status.failed,
+        conditions: [.status.conditions[]? | {type, status, reason, lastTransitionTime}]}' <<< "$job"
+      logs_for_uid "$(job_uid <<< "$job")"
+      return
+      ;;
+    *) die 'Usage: catalog_job.sh publish-template|status|feed|logs';;
+  esac
 
-manifest=$(render_job "$operation" "$name" "$deadline" "$ttl" "${args[@]}")
-job=$(kube create -f - -o json <<< "$manifest")
-uid=$(job_uid <<< "$job")
-printf 'Created Job %s (UID %s)\n' "$name" "$uid"
-wait_job "$name" "$uid" "$((deadline + 30))"
+  manifest=$(render_job "$operation" "$name" "$deadline" "$ttl" "${args[@]}")
+  job=$(kube create -f - -o json <<< "$manifest")
+  uid=$(job_uid <<< "$job")
+  printf 'Created Job %s (UID %s)\n' "$name" "$uid"
+  wait_job "$name" "$uid" "$((deadline + 30))"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  catalog_job "$@"
+fi

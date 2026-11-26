@@ -83,7 +83,7 @@ deploy_selectel:
     - selectel
   needs:
     - job: build_selectel
-      artifacts: false
+      artifacts: true
     - job: config_selectel
       artifacts: true
   resource_group: ai-forge-agent
@@ -112,6 +112,9 @@ deploy_selectel:
         --set-string "image.tag=$DOCKER_TAG" \
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
+      # Reuse the Kubernetes access of this deployment shell.
+      source scripts/deploy/catalog_job.sh
+      publish_import_template
 
 # The agent deployment applies migrations before any catalog command opens the database.
 .catalog_job:
@@ -119,6 +122,11 @@ deploy_selectel:
   stage: deploy
   tags:
     - selectel
+  environment:
+    name: ai-forge
+    action: access
+  before_script:
+    - source scripts/deploy/catalog_job.sh
   needs:
     - job: build_selectel
       artifacts: true
@@ -129,28 +137,20 @@ deploy_selectel:
   when: manual
   allow_failure: true
 
-catalog_import_template:
-  extends: .catalog_job
-  resource_group: ai-forge-catalog
-  when: on_success
-  allow_failure: false
-  script:
-    - bash scripts/deploy/catalog_job.sh publish-template
-
 catalog_status:
   extends: .catalog_job
   timeout: 7m
   script:
-    - bash scripts/deploy/catalog_job.sh status
+    - catalog_job status
 
 catalog_feed:
   extends: .catalog_job
   timeout: 32m
   script:
-    - bash scripts/deploy/catalog_job.sh feed
+    - catalog_job feed
 
 catalog_logs:
   extends: .catalog_job
   needs: []
   script:
-    - bash scripts/deploy/catalog_job.sh logs
+    - catalog_job logs

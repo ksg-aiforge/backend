@@ -123,4 +123,19 @@ grep -Fq '"--publish-latest"' "$fixture/manifest"
 output=$(LOG_MODE=missing run status)
 grep -Fq 'Complete' <<< "$output"
 run logs | grep -Fq 'catalog report'
+
+mv "$fixture/kubectl" "$fixture/connected-kubectl"
+printf '#!/bin/sh\nprintf "no Kubernetes connection in child shell\\n" >&2\nexit 1\n' > "$fixture/kubectl"
+chmod +x "$fixture/kubectl"
+if run publish-template; then exit 1; fi
+(
+  cd -- "$fixture"
+  kubectl() { "$fixture/connected-kubectl" "$@"; }
+  source "$script"
+  publish_import_template
+  catalog_job status
+  catalog_job feed
+  catalog_job logs
+)
+
 printf '%s\n' 'Catalog Job delivery tests passed'
