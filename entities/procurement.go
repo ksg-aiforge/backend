@@ -50,17 +50,20 @@ type ProcurementLot struct {
 }
 
 type ProcurementSummary struct {
-	Key            ProcurementKey    `json:"key"`
-	Number         string            `json:"number"`
-	URL            string            `json:"url,omitempty"`
-	Channel        string            `json:"channel,omitempty"`
-	CardURL        string            `json:"cardUrl,omitempty"`
-	Title          string            `json:"title,omitempty"`
-	Status         ProcurementStatus `json:"status"`
-	OriginalStatus string            `json:"originalStatus,omitempty"`
-	PublishedAt    *time.Time        `json:"publishedAt,omitempty"`
-	UpdatedAt      *time.Time        `json:"updatedAt,omitempty"`
-	Deadline       *time.Time        `json:"deadline,omitempty"`
+	Key                 ProcurementKey    `json:"key"`
+	Number              string            `json:"number"`
+	URL                 string            `json:"url,omitempty"`
+	Channel             string            `json:"channel,omitempty"`
+	CardURL             string            `json:"cardUrl,omitempty"`
+	Title               string            `json:"title,omitempty"`
+	Status              ProcurementStatus `json:"status"`
+	OriginalStatus      string            `json:"originalStatus,omitempty"`
+	PublishedAt         *time.Time        `json:"publishedAt,omitempty"`
+	UpdatedAt           *time.Time        `json:"updatedAt,omitempty"`
+	InitialPrice        *string           `json:"initialPrice,omitempty"`
+	SmallBusinessesOnly *bool             `json:"smallBusinessesOnly,omitempty"`
+	CustomerName        string            `json:"customerName,omitempty"`
+	Deadline            *time.Time        `json:"deadline,omitempty"`
 }
 
 type ProcurementCard struct {

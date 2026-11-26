@@ -1,0 +1,53 @@
+package clickmarket
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
+)
+
+func TestClickCardAndAttachments(t *testing.T) {
+	handler := http.NewServeMux()
+	handler.HandleFunc("POST /search", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"id":"fixture-id","number":3724,"name":"Dr.Web","status":"OPEN"}]`))
+	})
+	handler.HandleFunc("GET /fixture-id", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"fixture-id","number":3724,"name":"Dr.Web","status":"OPEN",
+			"totalPriceWithNds":"17300.01","requirements":{"smallBusiness":true},"attachmentsCount":1,
+			"quoteRequestItemsCount":1}`))
+	})
+	handler.HandleFunc("GET /fixture-id/items", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"id":"item1","name":"License","quantity":"1.250","okpd2":{"code":"58.29.50.000"}}]`))
+	})
+	handler.HandleFunc("GET /fixture-id/attachments", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(
+			[]byte(`[{"id":"attachment1","originalName":"requirements.pdf","url":"https://example.org/spec"}]`),
+		)
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	connector := New(server.Client(), endpoint)
+	list, err := connector.List(t.Context(), source.ListQuery{Mode: entities.ProcurementPollBootstrap})
+	require.NoError(t, err)
+	require.True(t, list.End)
+	require.Len(t, list.Observations, 1)
+	require.Equal(t, "3724", list.Observations[0].Number)
+
+	card, err := connector.Card(t.Context(), source.CardQuery{Key: list.Observations[0].Key})
+	require.NoError(t, err)
+	require.Equal(t, "17300.01", *card.Record.Price)
+	require.True(t, *card.Record.SmallFirms)
+	require.Equal(t, "58.29.50.000", card.Record.Lots[0].Items[0].OKPD2)
+	require.Equal(t, "1.250", *card.Record.Lots[0].Items[0].Quantity)
+	require.Equal(t, "requirements.pdf", card.Record.Files[0].Name)
+	require.Len(t, card.Raw, 3)
+}

@@ -16,8 +16,9 @@ type Connector interface {
 }
 
 type Capabilities struct {
-	UpdatesKnownRecords bool
-	StableCursor        bool
+	UpdatesKnownRecords  bool
+	StableCursor         bool
+	UnorderedPublication bool
 }
 
 type ListQuery struct {
@@ -39,6 +40,7 @@ type CardQuery struct {
 	Key     entities.ProcurementKey
 	URL     string
 	CardURL string
+	Summary entities.ProcurementSummary
 }
 
 type RawResponse struct {

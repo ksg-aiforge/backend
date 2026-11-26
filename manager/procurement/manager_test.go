@@ -170,3 +170,18 @@ func TestPartialCardPreservesCurrentVersion(t *testing.T) {
 	require.True(t, fake.failed)
 	require.False(t, fake.saved)
 }
+
+func TestPublicationOnlySourceRechecksKnownByID(t *testing.T) {
+	now := time.Date(2026, 11, 26, 9, 10, 0, 0, time.UTC)
+	deadline := now.Add(20 * time.Hour)
+	published := now.Add(-3 * 24 * time.Hour)
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key:         entities.ProcurementKey{Source: "clickmarket", ExternalID: "old-item"},
+		Status:      entities.ProcurementStatusOpen,
+		PublishedAt: &published,
+		Deadline:    &deadline,
+	}}
+	setRefresh(&card, Settings{Connector: &sourceStub{}, RefreshInterval: time.Hour}, now)
+	require.NotNil(t, card.RefreshAt)
+	require.Equal(t, now.Add(time.Hour), *card.RefreshAt)
+}

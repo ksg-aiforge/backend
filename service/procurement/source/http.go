@@ -1,6 +1,7 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +12,10 @@ import (
 	"time"
 )
 
-var ErrBodyTooLarge = errors.New("response exceeds configured byte limit")
+var (
+	ErrBodyTooLarge             = errors.New("response exceeds configured byte limit")
+	ErrAttachmentURLUnavailable = errors.New("public attachment URL unavailable")
+)
 
 type HTTPError struct {
 	Status     int
@@ -53,7 +57,7 @@ func Download(
 	var result AttachmentResult
 	u, err := url.Parse(input.File.URL)
 	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
-		return result, errors.New("invalid public attachment URL")
+		return result, ErrAttachmentURLUnavailable
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -93,4 +97,45 @@ func Download(
 
 	result.Body = response.Body
 	return result, nil
+}
+
+type HTTPRequest struct {
+	Method  string
+	URL     *url.URL
+	Body    []byte
+	Headers http.Header
+}
+
+func Fetch(ctx context.Context, client *http.Client, input HTTPRequest) (RawResponse, http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, input.Method, input.URL.String(), bytes.NewReader(input.Body))
+	if err != nil {
+		return RawResponse{}, nil, errors.New("building marketplace request")
+	}
+	if len(input.Body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for key, values := range input.Headers {
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
+
+	response, err := client.Do(req)
+	if err != nil {
+		var requestError *url.Error
+		if errors.As(err, &requestError) {
+			err = requestError.Err
+		}
+
+		return RawResponse{}, nil, fmt.Errorf("requesting marketplace page: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	data, err := ReadBody(response.Body, 8<<20)
+	result := RawResponse{Data: data, MediaType: response.Header.Get("Content-Type")}
+	if response.StatusCode != http.StatusOK {
+		return result, response.Header, ResponseError(response)
+	}
+
+	return result, response.Header, err
 }

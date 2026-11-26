@@ -13,7 +13,7 @@ import (
 
 func (m *Manager) processCard(ctx context.Context, claim entities.ProcurementClaim, settings Settings) error {
 	result, sourceErr := settings.Connector.Card(ctx, source.CardQuery{
-		Key: claim.Key, URL: claim.URL, CardURL: claim.CardURL,
+		Key: claim.Key, URL: claim.URL, CardURL: claim.CardURL, Summary: claim.Summary,
 	})
 	raw, err := m.storeRaw(ctx, result.Raw)
 	if err != nil {
@@ -84,6 +84,9 @@ func (m *Manager) fail(
 				failure.RefreshCard = true
 			}
 		}
+	case errors.Is(cause, source.ErrAttachmentURLUnavailable):
+		failure.Reason = "attachment_url_unavailable"
+		failure.RetryAt = nil
 	case errors.Is(cause, source.ErrBodyTooLarge):
 		failure.Reason = "size_limit"
 		failure.RetryAt = nil

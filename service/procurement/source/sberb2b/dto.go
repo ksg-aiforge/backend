@@ -1,0 +1,42 @@
+package sberb2b
+
+import "encoding/json"
+
+type requestRecord struct {
+	ID           string        `json:"id"`
+	Number       json.Number   `json:"number"`
+	Name         string        `json:"name"`
+	PublicStatus string        `json:"public_request_status"`
+	Status       string        `json:"status"`
+	Published    string        `json:"published_at"`
+	Updated      string        `json:"updated_at"`
+	Deadline     string        `json:"send_kp_until_at"`
+	WithoutPrice bool          `json:"without_start_price"`
+	Condition    needCondition `json:"need_condition"`
+	Customer     struct {
+		Name string `json:"short_name"`
+		INN  string `json:"inn"`
+	} `json:"customer"`
+}
+
+type needCondition struct {
+	Price            *json.Number `json:"total_price"`
+	Comment          string       `json:"comment"`
+	Deliveries       string       `json:"builded_string_from_deliveries"`
+	Files            []needFile   `json:"attachments_files"`
+	InteractionFiles []needFile   `json:"interaction_files"`
+	Items            []needItem   `json:"condition_product_skus"`
+}
+
+type needFile struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+type needItem struct {
+	ID          string       `json:"id"`
+	Name        string       `json:"name"`
+	Count       *json.Number `json:"count"`
+	Description string       `json:"description"`
+}

@@ -132,6 +132,7 @@ func (s *Storage) loadClaim(ctx context.Context, claim *entities.ProcurementClai
 			return fmt.Errorf("decoding stored procurement summary: %w", err)
 		}
 		claim.URL, claim.CardURL = summary.URL, summary.CardURL
+		claim.Summary = summary
 
 		return nil
 	}

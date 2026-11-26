@@ -24,12 +24,12 @@ func (m *Manager) Poll(ctx context.Context, id string, mode entities.Procurement
 		return fmt.Errorf("starting %s procurement poll: %w", id, err)
 	}
 
-	err = m.readPages(ctx, settings, poll)
+	complete, err := m.readPages(ctx, settings, poll)
 
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	finishErr := m.store.FinishProcurementPoll(closeCtx, poll, err == nil)
+	finishErr := m.store.FinishProcurementPoll(closeCtx, poll, complete && err == nil)
 	if err = errors.Join(err, finishErr); err != nil {
 		return fmt.Errorf("polling %s: %w", id, err)
 	}
@@ -37,18 +37,23 @@ func (m *Manager) Poll(ctx context.Context, id string, mode entities.Procurement
 	return nil
 }
 
-func (m *Manager) readPages(ctx context.Context, settings Settings, poll entities.ProcurementPoll) error {
+func (m *Manager) readPages(
+	ctx context.Context, settings Settings, poll entities.ProcurementPoll,
+) (bool, error) {
+
+	capabilities := settings.Connector.Capabilities()
+	quick := capabilities.UnorderedPublication && poll.Mode == entities.ProcurementPollIncremental
 	query := source.ListQuery{Mode: poll.Mode, To: poll.StartedAt}
 	if poll.Mode == entities.ProcurementPollIncremental && poll.CompletedThrough != nil {
 		query.From = poll.CompletedThrough.Add(-settings.Overlap)
 	}
-	if settings.Connector.Capabilities().StableCursor {
+	if capabilities.StableCursor {
 		query.Cursor = poll.Cursor
 	}
 
-	for {
+	for pages := 1; ; pages++ {
 		if err := m.store.RenewProcurementPoll(ctx, poll); err != nil {
-			return err
+			return false, err
 		}
 		page, pageErr := settings.Connector.List(ctx, query)
 		if pageErr == nil && !page.End && (page.NextCursor == "" || page.NextCursor == query.Cursor) {
@@ -56,10 +61,13 @@ func (m *Manager) readPages(ctx context.Context, settings Settings, poll entitie
 		}
 
 		if err := m.savePage(ctx, poll, query.Cursor, page, pageErr); err != nil {
-			return err
+			return false, err
 		}
 		if pageErr != nil || page.End {
-			return pageErr
+			return page.End && pageErr == nil, pageErr
+		}
+		if quick && pages >= 3 {
+			return false, nil
 		}
 
 		query.Cursor = page.NextCursor

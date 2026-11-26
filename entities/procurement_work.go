@@ -39,6 +39,7 @@ type ProcurementClaim struct {
 	FileKey      string
 	URL          string
 	CardURL      string
+	Summary      ProcurementSummary
 	File         ProcurementFile
 	ETag         string
 	LastModified string
