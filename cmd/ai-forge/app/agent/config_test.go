@@ -34,3 +34,37 @@ func TestConfigRejectsInvalidSource(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeSharedNeuralProxyAndStageSettings(t *testing.T) {
+	var doc yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(`
+neuralProxy:
+  endpoint: shared-proxy.example.invalid:9090
+  callTimeout: 30s
+llmStages:
+  procurementQualification:
+    provider: openrouter
+    model: openai/gpt-oss-20b
+    reasoning: low
+    maxTokens: 2800
+    key: test-qualification-key
+  reportGeneration:
+    provider: anthropic
+    model: report-model
+    key: test-report-key
+procurement:
+  qualificationWorkers: 0
+`), &doc))
+
+	cfg, err := DecodeConfigNode(doc.Content[0])
+	require.NoError(t, err)
+	require.Equal(t, "shared-proxy.example.invalid:9090", cfg.NeuralProxy.Endpoint)
+	require.Equal(t, 30*time.Second, cfg.NeuralProxy.CallTimeout)
+	require.Equal(t, LLMStageConfig{
+		Provider: "openrouter", Model: "openai/gpt-oss-20b", Reasoning: "low", MaxTokens: 2800,
+		Key: "test-qualification-key",
+	}, cfg.LLMStages[qualificationLLMStage])
+	require.Equal(t, "anthropic", cfg.LLMStages["reportGeneration"].Provider)
+	require.Equal(t, "report-model", cfg.LLMStages["reportGeneration"].Model)
+	require.Equal(t, "test-report-key", cfg.LLMStages["reportGeneration"].Key)
+}

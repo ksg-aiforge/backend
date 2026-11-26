@@ -78,6 +78,23 @@ func TestNeuralProxyChat(t *testing.T) {
 	}
 }
 
+func TestNeuralProxyRespectsConfiguredCallTimeout(t *testing.T) {
+	client := testChatClient(t, func(ctx context.Context, _ *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	settings := testNeuralSettings()
+	settings.CallTimeout = 25 * time.Millisecond
+	model, err := NewNeuralProxy(client, testKey, settings)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, _, err = model.Assess(ctx, ModelRequest{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, ctx.Err())
+}
+
 func TestNeuralProxyCacheUsage(t *testing.T) {
 	const field = "openrouter.prompt_tokens_details.cached_tokens"
 	for _, test := range []struct {

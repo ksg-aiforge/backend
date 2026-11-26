@@ -4,17 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
-
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	proxyv1 "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
@@ -25,42 +18,35 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
-const httpsScheme = "https"
+const (
+	httpsScheme           = "https"
+	qualificationLLMStage = "procurementQualification"
+)
 
 type QualificationConfig struct {
-	ConverterURL string                  `yaml:"converterUrl"`
-	LLM          *QualificationLLMConfig `yaml:"llm"`
-}
-
-type QualificationLLMConfig struct {
-	ProxyAddress    string `yaml:"proxyAddress"`
-	Provider        string `yaml:"provider"`
-	Model           string `yaml:"model"`
-	Reasoning       string `yaml:"reasoning"`
-	MaxTokens       int32  `yaml:"maxTokens"`
-	ProviderKeyFile string `yaml:"providerKeyFile"`
+	ConverterURL string `yaml:"converterUrl"`
 }
 
 func qualificationServices(
-	config ProcurementConfig, log *slog.Logger, db storage.ProcurementQualification,
+	config *Config, log *slog.Logger, db storage.ProcurementQualification,
 	signer qualification.AttachmentURLSigner,
 ) ([]runtime.Service, func(), error) {
 
-	if config.QualificationWorkers == 0 {
+	if config.Procurement.QualificationWorkers == 0 {
 		return nil, nil, nil
 	}
-	if config.QualificationWorkers < 0 {
+	if config.Procurement.QualificationWorkers < 0 {
 		return nil, nil, errors.New("qualification worker count cannot be negative")
 	}
-	if config.Qualification == nil {
+	if config.Procurement.Qualification == nil {
 		return nil, nil, errors.New("procurement.qualification is required when qualification workers are enabled")
 	}
-	settings := config.Qualification
+	settings := config.Procurement.Qualification
 	converterURL, err := qualificationURL(settings.ConverterURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configuring qualification converter: %w", err)
 	}
-	model, closeModel, err := qualificationModel(settings.LLM)
+	model, closeModel, err := qualificationModel(config.NeuralProxy, config.LLMStages)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configuring qualification model: %w", err)
 	}
@@ -77,40 +63,36 @@ func qualificationServices(
 	services := []runtime.Service{
 		worker.NewScheduler(log, "scheduling qualification", handler.Schedule, 15*time.Second),
 	}
-	for range config.QualificationWorkers {
+	for range config.Procurement.QualificationWorkers {
 		services = append(services, worker.New(handler, log, entities.ProcurementStageQualification))
 	}
 	return services, closeModel, nil
 }
 
-func qualificationModel(config *QualificationLLMConfig) (*qualification.NeuralProxy, func(), error) {
-	if config == nil {
-		return nil, nil, errors.New("procurement.qualification.llm is required when qualification workers are enabled")
-	}
+func qualificationModel(
+	proxy *NeuralProxyConfig, stages map[string]LLMStageConfig,
+) (*qualification.NeuralProxy, func(), error) {
 
-	address := strings.TrimSpace(config.ProxyAddress)
-	host, port, err := net.SplitHostPort(address)
-	portNumber, portErr := strconv.ParseUint(port, 10, 16)
-	if err != nil || host == "" || strings.ContainsAny(host, "/ ?#@") || portErr != nil || portNumber == 0 {
-		return nil, nil, errors.New("qualification llm.proxyAddress must be a host and port")
+	stage, ok := stages[qualificationLLMStage]
+	if !ok {
+		return nil, nil, errors.New("llmStages.procurementQualification is required")
 	}
-	key, err := os.ReadFile(filepath.Clean(config.ProviderKeyFile))
-	if err != nil {
-		return nil, nil, errors.New("reading qualification llm.providerKeyFile")
+	key := strings.TrimSpace(stage.Key)
+	if key == "" {
+		return nil, nil, errors.New("llmStages.procurementQualification.key is required")
 	}
-
-	// The proxy address is the deployment's trusted internal gRPC endpoint.
-	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	connection, err := openNeuralProxyConnection(proxy)
 	if err != nil {
-		return nil, nil, fmt.Errorf("initializing NeuralProxy connection: %w", err)
+		return nil, nil, err
 	}
 	closeModel := func() { _ = connection.Close() }
 	model, err := qualification.NewNeuralProxy(
-		proxyv1.NewNeuralProxyAPIClient(connection), strings.TrimSpace(string(key)), qualification.NeuralSettings{
-			Provider:  config.Provider,
-			Model:     config.Model,
-			Reasoning: config.Reasoning,
-			MaxTokens: config.MaxTokens,
+		proxyv1.NewNeuralProxyAPIClient(connection), key, qualification.NeuralSettings{
+			Provider:    stage.Provider,
+			Model:       stage.Model,
+			Reasoning:   stage.Reasoning,
+			MaxTokens:   stage.MaxTokens,
+			CallTimeout: proxy.CallTimeout,
 		},
 	)
 	if err != nil {

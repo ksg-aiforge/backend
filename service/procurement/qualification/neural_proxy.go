@@ -51,20 +51,22 @@ const findingsSchema = `{
 }`
 
 type NeuralSettings struct {
-	Provider  string
-	Model     string
-	Reasoning string
-	MaxTokens int32
+	Provider    string
+	Model       string
+	Reasoning   string
+	MaxTokens   int32
+	CallTimeout time.Duration
 }
 
 type NeuralProxy struct {
-	client    proxyv1.NeuralProxyAPIClient
-	key       string
-	model     string
-	reasoning proxyv1.ReasoningEffort
-	maxTokens int32
-	version   string
-	session   string
+	client      proxyv1.NeuralProxyAPIClient
+	key         string
+	model       string
+	reasoning   proxyv1.ReasoningEffort
+	maxTokens   int32
+	callTimeout time.Duration
+	version     string
+	session     string
 
 	mu    sync.Mutex
 	first chan struct{}
@@ -83,6 +85,14 @@ func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings Ne
 		return nil, errors.New("qualification provider key is empty")
 	}
 
+	timeout := settings.CallTimeout
+	if timeout < 0 {
+		return nil, errors.New("qualification neural proxy call timeout cannot be negative")
+	}
+	if timeout == 0 {
+		timeout = neuralCallTimeout
+	}
+
 	effort, err := reasoningEffort(settings.Reasoning)
 	if err != nil {
 		return nil, err
@@ -92,13 +102,14 @@ func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings Ne
 	version := fingerprintNeuralSettings(identity)
 
 	return &NeuralProxy{
-		client:    client,
-		key:       key,
-		model:     model,
-		reasoning: effort,
-		maxTokens: settings.MaxTokens,
-		version:   version,
-		session:   fingerprintNeuralSettings("ai-forge-procurement-qualification\x00" + version),
+		client:      client,
+		key:         key,
+		model:       model,
+		reasoning:   effort,
+		maxTokens:   settings.MaxTokens,
+		callTimeout: timeout,
+		version:     version,
+		session:     fingerprintNeuralSettings("ai-forge-procurement-qualification\x00" + version),
 	}, nil
 }
 
@@ -196,7 +207,7 @@ func (c *NeuralProxy) assess(ctx context.Context, input ModelRequest) ([]ModelFi
 		},
 		Strictness: &proxyv1.Strictness{StructuredOutput: proxyv1.StrictnessLevel_STRICTNESS_LEVEL_REQUIRE},
 	}
-	ctx, cancel := context.WithTimeout(ctx, neuralCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.callTimeout)
 	defer cancel()
 	outgoing := metadata.AppendToOutgoingContext(ctx, "x-provider-key", c.key)
 	response, err := c.client.Chat(outgoing, request)

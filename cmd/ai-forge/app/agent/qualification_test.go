@@ -2,36 +2,40 @@ package agent
 
 import (
 	"log/slog"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
 func TestQualificationServicesDisabled(t *testing.T) {
-	services, closeModel, err := qualificationServices(ProcurementConfig{}, slog.Default(), nil, nil)
+	services, closeModel, err := qualificationServices(&Config{}, slog.Default(), nil, nil)
 	require.NoError(t, err)
 	require.Empty(t, services)
 	require.Nil(t, closeModel)
 }
 
 func TestQualificationRequiresConverterConfig(t *testing.T) {
-	_, _, err := qualificationServices(ProcurementConfig{QualificationWorkers: 2}, slog.Default(), nil, nil)
+	cfg := &Config{Procurement: ProcurementConfig{QualificationWorkers: 2}}
+	_, _, err := qualificationServices(cfg, slog.Default(), nil, nil)
 	require.Error(t, err)
 }
 
 func TestQualificationRegistersIndependentWorkers(t *testing.T) {
-	keyFile := filepath.Join(t.TempDir(), "token")
-	require.NoError(t, os.WriteFile(keyFile, []byte("test-only"), 0600))
-	cfg := ProcurementConfig{
-		QualificationWorkers: 2,
-		Qualification: &QualificationConfig{
-			ConverterURL: "http://converter.example.invalid",
-			LLM: &QualificationLLMConfig{
-				ProxyAddress: "neural-proxy.example.invalid:9090", Provider: "openrouter",
-				Model: "openai/gpt-oss-20b", Reasoning: "low", MaxTokens: 2800, ProviderKeyFile: keyFile,
+	cfg := &Config{
+		Procurement: ProcurementConfig{
+			QualificationWorkers: 2,
+			Qualification:        &QualificationConfig{ConverterURL: "http://converter.example.invalid"},
+		},
+		NeuralProxy: &NeuralProxyConfig{Endpoint: "neural-proxy.example.invalid:9090"},
+		LLMStages: map[string]LLMStageConfig{
+			qualificationLLMStage: {
+				Provider:  "openrouter",
+				Model:     "openai/gpt-oss-20b",
+				Reasoning: "low",
+				MaxTokens: 2800,
+				Key:       "test-qualification-key",
 			},
+			"laterStage": {},
 		},
 	}
 	services, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
@@ -42,14 +46,46 @@ func TestQualificationRegistersIndependentWorkers(t *testing.T) {
 }
 
 func TestQualificationRequiresProxyAddress(t *testing.T) {
-	cfg := ProcurementConfig{
-		QualificationWorkers: 1,
-		Qualification: &QualificationConfig{
-			ConverterURL: "http://converter.example.invalid",
-			LLM:          &QualificationLLMConfig{ProxyAddress: "https://neural-proxy.example.invalid"},
+	cfg := &Config{
+		Procurement: ProcurementConfig{
+			QualificationWorkers: 1,
+			Qualification:        &QualificationConfig{ConverterURL: "http://converter.example.invalid"},
+		},
+		NeuralProxy: &NeuralProxyConfig{Endpoint: "https://neural-proxy.example.invalid"},
+		LLMStages:   map[string]LLMStageConfig{qualificationLLMStage: {Key: "test-only"}},
+	}
+	_, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
+	require.ErrorContains(t, err, "neuralProxy.endpoint")
+	require.Nil(t, closeModel)
+}
+
+func TestQualificationRequiresItsOwnStage(t *testing.T) {
+	cfg := &Config{
+		Procurement: ProcurementConfig{
+			QualificationWorkers: 1,
+			Qualification:        &QualificationConfig{ConverterURL: "http://converter.example.invalid"},
+		},
+		NeuralProxy: &NeuralProxyConfig{Endpoint: "neural-proxy.example.invalid:9090"},
+		LLMStages:   map[string]LLMStageConfig{"other": {Provider: "openrouter"}},
+	}
+	_, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
+	require.ErrorContains(t, err, "llmStages.procurementQualification")
+	require.Nil(t, closeModel)
+}
+
+func TestQualificationRequiresInlineStageKey(t *testing.T) {
+	cfg := &Config{
+		Procurement: ProcurementConfig{
+			QualificationWorkers: 1,
+			Qualification:        &QualificationConfig{ConverterURL: "http://converter.example.invalid"},
+		},
+		NeuralProxy: &NeuralProxyConfig{Endpoint: "neural-proxy.example.invalid:9090"},
+		LLMStages: map[string]LLMStageConfig{
+			qualificationLLMStage: {Provider: "openrouter", Key: " "},
+			"other":               {Key: "test-other-key"},
 		},
 	}
 	_, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
-	require.ErrorContains(t, err, "proxyAddress")
+	require.ErrorContains(t, err, "llmStages.procurementQualification.key")
 	require.Nil(t, closeModel)
 }

@@ -42,11 +42,13 @@ func (f *Flags) Logger() *slog.Logger {
 }
 
 type Config struct {
-	Cockroach   *cockroach.Config        `yaml:"cockroach"`
-	S3          *s3.Config               `yaml:"s3"`
-	Health      *health.HTTPConfig       `yaml:"health"`
-	Metrics     *metricserver.HTTPConfig `yaml:"metrics"`
-	Procurement ProcurementConfig        `yaml:"procurement"`
+	Cockroach   *cockroach.Config         `yaml:"cockroach"`
+	S3          *s3.Config                `yaml:"s3"`
+	Health      *health.HTTPConfig        `yaml:"health"`
+	Metrics     *metricserver.HTTPConfig  `yaml:"metrics"`
+	Procurement ProcurementConfig         `yaml:"procurement"`
+	NeuralProxy *NeuralProxyConfig        `yaml:"neuralProxy"`
+	LLMStages   map[string]LLMStageConfig `yaml:"llmStages"`
 }
 
 type Schedule struct {
