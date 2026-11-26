@@ -53,12 +53,17 @@ func TestClickCardAndAttachments(t *testing.T) {
 	require.Len(t, card.Raw, 3)
 }
 
-func TestReviewIsClosedForSubmissions(t *testing.T) {
+func TestClosedForSubmissions(t *testing.T) {
 	endpoint, err := url.Parse(DefaultURL)
 	require.NoError(t, err)
-	record := New(http.DefaultClient, endpoint).summary(requestRecord{Status: "review"})
-	require.Equal(t, entities.ProcurementStatusClosed, record.Status)
-	require.Equal(t, "review", record.OriginalStatus)
+	connector := New(http.DefaultClient, endpoint)
+	for _, status := range []string{"review", "archive", "archived"} {
+		t.Run(status, func(t *testing.T) {
+			record := connector.summary(requestRecord{Status: status})
+			require.Equal(t, entities.ProcurementStatusClosed, record.Status)
+			require.Equal(t, status, record.OriginalStatus)
+		})
+	}
 }
 
 func TestPostSubmissionStatusUsesSubmissionDeadline(t *testing.T) {
