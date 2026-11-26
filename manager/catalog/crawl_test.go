@@ -284,6 +284,18 @@ func TestCrawlStoresProductAndRawPage(t *testing.T) {
 	}
 }
 
+func TestCrawlSkipsRawPageWhenAsked(t *testing.T) {
+	page := fixturePage(t, "cactus_cs-cli521c-m-y-96189.html.gz")
+	h := newHarness(t, servePage(page), "/cactus/cs-cli521c-m-y-96189/")
+
+	h.run(catalog.CrawlSettings{Workers: 1, SkipRaw: true}, func() bool { _, ok := h.store.product(96189); return ok })
+
+	product, _ := h.store.product(96189)
+	if product.RawKey != "" || len(h.objects.data) != 0 {
+		t.Fatalf("raw page must not be stored, got key %q and %d objects", product.RawKey, len(h.objects.data))
+	}
+}
+
 func TestCrawlMarksGonePageRemoved(t *testing.T) {
 	h := newHarness(
 		t,

@@ -45,8 +45,10 @@ type CrawlSettings struct {
 	// the crawler pauses (0.5); a value of 1 or more disables the pause.
 	MaxFailureRatio float64
 	// Pause is how long the whole crawler waits after the failure ratio is exceeded (10 minutes).
-	Pause  time.Duration
-	Logger *slog.Logger
+	Pause time.Duration
+	// SkipRaw leaves the downloaded page out of the object storage; the product then has an empty RawKey.
+	SkipRaw bool
+	Logger  *slog.Logger
 	// Now is the clock for retry times and fetch times; time.Now when nil.
 	Now func() time.Time
 }

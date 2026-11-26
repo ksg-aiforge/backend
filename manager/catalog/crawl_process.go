@@ -55,18 +55,21 @@ func (c *crawler) process(ctx context.Context, claim entities.CatalogClaim) bool
 	}
 
 	// The raw page goes to S3 first: a stored object without a row is harmless, a row without an object is not.
-	raw, err := c.storeRaw(ctx, page)
-	if err != nil {
-		if ctx.Err() == nil {
-			c.settings.Logger.WarnContext(ctx, "storing raw catalog page", slog.String("url", claim.URL),
-				slog.Any("error", err))
-			c.fail(ctx, claim, c.retry(claim, "storage_error", 0))
-		}
+	product.RawKey = ""
+	if !c.settings.SkipRaw {
+		raw, rawErr := c.storeRaw(ctx, page)
+		if rawErr != nil {
+			if ctx.Err() == nil {
+				c.settings.Logger.WarnContext(ctx, "storing raw catalog page", slog.String("url", claim.URL),
+					slog.Any("error", err))
+				c.fail(ctx, claim, c.retry(claim, "storage_error", 0))
+			}
 
-		return false
+			return false
+		}
+		product.RawKey = raw.Key
 	}
 
-	product.RawKey = raw.Key
 	product.FetchedAt = c.settings.Now().UTC()
 	product.RemovedAt = nil
 	c.complete(ctx, claim, product)
