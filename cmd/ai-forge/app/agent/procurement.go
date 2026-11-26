@@ -149,7 +149,9 @@ func newSource(cfg SourceConfig) (source.Connector, error) {
 
 func parseSourceURL(raw string) (*url.URL, error) {
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Host == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil || parsed.Host == "" || parsed.User != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != httpsScheme) {
+
 		return nil, errors.New("invalid public endpoint")
 	}
 	return parsed, nil

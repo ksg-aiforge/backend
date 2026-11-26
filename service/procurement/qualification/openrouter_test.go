@@ -20,7 +20,10 @@ func TestOpenRouterSession(t *testing.T) {
 			return
 		}
 		requests <- payload
-		_, _ = io.WriteString(w, "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"findings\\\":[]}\"}}],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":0}}}")
+		_, _ = io.WriteString(
+			w,
+			"{\"model\":\"openai/gpt-oss-20b\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"findings\\\":[]}\"}}],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":0}}}",
+		)
 	}))
 	defer srv.Close()
 

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -28,7 +29,13 @@ func TestQualificationLeaseAndStaleResult(t *testing.T) {
 			key.Source, key.ExternalID)
 	})
 
-	require.NoError(t, db.ScheduleQualification(ctx, version, 100))
+	require.NoError(t, db.RunInTx(ctx, func(txCtx context.Context) error {
+		input, loadErr := db.qualificationInput(txCtx, key, version)
+		if loadErr != nil {
+			return loadErr
+		}
+		return db.scheduleQualificationInput(txCtx, input)
+	}))
 	var claims [2]*entities.QualificationInput
 	var errs [2]error
 	var group sync.WaitGroup
@@ -47,7 +54,9 @@ func TestQualificationLeaseAndStaleResult(t *testing.T) {
 	require.NotNil(t, input)
 	require.Equal(t, key, input.Key)
 
-	saved := []entities.QualificationAdmission{{State: entities.QualificationAdmitted, Selection: entities.QualificationFull}}
+	saved := []entities.QualificationAdmission{
+		{State: entities.QualificationAdmitted, Selection: entities.QualificationFull},
+	}
 	require.NoError(t, db.SaveQualification(ctx, *input, saved, nil))
 	_, current, err := db.ReadQualification(ctx, key, version)
 	require.NoError(t, err)
@@ -63,4 +72,61 @@ func TestQualificationLeaseAndStaleResult(t *testing.T) {
 	_, current, err = db.ReadQualification(ctx, key, version)
 	require.NoError(t, err)
 	require.Empty(t, current)
+}
+
+func TestQualificationInvalidatedWhileCardRefreshes(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	key := entities.ProcurementKey{Source: "qualification-" + rand.Text(), ExternalID: "1"}
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{
+			Key: key, Number: "1", Status: entities.ProcurementStatusOpen,
+		},
+	}
+	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary))
+	t.Cleanup(func() {
+		_, _ = db.db.ExecContext(context.Background(), "DELETE FROM procurement WHERE source=$1 AND external_id=$2",
+			key.Source, key.ExternalID)
+	})
+	_, err := db.db.ExecContext(ctx, "DELETE FROM procurement_work WHERE source = $1", key.Source)
+	require.NoError(t, err)
+	version, data, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = db.saveCardVersion(ctx, key, card, version, data)
+	require.NoError(t, err)
+
+	pipeline := "v1-" + rand.Text()
+	snapshot, err := db.qualificationInput(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.Equal(t, version, snapshot.CardVersion)
+	require.NoError(t, db.scheduleQualificationInput(ctx, snapshot))
+	abandoned, err := db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.NotNil(t, abandoned)
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET lease_until = $2 WHERE source = $1
+	`, key.Source, time.Now().Add(-time.Minute))
+	require.NoError(t, err)
+	lease, err := db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	require.NotEqual(t, abandoned.LeaseToken, lease.LeaseToken)
+
+	saved := []entities.QualificationAdmission{
+		{State: entities.QualificationAdmitted, Selection: entities.QualificationFull},
+	}
+	require.ErrorIs(t, db.SaveQualification(ctx, *abandoned, saved, nil), storage.ErrStaleQualification)
+	require.NoError(t, db.SaveQualification(ctx, *lease, saved, nil))
+	require.NoError(t, db.scheduleQualificationInput(ctx, snapshot))
+	unchecked, err := db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.Nil(t, unchecked)
+
+	card.Title = "Изменённая закупка"
+	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary))
+	pending, admissions, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.Empty(t, admissions)
+	require.Empty(t, pending.CardVersion)
+	require.Equal(t, card.Title, pending.Card.Title)
 }

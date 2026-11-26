@@ -87,6 +87,7 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 		input = nil
 		var row struct {
 			qualificationKey
+
 			InputVersion string    `db:"input_version"`
 			LeaseUntil   time.Time `db:"lease_until"`
 			Attempts     int       `db:"attempts"`
@@ -124,11 +125,15 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 }
 
 func (s *Storage) SaveQualification(
-	ctx context.Context, input entities.QualificationInput, decisions []entities.QualificationAdmission, retryAt *time.Time,
+	ctx context.Context,
+	input entities.QualificationInput,
+	decisions []entities.QualificationAdmission,
+	retryAt *time.Time,
 ) error {
-	data, err := json.Marshal(decisions)
-	if err != nil {
-		return fmt.Errorf("encoding qualification admission: %w", err)
+
+	data, encodeErr := json.Marshal(decisions)
+	if encodeErr != nil {
+		return fmt.Errorf("encoding qualification admission: %w", encodeErr)
 	}
 	return s.RunInTx(ctx, func(ctx context.Context) error {
 		current, err := s.qualificationInput(ctx, input.Key, input.PipelineVersion)
@@ -173,6 +178,7 @@ func permitsExpired(deadline *time.Time, decisions []entities.QualificationAdmis
 func (s *Storage) ReadQualification(
 	ctx context.Context, key entities.ProcurementKey, version string,
 ) (entities.QualificationInput, []entities.QualificationAdmission, error) {
+
 	var current entities.QualificationInput
 	var decisions []entities.QualificationAdmission
 	err := s.RunInReadTx(ctx, func(ctx context.Context) error {
@@ -184,6 +190,7 @@ func (s *Storage) ReadQualification(
 		}
 		if current.Card.Status == entities.ProcurementStatusOpen && current.Card.Deadline != nil &&
 			!current.Card.Deadline.After(time.Now()) {
+
 			return nil
 		}
 		var data []byte
@@ -209,15 +216,21 @@ func (s *Storage) ReadQualification(
 func (s *Storage) qualificationInput(
 	ctx context.Context, key entities.ProcurementKey, pipeline string,
 ) (entities.QualificationInput, error) {
+
 	var row struct {
 		Status      entities.ProcurementStatus `db:"status"`
 		CardVersion string                     `db:"card_version"`
 		Card        []byte                     `db:"card"`
 	}
 	err := s.connection(ctx).GetContext(ctx, &row, `
-		SELECT p.status, coalesce(v.hash, '') AS card_version, coalesce(v.card, p.summary) AS card
-		FROM procurement p LEFT JOIN procurement_card_version v
+		SELECT p.status,
+			CASE WHEN w.source IS NULL THEN coalesce(v.hash, '') ELSE '' END AS card_version,
+			CASE WHEN w.source IS NULL THEN coalesce(v.card, p.summary) ELSE p.summary END AS card
+		FROM procurement p
+		LEFT JOIN procurement_card_version v
 		  ON (v.source, v.external_id, v.hash) = (p.source, p.external_id, p.card_hash)
+		LEFT JOIN procurement_work w
+		  ON (w.source, w.external_id, w.stage, w.file_key) = (p.source, p.external_id, 'card', '')
 		WHERE (p.source, p.external_id) = ($1, $2)
 	`, key.Source, key.ExternalID)
 	if err != nil {
@@ -228,7 +241,7 @@ func (s *Storage) qualificationInput(
 		return input, fmt.Errorf("decoding qualification card: %w", err)
 	}
 	input.Card.Status, input.Card.Key = row.Status, key
-	if len(input.Card.Files) > 0 {
+	if input.CardVersion != "" {
 		input.Documents, err = s.qualificationDocuments(ctx, input)
 		if err != nil {
 			return input, err
@@ -243,7 +256,13 @@ func (s *Storage) qualificationInput(
 	for i := range stable.Documents {
 		stable.Documents[i].File.URL = unsignedURL(stable.Documents[i].File.URL)
 	}
-	payload, err := json.Marshal(stable)
+	payload, err := json.Marshal(struct {
+		Input   entities.QualificationInput `json:"input"`
+		Expired bool                        `json:"expired"`
+	}{
+		Input:   stable,
+		Expired: stable.Card.Deadline != nil && !stable.Card.Deadline.After(time.Now()),
+	})
 	if err != nil {
 		return input, fmt.Errorf("encoding qualification snapshot: %w", err)
 	}
@@ -254,6 +273,7 @@ func (s *Storage) qualificationInput(
 func (s *Storage) qualificationDocuments(
 	ctx context.Context, input entities.QualificationInput,
 ) ([]entities.QualificationDocument, error) {
+
 	var rows []struct {
 		File   []byte `db:"file"`
 		Object []byte `db:"object"`

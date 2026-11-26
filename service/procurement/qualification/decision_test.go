@@ -58,3 +58,29 @@ func TestCheckCardDistinguishesMixedAndCompatibleEquipment(t *testing.T) {
 	require.Equal(t, entities.QualificationUnknown, facts.Conditions[0].Verdict)
 	require.NotEmpty(t, facts.Conditions[0].Note)
 }
+
+func TestConflictingPublishedNMCStaysUnknown(t *testing.T) {
+	listed := "900000"
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{InitialPrice: &listed},
+		Currency:           "RUB",
+		Properties:         map[string]string{"НМЦ": "1200000"},
+	}
+	check := CheckCard(card, time.Now()).Conditions[nmcIndex]
+	require.Equal(t, entities.QualificationUnknown, check.Verdict)
+	require.Len(t, check.Evidence, 2)
+}
+
+func TestCheckCardUsesTektorgLotInitialPrice(t *testing.T) {
+	amount := "1000000"
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{Key: entities.ProcurementKey{Source: "tektorg"}},
+		Currency:           "RUB", Lots: []entities.ProcurementLot{{Price: &amount}},
+	}
+	check := CheckCard(card, time.Time{}).Conditions[nmcIndex]
+	require.Equal(t, entities.QualificationYes, check.Verdict)
+	require.Equal(t, "card.lots.price", check.Evidence[0].Source)
+
+	card.Key.Source = "other"
+	require.Equal(t, entities.QualificationUnknown, CheckCard(card, time.Time{}).Conditions[nmcIndex].Verdict)
+}

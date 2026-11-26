@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/tektorg"
 )
 
 const (
@@ -85,15 +86,24 @@ func outOfScopeCode(code string) bool {
 }
 
 func priceCheck(card entities.ProcurementCard) (entities.QualificationCheck, bool) {
-	if card.InitialPrice != nil {
-		if verdict := CheckAmount(*card.InitialPrice, card.Currency); verdict != entities.QualificationUnknown {
-			return check(entities.QualificationNMC, verdict, priceNote(verdict, *card.InitialPrice),
-				"card.initialPrice", *card.InitialPrice), false
+	value, field := property(card.Properties, "нмц", "начальная (максимальная) цена")
+	initial, initialField := initialPrice(card)
+	if initial != nil {
+		if field != "" && contradictsListedPrice(*initial, value, card.Currency) {
+			result := check(entities.QualificationNMC, entities.QualificationUnknown,
+				"Опубликованные сведения о НМЦ расходятся.", initialField, *initial)
+			result.Evidence = append(result.Evidence, entities.QualificationEvidence{Source: field, Quote: value})
+			result.Conflict = true
+			return result, false
+		}
+		if verdict := CheckAmount(*initial, card.Currency); verdict != entities.QualificationUnknown {
+			return check(entities.QualificationNMC, verdict, priceNote(verdict, *initial),
+				initialField, *initial), false
 		}
 		return check(entities.QualificationNMC, entities.QualificationUnknown,
-			"Значение или валюта НМЦ требуют подтверждения.", "card.initialPrice", *card.InitialPrice), false
+			"Значение или валюта НМЦ требуют подтверждения.", initialField, *initial), false
 	}
-	if value, field := property(card.Properties, "нмц", "начальная (максимальная) цена"); field != "" {
+	if field != "" {
 		switch normalized(value) {
 		case "без нмц", "не указана", "не указано", "не установлена":
 			return check(entities.QualificationNMC, entities.QualificationUnknown,
@@ -110,6 +120,26 @@ func priceCheck(card entities.ProcurementCard) (entities.QualificationCheck, boo
 		note = "В карточке есть общая цена, но её назначение как НМЦ не подтверждено."
 	}
 	return check(entities.QualificationNMC, entities.QualificationUnknown, note, "", ""), false
+}
+
+func initialPrice(card entities.ProcurementCard) (*string, string) {
+	if card.InitialPrice == nil && card.Key.Source == tektorg.ID && len(card.Lots) == 1 {
+		// The connector maps the XML startPrice to the lot price.
+		return card.Lots[0].Price, "card.lots.price"
+	}
+	return card.InitialPrice, "card.initialPrice"
+}
+
+func contradictsListedPrice(listed, field, currency string) bool {
+	if absentNMC("нмц " + normalized(field)) {
+		return CheckAmount(listed, currency) != entities.QualificationUnknown
+	}
+	if CheckAmount(listed, currency) == entities.QualificationUnknown ||
+		CheckAmount(field, currency) == entities.QualificationUnknown {
+
+		return false
+	}
+	return !equalAmount(listed, field)
 }
 
 func CheckAmount(value, currency string) entities.QualificationVerdict {
@@ -148,11 +178,13 @@ func submissionCheck(card entities.ProcurementCard) entities.QualificationCheck 
 	kind := normalized(value)
 	if strings.Contains(kind, "аукцион") || strings.HasPrefix(kind, "конкурс") ||
 		strings.HasPrefix(kind, "открытый конкурс") || strings.HasPrefix(kind, "закрытый конкурс") {
+
 		return check(entities.QualificationSubmission, entities.QualificationNo,
 			"Площадка указала конкурсную процедуру.", field, value)
 	}
 	if value, field = property(card.Properties, "обеспечение заявки"); normalized(value) == "требуется" ||
 		normalized(value) == "предусмотрено" {
+
 		return check(entities.QualificationSubmission, entities.QualificationNo,
 			"Для участия требуется обеспечение заявки.", field, value)
 	}
@@ -170,8 +202,10 @@ func submissionCheck(card entities.ProcurementCard) entities.QualificationCheck 
 func smbCheck(card entities.ProcurementCard) entities.QualificationCheck {
 	summary, details := card.SmallBusinessesOnly, card.SmallFirms
 	if summary != nil && details != nil && *summary != *details {
-		return check(entities.QualificationSMB, entities.QualificationUnknown,
+		result := check(entities.QualificationSMB, entities.QualificationUnknown,
 			"Отметки об ограничении МСП в списке и карточке расходятся.", "", "")
+		result.Conflict = true
+		return result
 	}
 	field := "card.smallFirms"
 	if details == nil {
@@ -210,4 +244,27 @@ func property(properties map[string]string, labels ...string) (string, string) {
 
 func normalized(text string) string {
 	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(text)), "ё", "е")
+}
+
+func SeparateLots(card entities.ProcurementCard) bool {
+	value, _ := property(card.Properties, "порядок подачи предложений", "подача по лотам", "порядок подачи")
+	switch normalized(value) {
+	case "разрешена подача по отдельным лотам", "допускается подача по отдельным лотам", "по отдельным лотам":
+		return true
+	default:
+		return false
+	}
+}
+
+func LotProperties(properties map[string]string) map[string]string {
+	result := make(map[string]string, len(properties))
+	for key, value := range properties {
+		switch normalized(key) {
+		case "нмц", "начальная (максимальная) цена":
+			continue
+		default:
+			result[key] = value
+		}
+	}
+	return result
 }

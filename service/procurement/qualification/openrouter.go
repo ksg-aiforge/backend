@@ -48,7 +48,7 @@ type OpenRouter struct {
 }
 
 func PipelineVersion() string {
-	data := sha256.Sum256([]byte("rules-v1\x00" + ModelID + "\x00low\x00" + prompt + "\x00" + findingsSchema))
+	data := sha256.Sum256([]byte("rules-v2\x00" + ModelID + "\x00low\x00" + prompt + "\x00" + findingsSchema))
 	return hex.EncodeToString(data[:])
 }
 
@@ -155,8 +155,10 @@ func decodeCompletion(raw []byte) ([]ModelFinding, ModelUsage, error) {
 	var envelope struct {
 		ID       string `json:"id"`
 		Provider string `json:"provider"`
+		Model    string `json:"model"`
 		Usage    struct {
 			ModelUsage
+
 			PromptDetails struct {
 				CachedTokens     *int64 `json:"cached_tokens"`
 				CacheWriteTokens *int64 `json:"cache_write_tokens"`
@@ -173,9 +175,12 @@ func decodeCompletion(raw []byte) ([]ModelFinding, ModelUsage, error) {
 		return nil, ModelUsage{}, errors.New("decoding OpenRouter completion")
 	}
 	usage := envelope.Usage.ModelUsage
-	usage.GenerationID, usage.Provider = envelope.ID, envelope.Provider
+	usage.GenerationID, usage.Provider, usage.Model = envelope.ID, envelope.Provider, envelope.Model
 	usage.CachedTokens, usage.CacheWriteTokens = envelope.Usage.PromptDetails.CachedTokens,
 		envelope.Usage.PromptDetails.CacheWriteTokens
+	if envelope.Model != ModelID {
+		return nil, usage, errors.New("OpenRouter returned a different qualification model")
+	}
 	if len(envelope.Choices) != 1 || envelope.Choices[0].FinishReason != "stop" {
 		return nil, usage, errors.New("OpenRouter did not finish a structured response")
 	}

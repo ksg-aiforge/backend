@@ -39,6 +39,7 @@ type QualificationCheck struct {
 	Verdict  QualificationVerdict    `json:"verdict"`
 	Note     string                  `json:"note"`
 	Evidence []QualificationEvidence `json:"evidence,omitempty"`
+	Conflict bool                    `json:"-"`
 }
 
 type QualificationFacts struct {
@@ -60,19 +61,19 @@ type QualificationAdmission struct {
 }
 
 type QualificationDocument struct {
-	File   ProcurementFile
-	Object *ProcurementObject
-	State  string
+	File   ProcurementFile    `json:"file"`
+	Object *ProcurementObject `json:"object,omitempty"`
+	State  string             `json:"state"`
 }
 
 type QualificationInput struct {
-	Key             ProcurementKey
-	Card            ProcurementCard
-	CardVersion     string
-	Documents       []QualificationDocument
-	Version         string
-	PipelineVersion string
-	LeaseToken      string
-	LeaseUntil      time.Time
-	Attempts        int
+	Key             ProcurementKey          `json:"key"`
+	Card            ProcurementCard         `json:"card"`
+	CardVersion     string                  `json:"cardVersion"`
+	Documents       []QualificationDocument `json:"documents"`
+	Version         string                  `json:"-"`
+	PipelineVersion string                  `json:"pipelineVersion"`
+	LeaseToken      string                  `json:"-"`
+	LeaseUntil      time.Time               `json:"-"`
+	Attempts        int                     `json:"-"`
 }

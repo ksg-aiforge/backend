@@ -19,6 +19,8 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
+const httpsScheme = "https"
+
 type QualificationConfig struct {
 	ConverterURL        string `yaml:"converterUrl"`
 	DocumentOrigin      string `yaml:"documentOrigin"`
@@ -29,6 +31,7 @@ type QualificationConfig struct {
 func qualificationServices(
 	config ProcurementConfig, log *slog.Logger, db storage.ProcurementQualification,
 ) ([]runtime.Service, error) {
+
 	if config.QualificationWorkers == 0 {
 		return nil, nil
 	}
@@ -44,13 +47,13 @@ func qualificationServices(
 		return nil, fmt.Errorf("configuring qualification converter: %w", err)
 	}
 	originURL, err := qualificationURL(settings.DocumentOrigin)
-	if err != nil || originURL.Scheme != "https" {
+	if err != nil || originURL.Scheme != httpsScheme {
 		return nil, errors.New("qualification document origin must be an HTTPS URL")
 	}
-	routerURL := &url.URL{Scheme: "https", Host: "openrouter.ai", Path: "/api/v1"}
+	routerURL := &url.URL{Scheme: httpsScheme, Host: "openrouter.ai", Path: "/api/v1"}
 	if settings.OpenRouterURL != "" {
 		routerURL, err = qualificationURL(settings.OpenRouterURL)
-		if err != nil || routerURL.Scheme != "https" {
+		if err != nil || routerURL.Scheme != httpsScheme {
 			return nil, errors.New("qualification OpenRouter endpoint must be an HTTPS URL")
 		}
 	}
@@ -71,7 +74,9 @@ func qualificationServices(
 		qualification.NewOpenRouter(client, routerURL, strings.TrimSpace(string(key)), version),
 		version, log,
 	)
-	services := []runtime.Service{worker.NewScheduler(log, "scheduling qualification", handler.Schedule, 15*time.Second)}
+	services := []runtime.Service{
+		worker.NewScheduler(log, "scheduling qualification", handler.Schedule, 15*time.Second),
+	}
 	for range config.QualificationWorkers {
 		services = append(services, worker.New(handler, log, entities.ProcurementStageQualification))
 	}
@@ -80,8 +85,9 @@ func qualificationServices(
 
 func qualificationURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != httpsScheme) ||
 		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+
 		return nil, errors.New("expected an HTTP endpoint without credentials, query or fragment")
 	}
 	return u, nil

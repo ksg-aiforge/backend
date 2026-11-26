@@ -17,6 +17,11 @@ func Decide(facts entities.QualificationFacts) entities.QualificationAdmission {
 		return result
 	}
 
+	if facts.StatusConflict {
+		result.Reason = "Статус приёма и срок подачи расходятся."
+		return result
+	}
+
 	var unresolved, confirmed []string
 	for _, condition := range facts.Conditions {
 		switch condition.Verdict {
@@ -25,15 +30,11 @@ func Decide(facts entities.QualificationFacts) entities.QualificationAdmission {
 			return result
 		case entities.QualificationYes:
 			confirmed = append(confirmed, condition.Note)
-		default:
+		case entities.QualificationUnknown:
 			unresolved = append(unresolved, condition.Note)
 		}
 	}
 
-	if facts.StatusConflict {
-		result.Reason = "Статус приёма и срок подачи расходятся."
-		return result
-	}
 	if facts.Status != entities.ProcurementStatusOpen {
 		result.Reason = "Открытый приём предложений не подтверждён."
 		return result
