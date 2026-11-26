@@ -61,6 +61,20 @@ func (s *Storage) SeedFile(
 	return inserted, already, nil
 }
 
+func (s *Storage) SeededFiles(ctx context.Context) (map[string]struct{}, error) {
+	var files []string
+	if err := s.connection(ctx).SelectContext(ctx, &files, "SELECT file FROM catalog_seed"); err != nil {
+		return nil, fmt.Errorf("listing catalog seed files: %w", err)
+	}
+
+	seeded := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		seeded[file] = struct{}{}
+	}
+
+	return seeded, nil
+}
+
 func (s *Storage) seedBatch(ctx context.Context, batch []entities.CatalogSeedURL) (int, error) {
 	var query strings.Builder
 	args := make([]any, 0, len(batch)*2)

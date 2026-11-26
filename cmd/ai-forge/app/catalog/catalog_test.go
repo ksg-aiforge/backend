@@ -3,6 +3,7 @@ package catalog
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,6 +25,7 @@ func TestOptionsDefaultsMatchTheSpec(t *testing.T) {
 	require.Equal(t, 10*time.Minute, options.FailurePause)
 	require.True(t, options.StoreRaw)
 	require.False(t, options.Reseed)
+	require.Equal(t, "auto", options.Seed)
 	require.Contains(t, options.UserAgent, "https://git.limits.run/ksg/ai_forge")
 	require.NotContains(t, options.UserAgent, "@")
 }
@@ -33,12 +35,13 @@ func TestCommandParsesFlags(t *testing.T) {
 	require.NoError(t, command.ParseFlags([]string{
 		"--config", "/tmp/x.yaml", "--rps", "2", "--workers", "8", "--seed-limit", "50", "--reseed",
 		"--store-raw=false", "--failure-pause", "30s", "--priority-vendors", "kaspersky,drweb", "--debug",
+		"--seed", "off",
 	}))
 
 	for name, want := range map[string]string{
 		"config": "/tmp/x.yaml", "rps": "2", "workers": "8", "seed-limit": "50", "reseed": "true",
 		"store-raw": "false", "failure-pause": "30s", "priority-vendors": "kaspersky,drweb", "debug": "true",
-		"max-failure-ratio": "0.5", "base-url": "https://store.softline.ru",
+		"max-failure-ratio": "0.5", "seed": "off", "base-url": "https://store.softline.ru",
 	} {
 		flag := command.Flags().Lookup(name)
 		require.NotNil(t, flag, name)
@@ -71,6 +74,9 @@ func TestOptionsRejectBadValues(t *testing.T) {
 		"pause":         func(o *Options) { o.FailurePause = 0 },
 		"seed limit":    func(o *Options) { o.SeedLimit = -1 },
 		"user agent":    func(o *Options) { o.UserAgent = " " },
+		"seed mode":     func(o *Options) { o.Seed = "sometimes" },
+		"empty seed":    func(o *Options) { o.Seed = "" },
+		"reseed off":    func(o *Options) { o.Seed, o.Reseed = "off", true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			options := newOptions()
@@ -79,6 +85,31 @@ func TestOptionsRejectBadValues(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestSeedModesAreAccepted(t *testing.T) {
+	for _, mode := range []string{"auto", "off", "only"} {
+		options := newOptions()
+		options.Seed = mode
+		_, err := options.validate()
+		require.NoError(t, err, mode)
+	}
+
+	options := newOptions()
+	options.Seed, options.Reseed = "only", true
+	_, err := options.validate()
+	require.NoError(t, err)
+}
+
+func TestLogResumeReportsTheStoredQueue(t *testing.T) {
+	var out bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&out, nil))
+
+	logResume(context.Background(), log, fakeCounters{entities.CatalogCounters{
+		Queued: map[int]int64{0: 5, 1: 100}, Leased: map[int]int64{1: 3}, Products: 42,
+	}})
+
+	require.Contains(t, out.String(), "resuming crawl: queued=105, leased=3, products=42")
 }
 
 func TestPriorityVendorsList(t *testing.T) {

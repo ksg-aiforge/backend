@@ -28,6 +28,7 @@ var productSitemap = regexp.MustCompile(`^(softwareProducts-\d+|hardwareProducts
 
 // SeedStore is the part of storage.Catalog the seeder needs.
 type SeedStore interface {
+	SeededFiles(ctx context.Context) (map[string]struct{}, error)
 	SeedFile(
 		ctx context.Context, file string, urls []entities.CatalogSeedURL, force bool,
 	) (inserted int, already bool, err error)
@@ -50,7 +51,7 @@ type SeederSettings struct {
 // SeedReport counts what one Run did.
 type SeedReport struct {
 	Files    int
-	Skipped  int // Files that were seeded before.
+	Skipped  int // Files that were seeded before; they are not downloaded.
 	Inserted int
 }
 
@@ -76,8 +77,9 @@ func NewSeeder(client *http.Client, store SeedStore, settings SeederSettings) *S
 	return &Seeder{client: client, store: store, settings: settings, priority: priority}
 }
 
-// Run reads the sitemap index and queues every product file once. A file that fails does not stop the
-// others; the errors come back together.
+// Run reads the sitemap index (a few kilobytes) and queues every product file that was not seeded before. A
+// file that is already recorded is not downloaded, so a restart costs one small request. A file that fails does
+// not stop the others; the errors come back together.
 func (s *Seeder) Run(ctx context.Context) (SeedReport, error) {
 	var report SeedReport
 
@@ -86,8 +88,35 @@ func (s *Seeder) Run(ctx context.Context) (SeedReport, error) {
 		return report, err
 	}
 
-	var errs []error
+	seeded := map[string]struct{}{}
+	if !s.settings.Force {
+		if seeded, err = s.store.SeededFiles(ctx); err != nil {
+			return report, fmt.Errorf("reading seeded sitemap files: %w", err)
+		}
+	}
+
+	var pending []string
 	for _, file := range files {
+		if _, done := seeded[s.seedKey(path.Base(file))]; done {
+			report.Files++
+			report.Skipped++
+
+			continue
+		}
+		pending = append(pending, file)
+	}
+
+	if len(pending) == 0 {
+		s.settings.Logger.InfoContext(ctx, fmt.Sprintf(
+			"seeding skipped: all %d sitemap files already seeded", len(files)))
+
+		return report, nil
+	}
+	s.settings.Logger.InfoContext(ctx, fmt.Sprintf(
+		"seeding %d of %d sitemap files (%d already seeded)", len(pending), len(files), report.Skipped))
+
+	var errs []error
+	for _, file := range pending {
 		name := path.Base(file)
 		inserted, already, seedErr := s.seedFile(ctx, file, name)
 		if seedErr != nil {
@@ -109,6 +138,16 @@ func (s *Seeder) Run(ctx context.Context) (SeedReport, error) {
 	}
 
 	return report, errors.Join(errs...)
+}
+
+// seedKey is the key under which a file is recorded; a trial run (SeedLimit) uses its own key, so that the
+// full run does not skip the file.
+func (s *Seeder) seedKey(name string) string {
+	if s.settings.SeedLimit > 0 {
+		return fmt.Sprintf("%s#limit=%d", name, s.settings.SeedLimit)
+	}
+
+	return name
 }
 
 func (s *Seeder) productFiles(ctx context.Context) ([]string, error) {
@@ -158,13 +197,7 @@ func (s *Seeder) seedFile(ctx context.Context, filePath, name string) (int, bool
 			slog.String("file", name), slog.Int("skipped", foreign), slog.String("base_host", baseHost))
 	}
 
-	// A trial run (SeedLimit) marks the file under its own key, so that the full run does not skip the file.
-	key := name
-	if s.settings.SeedLimit > 0 {
-		key = fmt.Sprintf("%s#limit=%d", name, s.settings.SeedLimit)
-	}
-
-	inserted, already, err := s.store.SeedFile(ctx, key, urls, s.settings.Force)
+	inserted, already, err := s.store.SeedFile(ctx, s.seedKey(name), urls, s.settings.Force)
 	if err != nil {
 		return 0, false, fmt.Errorf("queueing urls: %w", err)
 	}

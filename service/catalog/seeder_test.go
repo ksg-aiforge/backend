@@ -36,6 +36,33 @@ func (s *seedStore) SeedFile(
 	return len(urls), false, nil
 }
 
+func (s *seedStore) SeededFiles(context.Context) (map[string]struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	keys := make(map[string]struct{}, len(s.files))
+	for key := range s.files {
+		keys[key] = struct{}{}
+	}
+
+	return keys, nil
+}
+
+// queued is the number of distinct URLs in the fake queue.
+func (s *seedStore) queued() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	unique := map[string]struct{}{}
+	for _, urls := range s.files {
+		for _, u := range urls {
+			unique[u.URL] = struct{}{}
+		}
+	}
+
+	return len(unique)
+}
+
 func urlset(locs ...string) string {
 	var out strings.Builder
 	out.WriteString(
@@ -262,5 +289,72 @@ func TestSeederSkipsAddressesOnOtherHosts(t *testing.T) {
 				t.Errorf("queued a foreign address %s", u.URL)
 			}
 		}
+	}
+}
+
+func TestSeederRestartDownloadsOnlyTheIndexAndKeepsTheQueue(t *testing.T) {
+	server, requests := newSitemapServer(t)
+	store := &seedStore{}
+
+	if _, err := runSeeder(t, server, store, catalog.SeederSettings{}); err != nil {
+		t.Fatal(err)
+	}
+	queued := store.queued()
+	*requests = nil
+
+	for restart := range 2 {
+		report, err := runSeeder(t, server, store, catalog.SeederSettings{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Inserted != 0 || report.Skipped != 3 || report.Files != 3 {
+			t.Fatalf("restart %d: unexpected report %+v", restart, report)
+		}
+		if store.queued() != queued {
+			t.Fatalf("restart %d changed the queue: %d, was %d", restart, store.queued(), queued)
+		}
+	}
+
+	if got := strings.Join(*requests, ","); got != "/https-sitemap.xml,/https-sitemap.xml" {
+		t.Fatalf("a restart must request only the sitemap index, got %v", *requests)
+	}
+}
+
+func TestSeederDownloadsOnlyMissingFiles(t *testing.T) {
+	server, requests := newSitemapServer(t)
+	store := &seedStore{files: map[string][]entities.CatalogSeedURL{
+		"softwareProducts-1.xml": {{URL: server.URL + "/kaspersky/kis-1/"}},
+		"hardwareProducts.xml":   {{URL: server.URL + "/canon/c-6/"}},
+	}}
+
+	report, err := runSeeder(t, server, store, catalog.SeederSettings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Skipped != 2 || report.Inserted != 1 {
+		t.Fatalf("unexpected report %+v", report)
+	}
+	if got, want := strings.Join(*requests, ","), "/https-sitemap.xml,/sitemap/softwareProducts-2.xml"; got != want {
+		t.Fatalf("requested %s, want %s", got, want)
+	}
+}
+
+func TestSeederTrialKeyDoesNotSkipTheFullRunButSkipsItself(t *testing.T) {
+	server, requests := newSitemapServer(t)
+	store := &seedStore{}
+
+	if _, err := runSeeder(t, server, store, catalog.SeederSettings{SeedLimit: 2}); err != nil {
+		t.Fatal(err)
+	}
+	*requests = nil
+
+	again, err := runSeeder(t, server, store, catalog.SeederSettings{SeedLimit: 2})
+	if err != nil || again.Skipped != 3 || len(*requests) != 1 {
+		t.Fatalf("the same trial must be skipped without downloads: %+v, %v, %v", again, err, *requests)
+	}
+
+	full, err := runSeeder(t, server, store, catalog.SeederSettings{})
+	if err != nil || full.Skipped != 0 || len(*requests) != 5 {
+		t.Fatalf("the full run must download all files: %+v, %v, %v", full, err, *requests)
 	}
 }
