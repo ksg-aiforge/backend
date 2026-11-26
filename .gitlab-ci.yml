@@ -106,6 +106,8 @@ deploy_selectel:
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
 
+# The catalog release has no migration hook: deploy_selectel (agent init) applies the schema first, which is
+# why this job waits for it (no artifacts are needed from it).
 deploy_catalog:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
   stage: deploy
@@ -115,6 +117,8 @@ deploy_catalog:
     - build_selectel
     - job: config_selectel
       artifacts: true
+    - job: deploy_selectel
+      artifacts: false
   variables:
     PROJECT_NAME: ai-forge-catalog
     VALUES_FILE: .helm/values.ai-forge.catalog.yaml
