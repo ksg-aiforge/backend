@@ -60,6 +60,32 @@ render_job() (
     $CI_COMMIT_SHA $CI_PIPELINE_ID $PLATFORM_CONFIG_NAME' < "$root/.helm/catalog-job.yaml"
 )
 
+publish_import_template() {
+  local job
+  job=$(render_job import "$import_job" 172800 86400 \
+    --seed auto --rps 4 --workers 16 --max-failure-ratio 0.5 --failure-pause 10m \
+    --priority-vendors astralinux,contentai,kripto-pro,cyberprotect,drweb,kaspersky,pro32,yandex,basealt,positive-technologies,redsoft,usergate)
+  check_revision
+  check_legacy
+  {
+    cat <<EOF
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: $import_job
+spec:
+  schedule: "0 0 * * *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+EOF
+    # A JobTemplateSpec takes the Job's metadata and spec. The operator supplies the Job name.
+    sed -n '/^metadata:$/,$p' <<< "$job" | sed '/^  name: /d; s/^/    /'
+  } | kube apply -f -
+}
+
 job_uid() { jq -er '.metadata.uid | strings | select(test("^[a-z0-9-]+$"))'; }
 
 logs_for_uid() {
@@ -103,12 +129,9 @@ wait_job() {
 
 operation=${1:-}
 case $operation in
-  import)
-    name=$import_job deadline=172800 ttl=86400
-    seed=${CATALOG_SEED:-auto}
-    [[ $seed == auto || $seed == off || $seed == only ]] || die 'CATALOG_SEED must be auto, off or only'
-    args=(--seed "$seed" --rps 4 --workers 16 --max-failure-ratio 0.5 --failure-pause 10m
-      --priority-vendors astralinux,contentai,kripto-pro,cyberprotect,drweb,kaspersky,pro32,yandex,basealt,positive-technologies,redsoft,usergate)
+  publish-template)
+    publish_import_template
+    exit
     ;;
   status)
     [[ ${CI_JOB_ID:-} =~ ^[0-9]+$ ]] || die 'Missing CI job ID'
@@ -129,17 +152,11 @@ case $operation in
     logs_for_uid "$(job_uid <<< "$job")"
     exit
     ;;
-  *) die 'Usage: catalog_job.sh import|status|feed|logs';;
+  *) die 'Usage: catalog_job.sh publish-template|status|feed|logs';;
 esac
 
 manifest=$(render_job "$operation" "$name" "$deadline" "$ttl" "${args[@]}")
-if [[ $operation == import ]]; then
-  check_revision
-  check_legacy
-fi
 job=$(kube create -f - -o json <<< "$manifest")
 uid=$(job_uid <<< "$job")
 printf 'Created Job %s (UID %s)\n' "$name" "$uid"
-if [[ $operation != import ]]; then
-  wait_job "$name" "$uid" "$((deadline + 30))"
-fi
+wait_job "$name" "$uid" "$((deadline + 30))"

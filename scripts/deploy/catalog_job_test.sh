@@ -50,6 +50,10 @@ case "$1 $2" in
       printf '%s\n' '{"items":[]}'
     fi
     ;;
+  'apply -f')
+    cat > manifest
+    printf '%s\n' 'cronjob.batch/ai-forge-catalog-import configured'
+    ;;
   'create -f')
     cat > manifest
     if [[ ${CREATE_MODE:-} == duplicate ]]; then
@@ -79,28 +83,32 @@ absent() {
   fi
 }
 
-run import
+run publish-template
+grep -Fqx 'kind: CronJob' "$fixture/manifest"
 grep -Fq 'name: ai-forge-catalog-import' "$fixture/manifest"
+grep -Fqx '  suspend: true' "$fixture/manifest"
+grep -Fqx '  jobTemplate:' "$fixture/manifest"
+grep -Fqx '    spec:' "$fixture/manifest"
 grep -Fq "image: $repo@$digest" "$fixture/manifest"
 grep -Fq "name: $PLATFORM_CONFIG_NAME" "$fixture/manifest"
 grep -Fq '"--seed","auto"' "$fixture/manifest"
 grep -Fq 'activeDeadlineSeconds: 172800' "$fixture/manifest"
 absent --seed-limit "$fixture/manifest"
-if CREATE_MODE=duplicate run import; then exit 1; fi
-absent '^(apply|delete|replace|patch) ' "$fixture/calls"
-LEGACY_MODE=stopped CATALOG_SEED=off run import
-grep -Fq '"--seed","off"' "$fixture/manifest"
+LEGACY_MODE=stopped run publish-template
+absent '^(create|delete|replace|patch) ' "$fixture/calls"
 
 for mode in active stale orphan custom; do
   : > "$fixture/calls"
-  if LEGACY_MODE=$mode run import; then exit 1; fi
-  absent '^create ' "$fixture/calls"
+  if LEGACY_MODE=$mode run publish-template; then exit 1; fi
+  absent '^(apply|create) ' "$fixture/calls"
 done
 
 : > "$fixture/calls"
-if REMOTE_SHA=stale run import; then exit 1; fi
+if REMOTE_SHA=stale run publish-template; then exit 1; fi
 [[ ! -s $fixture/calls ]]
-if PLATFORM_CONFIG_NAME= run import; then exit 1; fi
+if PLATFORM_CONFIG_NAME= run publish-template; then exit 1; fi
+[[ ! -s $fixture/calls ]]
+if run import; then exit 1; fi
 [[ ! -s $fixture/calls ]]
 
 REMOTE_SHA=stale run status | grep -Fq 'catalog report'
@@ -109,6 +117,7 @@ absent --publish-latest "$fixture/manifest"
 REMOTE_SHA=stale run feed
 grep -Fq 'name: ai-forge-catalog-feed' "$fixture/manifest"
 absent --publish-latest "$fixture/manifest"
+if CREATE_MODE=duplicate run feed; then exit 1; fi
 if JOB_STATE=Failed CATALOG_FEED_PUBLISH_LATEST=true run feed; then exit 1; fi
 grep -Fq '"--publish-latest"' "$fixture/manifest"
 output=$(LOG_MODE=missing run status)
