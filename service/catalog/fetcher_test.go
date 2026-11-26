@@ -45,3 +45,43 @@ func TestFetcherBodyLimitAndStatus(t *testing.T) {
 		t.Fatalf("default limit %d", catalog.DefaultMaxBodyBytes)
 	}
 }
+
+func TestFetcherRedirects(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/card/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/family/?redirect=1", http.StatusMovedPermanently)
+	})
+	mux.HandleFunc("/family/", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("family")) })
+	mux.HandleFunc("/same", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("redirect") == "" {
+			http.Redirect(w, r, "/same?redirect=1", http.StatusMovedPermanently)
+
+			return
+		}
+		_, _ = w.Write([]byte("same"))
+	})
+	mux.HandleFunc("/slash/", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("slash")) })
+
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	fetcher := catalog.NewFetcher(server.Client(), "test-agent")
+
+	_, err := fetcher.Fetch(context.Background(), server.URL+"/card/")
+	var redirect *catalog.RedirectError
+	if !errors.Is(err, catalog.ErrRedirected) || !errors.As(err, &redirect) ||
+		redirect.FinalURL != server.URL+"/family/?redirect=1" {
+
+		t.Fatalf("redirect to another path: %v", err)
+	}
+
+	body, err := fetcher.Fetch(context.Background(), server.URL+"/same")
+	if err != nil || string(body) != "same" {
+		t.Fatalf("redirect to the same path with a query: %q, %v", body, err)
+	}
+
+	body, err = fetcher.Fetch(context.Background(), server.URL+"/slash")
+	if err != nil || string(body) != "slash" {
+		t.Fatalf("redirect to the same path with a slash: %q, %v", body, err)
+	}
+}
