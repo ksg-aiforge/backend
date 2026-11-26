@@ -19,6 +19,7 @@ func (m *Manager) Poll(ctx context.Context, id string, mode entities.Procurement
 	poll, err := m.beginPoll(ctx, id, mode, settings.ReconcileInterval)
 	if errors.Is(err, storage.ErrPollActive) ||
 		(err == nil && poll.Token == "" && mode == entities.ProcurementPollReconcile) {
+
 		return nil
 	}
 	if err != nil {

@@ -52,11 +52,11 @@ func procurementServices(
 
 	manager := procurement.New(db, objects, settings)
 	manager.SetMetrics(procurement.NewMetrics(registry))
-	services := []runtime.Service{
-		worker.New(manager, log, entities.ProcurementStageCard),
-		worker.New(manager, log, entities.ProcurementStageAttachment),
+	services := procurementWorkers(config, manager, log)
+	services = append(
+		services,
 		worker.NewScheduler(log, "collecting procurement metrics", manager.CollectMetrics, 30*time.Second),
-	}
+	)
 	for _, item := range config.Sources {
 		schedule := func(ctx context.Context) error { return manager.ScheduleDue(ctx, item.ID) }
 		services = append(
@@ -66,7 +66,7 @@ func procurementServices(
 		services = append(services, worker.NewPoller(
 			manager, log, item.ID, entities.ProcurementPollIncremental, item.DiscoveryInterval,
 		))
-		if !settings[item.ID].Connector.Capabilities().UpdatesKnownRecords {
+		if settings[item.ID].Connector.Capabilities().UnorderedPublication {
 			services = append(services, worker.NewPoller(
 				manager, log, item.ID, entities.ProcurementPollReconcile, min(item.ReconcileInterval, 15*time.Minute),
 			))
@@ -74,6 +74,18 @@ func procurementServices(
 	}
 
 	return services, nil
+}
+
+func procurementWorkers(config ProcurementConfig, manager worker.WorkManager, log *slog.Logger) []runtime.Service {
+	services := make([]runtime.Service, 0, config.CardWorkers+config.AttachmentWorkers)
+	for range config.CardWorkers {
+		services = append(services, worker.New(manager, log, entities.ProcurementStageCard))
+	}
+	for range config.AttachmentWorkers {
+		services = append(services, worker.New(manager, log, entities.ProcurementStageAttachment))
+	}
+
+	return services
 }
 
 type connectorDefinition struct {
@@ -90,8 +102,8 @@ func connector[T source.Connector](endpoint string, build func(*http.Client, *ur
 	}
 }
 
-func newSource(cfg SourceConfig) (source.Connector, error) {
-	registry := map[string]connectorDefinition{
+func configuredSources() map[string]connectorDefinition {
+	return map[string]connectorDefinition{
 		bidzaar.ID:     connector(bidzaar.DefaultURL, bidzaar.New),
 		clickmarket.ID: connector(clickmarket.DefaultURL, clickmarket.New),
 		mosreg.ID:      connector(mosreg.DefaultURL, mosreg.New),
@@ -101,7 +113,25 @@ func newSource(cfg SourceConfig) (source.Connector, error) {
 		rts.ID:         connector(rts.DefaultURL, rts.New),
 		tektorg.ID:     connector(tektorg.DefaultURL, tektorg.New),
 	}
-	definition, ok := registry[cfg.ID]
+}
+
+func validateSources(config ProcurementConfig) error {
+	definitions := configuredSources()
+	if !config.AllowPartialSources && len(config.Sources) != len(definitions) {
+		return errors.New("procurement.sources must include all eight sources")
+	}
+
+	for _, item := range config.Sources {
+		if _, exists := definitions[item.ID]; !exists {
+			return fmt.Errorf("unknown procurement source %q", item.ID)
+		}
+	}
+
+	return nil
+}
+
+func newSource(cfg SourceConfig) (source.Connector, error) {
+	definition, ok := configuredSources()[cfg.ID]
 	if !ok {
 		return nil, fmt.Errorf("unknown procurement source %q", cfg.ID)
 	}

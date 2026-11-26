@@ -77,6 +77,8 @@ deploy_selectel:
     - job: config_selectel
       artifacts: true
   resource_group: ai-forge-agent
+  environment:
+    name: ai-forge
   script:
     - |
       set -eu
@@ -84,6 +86,15 @@ deploy_selectel:
       : "${AI_FORGE_KUBE_CONTEXT:?Set the Kubernetes context}"
       : "${AI_FORGE_IMAGE_REPOSITORY:?Set the AI Forge image repository}"
       : "${AI_FORGE_IMAGE_PULL_SECRET:?Set the image pull Secret name}"
+      live_ref="$(git ls-remote --exit-code origin "refs/heads/$CI_DEFAULT_BRANCH" 2>/dev/null)" || {
+        echo "Cannot verify the current default-branch revision" >&2
+        exit 1
+      }
+      live_sha="$(printf '%s' "$live_ref" | cut -f1)"
+      if [ "$live_sha" != "$CI_COMMIT_SHA" ]; then
+        echo "This pipeline has been superseded by a newer default-branch revision" >&2
+        exit 1
+      fi
       printf '%s' "$SCR_PASS" | helm registry login cr.selcloud.ru --username "$SCR_USER" --password-stdin
       helm upgrade --install "$AI_FORGE_RELEASE" oci://cr.selcloud.ru/helm-chart/limits-chart \
         --kube-context "$AI_FORGE_KUBE_CONTEXT" \

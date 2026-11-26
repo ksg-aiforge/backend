@@ -82,23 +82,21 @@ func endOfResults(root *html.Node, page, cards int) (bool, error) {
 		fields[source.Attr(node, "name")] = source.Attr(node, "value")
 	}
 
-	if reported, err := strconv.Atoi(fields["Page"]); err == nil && reported != page {
+	if reported, err := strconv.Atoi(fields["Page"]); err != nil || reported != page {
 		return false, errors.New("RTS aggregator returned a different page")
 	}
 	total, err := strconv.Atoi(fields["AllCount"])
-	if err != nil {
-		if cards == 0 {
-			return false, errors.New("RTS aggregator list markup is missing")
-		}
-		return true, nil
+	if err != nil || total < 0 {
+		return false, errors.New("RTS aggregator result count is missing")
 	}
 	size, err := strconv.Atoi(fields["PageSize"])
 	if err != nil || size < 1 {
 		return false, errors.New("RTS aggregator page size is missing")
 	}
 	last := page*size >= total
-	if cards == 0 && !last {
-		return false, errors.New("RTS aggregator ended the list before the reported total")
+	expected := min(size, max(0, total-(page-1)*size))
+	if cards < expected {
+		return false, errors.New("RTS aggregator returned fewer cards than the reported page size")
 	}
 
 	return last, nil

@@ -25,7 +25,8 @@ func TestFabrikantPublicationRange(t *testing.T) {
 		_, _ = w.Write([]byte(`<div class="mte-grid"><table><tr>
 			<td class="row-publication_datetime">25.11.2026 12:30</td>
 			<td><a href="/44/procedure/zmo/0839500000226900127?backurl=ignored">Test procurement</a></td>
-		</tr></table></div>`))
+		</tr></table><ul class="pagination pull-left"><li class="active"><span>1</span></li>
+			<li class="disabled"><span>→</span></li></ul></div>`))
 	}))
 	t.Cleanup(server.Close)
 	endpoint, err := url.Parse(server.URL)
@@ -42,4 +43,20 @@ func TestFabrikantPublicationRange(t *testing.T) {
 	require.Len(t, page.Observations, 1)
 	require.Equal(t, "0839500000226900127", page.Observations[0].Number)
 	require.Equal(t, server.URL+"/44/procedure/zmo/0839500000226900127", page.Observations[0].URL)
+}
+
+func TestTruncatedListCannotCompletePoll(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(
+			[]byte(
+				`<div class="mte-grid"><table><tr><td><a href="/44/procedure/zmo/123">Test</a></td></tr></table></div>`,
+			),
+		)
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	result, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
+	require.Error(t, err)
+	require.False(t, result.End)
 }

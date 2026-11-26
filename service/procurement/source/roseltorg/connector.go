@@ -70,7 +70,10 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		}
 	}
 
-	result.End = source.FirstClass(root, "pagination__btn--next") == nil
+	result.End, err = pageBoundary(root, page-1)
+	if err != nil {
+		return result, err
+	}
 	if !result.End && len(result.Observations) == 0 {
 		return result, errors.New("roseltorg returned an empty page with pagination")
 	}
@@ -79,6 +82,47 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	}
 
 	return result, nil
+}
+
+func pageBoundary(root *html.Node, current int) (bool, error) {
+	pager := source.FirstClass(root, "pagination")
+	if pager == nil {
+		return false, errors.New("roseltorg pagination is missing")
+	}
+	active := source.FirstClass(pager, "pagination__link--active")
+	if active == nil || pageIndex(active) != current {
+		return false, errors.New("roseltorg returned a different page")
+	}
+	next := source.FirstClass(pager, "pagination__btn--next")
+	if next != nil {
+		if pageIndex(next) != current+1 {
+			return false, errors.New("roseltorg next page does not match the current page")
+		}
+		return false, nil
+	}
+	if source.FirstClass(pager, "pagination__separator") != nil {
+		return false, errors.New("roseltorg pagination is missing the continuation")
+	}
+	for marker := range source.Elements(pager, "button") {
+		if source.HasClass(marker, "pagination__link") && pageIndex(marker) > current {
+			return false, errors.New("roseltorg pagination has later pages without a continuation")
+		}
+	}
+
+	return true, nil
+}
+
+func pageIndex(marker *html.Node) int {
+	address, err := url.Parse(source.Attr(marker, "data-href"))
+	if err != nil {
+		return -1
+	}
+	page, err := strconv.Atoi(address.Query().Get("page"))
+	if err != nil || page < 0 {
+		return -1
+	}
+
+	return page
 }
 
 func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Card, error) {

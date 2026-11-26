@@ -176,6 +176,15 @@ func (s *Storage) saveSummary(ctx context.Context, summary entities.ProcurementS
 		return fmt.Errorf("recording procurement observation time: %w", err)
 	}
 
+	_, err = db.ExecContext(ctx, `
+		UPDATE procurement_work SET retry_at = now(), attempts = 0, last_error = NULL
+		WHERE (source, external_id, stage, file_key) = ($1, $2, 'card', '')
+		AND retry_at IS NULL AND last_error IN ('http_403', 'http_404', 'http_410')
+	`, dbKey.Source, dbKey.ExternalID)
+	if err != nil {
+		return fmt.Errorf("reviving unavailable procurement card: %w", err)
+	}
+
 	return nil
 }
 

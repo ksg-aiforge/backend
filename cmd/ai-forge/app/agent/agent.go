@@ -42,6 +42,9 @@ func NewCommand(version string) *cobra.Command {
 }
 
 func run(ctx context.Context, config *Config, log *slog.Logger) error {
+	if err := validateSources(config.Procurement); err != nil {
+		return fmt.Errorf("validating procurement sources: %w", err)
+	}
 	client, err := s3.New(config.S3)
 	if err != nil {
 		return fmt.Errorf("initializing object storage: %w", err)

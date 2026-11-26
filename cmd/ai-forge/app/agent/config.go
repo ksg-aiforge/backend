@@ -59,7 +59,10 @@ type Schedule struct {
 type ProcurementConfig struct {
 	Schedule `yaml:",inline"`
 
-	Sources []SourceConfig `yaml:"sources"`
+	Sources             []SourceConfig `yaml:"sources"`
+	AllowPartialSources bool           `yaml:"allowPartialSources"`
+	CardWorkers         int            `yaml:"cardWorkers"`
+	AttachmentWorkers   int            `yaml:"attachmentWorkers"`
 }
 
 type SourceConfig struct {
@@ -143,6 +146,16 @@ func (c *ProcurementConfig) applyDefaults() error {
 		ReconcileInterval: 24 * time.Hour,
 		Overlap:           time.Hour,
 	})
+
+	if c.CardWorkers < 0 || c.AttachmentWorkers < 0 {
+		return errors.New("worker counts cannot be negative")
+	}
+	if c.CardWorkers == 0 {
+		c.CardWorkers = 4
+	}
+	if c.AttachmentWorkers == 0 {
+		c.AttachmentWorkers = 3
+	}
 
 	ids := make(map[string]struct{}, len(c.Sources))
 	for i := range c.Sources {

@@ -21,7 +21,8 @@ func (s *Storage) enqueueWork(
 		VALUES ($1, $2, $3, $4, now())
 		ON CONFLICT (source, external_id, stage, file_key) DO UPDATE SET
 			retry_at = now(), lease_token = NULL, lease_until = NULL, attempts = 0, last_error = NULL
-		WHERE $5
+		WHERE $5 OR (procurement_work.retry_at IS NULL
+			AND procurement_work.last_error IN ('http_403', 'http_404', 'http_410'))
 	`, key.Source, key.ExternalID, string(stage), file, reset)
 	if err != nil {
 		return fmt.Errorf("enqueuing procurement %s: %w", stage, err)

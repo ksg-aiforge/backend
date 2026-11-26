@@ -64,7 +64,10 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		seen[summary.Key.ExternalID] = true
 		result.Observations = append(result.Observations, summary)
 	}
-	result.End = !hasNextPage(root, page)
+	result.End, err = pageBoundary(root, page)
+	if err != nil {
+		return result, err
+	}
 	if !result.End {
 		result.NextCursor = strconv.Itoa(page + 1)
 	}
@@ -110,19 +113,36 @@ func (c *Connector) summary(row *html.Node) entities.ProcurementSummary {
 	return entities.ProcurementSummary{}
 }
 
-func hasNextPage(root *html.Node, current int) bool {
-	for link := range source.Elements(root, "a") {
-		parsed, err := url.Parse(source.Attr(link, "href"))
-		if err != nil || !strings.HasPrefix(parsed.Path, "/44/catalog/procedure") {
+func pageBoundary(root *html.Node, current int) (bool, error) {
+	pager := source.FirstClass(root, "mte-grid-paginator")
+	if pager == nil {
+		pager = source.FirstClass(root, "pagination")
+	}
+	if pager == nil {
+		return false, errors.New("fabrikant pagination is missing")
+	}
+	active := source.FirstClass(pager, "active")
+	reported, err := strconv.Atoi(source.Text(active))
+	if err != nil || reported != current {
+		return false, errors.New("fabrikant returned a different page")
+	}
+
+	for marker := range source.Elements(pager, "li") {
+		if source.Text(marker) == "→" && source.HasClass(marker, "disabled") {
+			return true, nil
+		}
+	}
+	for link := range source.Elements(pager, "a") {
+		parsed, parseErr := url.Parse(source.Attr(link, "href"))
+		if parseErr != nil {
 			continue
 		}
-		number, err := strconv.Atoi(parsed.Query().Get("page"))
-		if err == nil && number > current {
-			return true
+		if number, numberErr := strconv.Atoi(parsed.Query().Get("page")); numberErr == nil && number == current+1 {
+			return false, nil
 		}
 	}
 
-	return false
+	return false, errors.New("fabrikant pagination has no validated next or last page")
 }
 
 func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Card, error) {

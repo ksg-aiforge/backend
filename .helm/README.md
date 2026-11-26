@@ -2,11 +2,13 @@
 
 Пайплайн основной ветки собирает образ, публикует версию ConfigMap и выпускает
 `ai-forge-agent` в существующий namespace `ai-forge`. Job `ai-forge-agent-init`
-выполняет миграции перед установкой и обновлением агента.
+выполняет миграции перед установкой и обновлением агента. Стадия deploy под
+блокировкой релиза сверяет коммит с текущей основной веткой перед Helm.
 
 1. Подготовить бакет S3 проекта и указать его имя и endpoint в копии
    `agent.config.example.yaml`. Загрузить заполненный YAML как файловую переменную
-   GitLab CI/CD `AI_FORGE_AGENT_CONFIG`. YAML содержит пути к смонтированным файлам.
+   GitLab CI/CD `AI_FORGE_AGENT_CONFIG`. YAML содержит пути к смонтированным
+   файлам и восемь согласованных источников.
 2. Настроить `AI_FORGE_KUBE_CONTEXT`, `AI_FORGE_IMAGE_REPOSITORY`,
    `AI_FORGE_IMAGE_PULL_SECRET`, `SCR_URL`, `SCR_USER` и `SCR_PASS`.
    Образ должен быть доступен из `ai-forge`. Secret `ai-forge-s3-client` содержит
