@@ -289,3 +289,16 @@ func TestParseCollapsesCategorySpaces(t *testing.T) {
 		t.Fatalf("categories: %q / %q, %v", got.Category1, got.Category2, err)
 	}
 }
+
+func TestParseCompletesSchemeRelativeImages(t *testing.T) {
+	t.Parallel()
+
+	page := []byte(`<html><body><h1 class="b-product-head__name">Card</h1>
+		<ul class="b-hardware-gallery__list"><li><img src="//img.softline.com/mcf/ab/img1/origin-0x0.jpg"></li></ul>
+		<script>{"product": {"id": 7, "price": "1"}}</script></body></html>`)
+
+	got, err := parser.Parse(page, "https://store.softline.ru/zoho/card-7")
+	if err != nil || len(got.Images) != 1 || got.Images[0] != "https://img.softline.com/mcf/ab/img1/origin-0x0.jpg" {
+		t.Fatalf("images: %v, %v", got.Images, err)
+	}
+}

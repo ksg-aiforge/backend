@@ -98,7 +98,12 @@ func images(root *html.Node) []string {
 // galleryCandidate parses https://img.softline.com/mcf/<hash>/<image id>/<mode>-<opts>-<W>x<H>.<ext>;
 // the original ("origin", 0x0) counts as the largest.
 func galleryCandidate(src string) (string, galleryImage, bool) {
-	parsed, err := url.Parse(strings.TrimSpace(src))
+	src = strings.TrimSpace(src)
+	if strings.HasPrefix(src, "//") {
+		src = "https:" + src // A scheme-relative address.
+	}
+
+	parsed, err := url.Parse(src)
 	if err != nil || parsed.Host != imageHost {
 		return "", galleryImage{}, false
 	}
