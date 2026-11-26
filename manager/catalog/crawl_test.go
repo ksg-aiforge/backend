@@ -337,7 +337,8 @@ func TestCrawlBackoffAndForbidden(t *testing.T) {
 		"5xx third attempt":  {http.StatusBadGateway, 2, "http_502", 4 * time.Minute},
 		"5xx capped":         {http.StatusBadGateway, 20, "http_502", 64 * time.Minute},
 		"403 first attempt":  {http.StatusForbidden, 0, "http_403", time.Minute},
-		"403 second attempt": {http.StatusForbidden, 1, "http_403", 0},
+		"403 second attempt": {http.StatusForbidden, 1, "http_403", 2 * time.Minute},
+		"403 fourth attempt": {http.StatusForbidden, 3, "http_403", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(tc.status) }, zohoPath)

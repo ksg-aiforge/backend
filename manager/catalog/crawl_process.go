@@ -23,6 +23,9 @@ import (
 
 const rawMediaType = "application/gzip"
 
+// forbiddenAttempts is the number of requests after which a page that keeps answering 403 is given up.
+const forbiddenAttempts = 4
+
 var slugProductID = regexp.MustCompile(`-(\d+)$`)
 
 // process handles one claimed card and reports whether the request counts towards the failure window.
@@ -113,8 +116,9 @@ func (c *crawler) handleFetchError(ctx context.Context, claim entities.CatalogCl
 
 // classify chooses the retry policy for a failed download, following manager/procurement/card.go: an
 // exponential delay, the Retry-After of a 429 when it is longer, and a final refusal for a forbidden page
-// after the second attempt. The second result tells whether the failure says something about the site's
-// health rather than about the page.
+// once forbiddenAttempts requests were made (claim.Attempt counts the current one, the claim increments it).
+// The second result tells whether the failure says something about the site's health rather than about the
+// page.
 func (c *crawler) classify(claim entities.CatalogClaim, cause error) (entities.CatalogFailure, bool) {
 	var httpErr *source.HTTPError
 	switch {
@@ -125,7 +129,7 @@ func (c *crawler) classify(claim entities.CatalogClaim, cause error) (entities.C
 		case http.StatusTooManyRequests:
 			return c.retry(claim, reason, httpErr.RetryAfter), true
 		case http.StatusForbidden:
-			if claim.Attempt >= 2 {
+			if claim.Attempt >= forbiddenAttempts {
 				return entities.CatalogFailure{Reason: reason}, true
 			}
 
