@@ -1,0 +1,368 @@
+[
+  {
+    "file": "zoho_87026-6n-251900.html.gz",
+    "url": "https://store.softline.ru/zoho/87026-6n-251900/",
+    "productId": 251900,
+    "vendorSlug": "zoho",
+    "vendor": "Zoho Corporation Pvt. Ltd.",
+    "sku": "87026.6N",
+    "name": "Zoho Corporation Pvt. Ltd. Zoho ManageEngine ADManager Plus (бессрочная лицензия Professional Edition), fee for 1 Domain (Unrestricted Objects) with 2 help desk Technicians",
+    "type": "software",
+    "category1": "Управление бизнесом, CRM/ERP",
+    "category2": "Системы автоматизации",
+    "price": "472912",
+    "hasVat": true,
+    "vatPercent": 22,
+    "minQuantity": 1,
+    "descriptionPrefix": "Программное обеспечение Zoho ManageEngine ADManager Plus – простой и легкий в использовании инструмент управления.",
+    "params": [
+      {
+        "name": "Версия",
+        "value": "Бессрочная лицензия Professional Edition"
+      },
+      {
+        "name": "Номер версии",
+        "value": "6.6"
+      },
+      {
+        "name": "Способ доставки",
+        "value": "Электронный"
+      },
+      {
+        "name": "Тип лицензии",
+        "value": "Полная версия"
+      },
+      {
+        "name": "Срок действия",
+        "value": "бессрочная лицензия"
+      },
+      {
+        "name": "Тип организации",
+        "value": "Коммерческая"
+      }
+    ],
+    "images": [
+      "https://img.softline.com/mcf/bac28011b51195f4828ed164057f0f6b/eecb45d31dacfeecb901/origin-dec-0x0.jpg"
+    ]
+  },
+  {
+    "file": "drweb_lbw-bk-36m-21-a3-522496.html.gz",
+    "url": "https://store.softline.ru/drweb/lbw-bk-36m-21-a3-522496/",
+    "productId": 522496,
+    "vendorSlug": "drweb",
+    "vendor": "Доктор Веб",
+    "sku": "LBW-BK-36M-21-A3",
+    "name": "Доктор Веб Комплексная защита, без компонентов на 3 года на 21 ПК",
+    "type": "software",
+    "category1": "Антивирусы и безопасность",
+    "category2": "Антивирусы для организаций",
+    "price": "80192.06",
+    "hasVat": false,
+    "vatPercent": 22,
+    "minQuantity": 1,
+    "descriptionPrefix": "Программное обепечение Dr.Web Desktop Security Suite",
+    "params": [
+      {
+        "name": "Версия",
+        "value": "Комплексная защита, без компонентов"
+      },
+      {
+        "name": "Способ доставки",
+        "value": "Электронный"
+      },
+      {
+        "name": "Тип лицензии",
+        "value": "Базовая"
+      },
+      {
+        "name": "Срок действия",
+        "value": "36 мес."
+      },
+      {
+        "name": "Конечный пользователь",
+        "value": "Юрлицо"
+      },
+      {
+        "name": "К-во пользователей",
+        "value": "21"
+      }
+    ],
+    "images": [
+      "https://img.softline.com/mcf/45fc6b18ec6659cc205c60147f6f2873/a0786663a1e37a078b01/origin-dec-0x0.jpg"
+    ]
+  },
+  {
+    "file": "zoho_83607-7nlrd2-347560.html.gz",
+    "url": "https://store.softline.ru/zoho/83607-7nlrd2-347560/",
+    "productId": 347560,
+    "vendorSlug": "zoho",
+    "vendor": "Zoho Corporation Pvt. Ltd.",
+    "sku": "83607.7NLRD2",
+    "name": "Zoho Corporation Pvt. Ltd. Zoho ManageEngine SupportCenter (бессрочная лицензия Plus Multi-Language Professional Edition Perpetual), fee for 10 Concurrent Sessions for Remote Desktop(Zoho Meeting)",
+    "type": "software",
+    "category1": "Управление бизнесом, CRM/ERP",
+    "category2": "Системы автоматизации",
+    "price": null,
+    "hasVat": false,
+    "vatPercent": 0,
+    "minQuantity": 1,
+    "descriptionPrefix": "Zoho ManageEngine SupportCenter – это программное обеспечение для поддержки клиентов через Интернет",
+    "params": [
+      {
+        "name": "Версия",
+        "value": "Бессрочная лицензия Plus Multi-Language Professional Edition Perpetual"
+      },
+      {
+        "name": "Способ доставки",
+        "value": "Электронный"
+      },
+      {
+        "name": "Тип лицензии",
+        "value": "Полная версия"
+      },
+      {
+        "name": "Срок действия",
+        "value": "бессрочная лицензия"
+      },
+      {
+        "name": "Тип организации",
+        "value": "Коммерческая"
+      }
+    ],
+    "images": [
+      "https://img.softline.com/mcf/96bdba7799496b3609740a1edfe8dcba/2235d615e93bb2236f01/origin-dec-0x0.jpg"
+    ]
+  },
+  {
+    "file": "cactus_cs-cli521c-m-y-96189.html.gz",
+    "url": "https://store.softline.ru/cactus/cs-cli521c-m-y-96189/",
+    "productId": 96189,
+    "vendorSlug": "cactus",
+    "vendor": "Cactus",
+    "sku": "CS-CLI521C/M/Y",
+    "name": "Картридж голубой, пурпурный, желтый Cactus CS-CLI521C/M/Y",
+    "type": "hardware",
+    "category1": "Офисная техника",
+    "category2": "Расходные материалы",
+    "price": "267",
+    "hasVat": true,
+    "vatPercent": 22,
+    "minQuantity": 1,
+    "descriptionPrefix": "Струйный картридж Cactus CS-CLI521C/M/Y с набором цветных чернил для печатных устройств Canon серий",
+    "params": [
+      {
+        "name": "Партномер",
+        "value": "CS-CLI521C/M/Y"
+      },
+      {
+        "name": "Производитель принтера",
+        "value": "Canon"
+      },
+      {
+        "name": "Тип товара",
+        "value": "Картридж"
+      },
+      {
+        "name": "Цвет",
+        "value": "голубой, пурпурный, желтый"
+      },
+      {
+        "name": "Суммарный ресурс",
+        "value": "стр."
+      }
+    ],
+    "images": [
+      "https://img.softline.com/mcf/7752a98144bba54072a5cb3123e9481c/28c635d324c1228c6801/origin-dec-0x0.jpg",
+      "https://img.softline.com/mcf/6d1839e2f2273a17467aa4490af5505b/9a5645d324c129a56a01/origin-dec-0x0.jpg",
+      "https://img.softline.com/mcf/72ee86982958a38de8cd0fb0fde8fe5a/d31a75d324c12d31ac01/origin-dec-0x0.jpg",
+      "https://img.softline.com/mcf/c4d9f0a95854535a2edaa96a20403c34/2085a5d324c132086001/origin-dec-0x0.jpg"
+    ]
+  },
+  {
+    "file": "contentai_al16-02pwu003-0100-22.html.gz",
+    "url": "https://store.softline.ru/contentai/al16-02pwu003-0100-22/",
+    "productId": 22,
+    "vendorSlug": "contentai",
+    "vendor": "Content AI (ООО «Контент ИИ», ранее ABBYY Россия)",
+    "sku": "AL16-02PWU003-0100",
+    "name": "Content AI Lingvo x6 Английская, Профессиональная версия (именная лицензия Per Seat),",
+    "type": "software",
+    "category1": "Программы для работы с текстом",
+    "category2": "Словари",
+    "price": null,
+    "hasVat": true,
+    "vatPercent": 0,
+    "minQuantity": 21,
+    "descriptionPrefix": "Программное обеспечение ",
+    "params": [
+      {
+        "name": "Назначение",
+        "value": "Средний и малый бизнес"
+      },
+      {
+        "name": "Версия",
+        "value": "Профессиональная версия. Именная лицензия Per Seat"
+      },
+      {
+        "name": "Способ доставки",
+        "value": "Электронный"
+      },
+      {
+        "name": "Тип лицензии",
+        "value": "Полная версия"
+      },
+      {
+        "name": "Срок действия",
+        "value": "бессрочная лицензия"
+      },
+      {
+        "name": "Тип организации",
+        "value": "Коммерческая"
+      },
+      {
+        "name": "Язык интерфейса",
+        "value": "Английский"
+      },
+      {
+        "name": "Конечный пользователь",
+        "value": "Физлицо"
+      }
+    ],
+    "images": [
+      "https://img.softline.com/mcf/d3014d8c666bb6156b28cbcb165ce068/349ee63bea2c8349f701/origin-dec-0x0.jpg"
+    ]
+  },
+  {
+    "file": "astralinux_tccl000vm00digcpusr00-prd05-541291.html.gz",
+    "url": "https://store.softline.ru/astralinux/tccl000vm00digcpusr00-prd05-541291/",
+    "productId": 541291,
+    "vendorSlug": "astralinux",
+    "vendor": "Группа Астра",
+    "sku": "TCCL000VM00DIGCPUSR00-PRD05",
+    "name": "Группа Астра Обновления и техническая поддержка Clouden для VMmanager 6 редакции Infrastructure, Сертификат техподдержки и обновления Clouden для VMmanager 6 редакции Infrastructure на 1 физический сервер не более 2 CPU, тип \"Привилегированная\", до 5 мес.",
+    "type": "software",
+    "category1": "Облачные решения (IaaS)",
+    "category2": "Управление бизнесом (IaaS)",
+    "price": "39062",
+    "hasVat": true,
+    "vatPercent": 22,
+    "minQuantity": 1,
+    "descriptionPrefix": "Clouden – это российская платформа для централизованного управления гибридной и мультиоблачной ИТ-инфраструктурой.",
+    "params": [
+      {
+        "name": "Страна происхождения",
+        "value": "Россия"
+      },
+      {
+        "name": "Назначение",
+        "value": "Сервер"
+      },
+      {
+        "name": "Версия",
+        "value": "Обновления и техническая поддержка Clouden для VMmanager 6 редакции Infrastructure"
+      },
+      {
+        "name": "Способ доставки",
+        "value": "Электронный"
+      },
+      {
+        "name": "Тип лицензии",
+        "value": "Обновление, Техподдержка"
+      },
+      {
+        "name": "Срок действия",
+        "value": "5 мес."
+      },
+      {
+        "name": "Тип организации",
+        "value": "Коммерческая"
+      },
+      {
+        "name": "Язык интерфейса",
+        "value": "Русская версия"
+      },
+      {
+        "name": "Конечный пользователь",
+        "value": "Юрлицо"
+      }
+    ],
+    "images": [
+      "https://img.softline.com/mcf/7609d35054c23d07c6ac8fa47a8fbf7f/d197e65719fa4d198202/origin-dec-0x0.png"
+    ]
+  },
+  {
+    "file": "shtil_sr1103tl-509884.html.gz",
+    "url": "https://store.softline.ru/shtil/sr1103tl-509884/",
+    "productId": 509884,
+    "vendorSlug": "shtil",
+    "vendor": "Штиль",
+    "sku": "SR1103TL",
+    "name": "ИБП Штиль Однофазные (онлайн) SR SR1103TL (3 кВА / 2,7 кВт)",
+    "type": "hardware",
+    "category1": "Компьютерная периферия",
+    "category2": "ИБП (Источники бесперебойного питания)",
+    "price": "54065",
+    "hasVat": true,
+    "vatPercent": 22,
+    "minQuantity": 1,
+    "descriptionPrefix": "Для сетевого оборудования, компьютеров и систем безопасности\nОнлайн источник бесперебойного питания Штиль SR1103TL (без батареи)",
+    "params": [
+      {
+        "name": "Тип ИБП",
+        "value": "С двойным преобразованием (online)"
+      },
+      {
+        "name": "Размещение",
+        "value": "Встраиваемый в стойку"
+      },
+      {
+        "name": "Форма выходного сигнала",
+        "value": "Синусоида"
+      },
+      {
+        "name": "Эффективная мощность",
+        "value": "2700 Вт"
+      },
+      {
+        "name": "Выходная мощность",
+        "value": "3000 В·А"
+      },
+      {
+        "name": "Вход питания",
+        "value": "Клеммная колодка 3-проводное соединение фаза+нейтраль+земля"
+      },
+      {
+        "name": "Выходные разъемы",
+        "value": "3 × IEC 60320 C13 (на задней панели) с резервным питанием Клеммная колодка 3-проводное соединение фаза+нейтраль+земля (на задней панели) с резервным питанием"
+      }
+    ],
+    "images": [
+      "https://img.softline.com/mcf/fcb619485481b29e61ff721340681450/932c86a5a0c61932d402/origin-dec-0x0.png",
+      "https://img.softline.com/mcf/ab7501ab0671de053066e32483885315/4d4fb6a5a0c624d50502/origin-dec-0x0.png",
+      "https://img.softline.com/mcf/3d3c90ee69d3a7e3233970f58907078d/2457c6a5a0c632458702/origin-dec-0x0.png",
+      "https://img.softline.com/mcf/e505d2d94c3077b996f0b39f1d040d22/ec0796a5a0c63ec08302/origin-dec-0x0.png",
+      "https://img.softline.com/mcf/97adca2a216dfeb82115d9dc9b5cd610/9ebdf6a5a0c649ebe802/origin-dec-0x0.png"
+    ]
+  },
+  {
+    "file": "canon_fm3-7297-020-454773.html.gz",
+    "url": "https://store.softline.ru/canon/fm3-7297-020-454773/",
+    "productId": 454773,
+    "vendorSlug": "canon",
+    "vendor": "Canon",
+    "sku": "FM3-7297-020",
+    "name": "Коронатор предв. переноса/ PRE-TRANSFER CORONA ASS'Y",
+    "type": "hardware",
+    "category1": "Офисная техника",
+    "category2": "Аксессуары к офисной технике",
+    "price": "11833",
+    "hasVat": true,
+    "vatPercent": 22,
+    "minQuantity": 1,
+    "descriptionPrefix": "",
+    "params": [],
+    "images": [
+      "https://img.softline.com/mcf/b67e85248a815cb556023acd9cc70d04/f04c95d32893cf04cd02/origin-dec-0x0.png"
+    ]
+  }
+]
