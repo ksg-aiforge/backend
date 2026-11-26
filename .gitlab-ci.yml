@@ -129,11 +129,13 @@ deploy_selectel:
   when: manual
   allow_failure: true
 
-catalog_import:
+catalog_import_template:
   extends: .catalog_job
   resource_group: ai-forge-catalog
+  when: on_success
+  allow_failure: false
   script:
-    - bash scripts/deploy/catalog_job.sh import
+    - bash scripts/deploy/catalog_job.sh publish-template
 
 catalog_status:
   extends: .catalog_job
