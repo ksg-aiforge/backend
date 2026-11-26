@@ -87,7 +87,9 @@ func TestPollKeepsWatermarkAfterPageError(t *testing.T) {
 	}
 	manager := New(fake, nil, map[string]Settings{"tektorg": {Connector: c, Overlap: time.Hour}})
 
-	require.ErrorIs(t, manager.Poll(t.Context(), "tektorg", entities.ProcurementPollIncremental), pageErr)
+	performed, err := manager.Poll(t.Context(), "tektorg", entities.ProcurementPollIncremental)
+	require.ErrorIs(t, err, pageErr)
+	require.True(t, performed)
 	require.True(t, fake.finishCalled)
 	require.False(t, fake.complete)
 	require.Len(t, fake.records, 1)
@@ -102,7 +104,9 @@ func TestBootstrapPersistsFirstBoundary(t *testing.T) {
 	c := &sourceStub{pages: []source.ListPage{{End: true}}}
 	manager := New(fake, nil, map[string]Settings{"tektorg": {Connector: c, Overlap: time.Hour}})
 
-	require.NoError(t, manager.Poll(t.Context(), "tektorg", entities.ProcurementPollBootstrap))
+	performed, err := manager.Poll(t.Context(), "tektorg", entities.ProcurementPollBootstrap)
+	require.NoError(t, err)
+	require.True(t, performed)
 	require.True(t, fake.complete)
 	require.True(t, c.queries[0].From.IsZero())
 	require.Equal(t, started, c.queries[0].To)
@@ -111,7 +115,9 @@ func TestBootstrapPersistsFirstBoundary(t *testing.T) {
 	fake.started.CompletedThrough = &started
 	fake.started.StartedAt = started.Add(15 * time.Minute)
 	c.pages = []source.ListPage{{End: true}}
-	require.NoError(t, manager.Poll(t.Context(), "tektorg", entities.ProcurementPollIncremental))
+	performed, err = manager.Poll(t.Context(), "tektorg", entities.ProcurementPollIncremental)
+	require.NoError(t, err)
+	require.True(t, performed)
 	require.Equal(t, started.Add(-time.Hour), c.queries[1].From)
 }
 

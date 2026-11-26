@@ -11,19 +11,19 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
-func (m *Manager) Poll(ctx context.Context, id string, mode entities.ProcurementPollMode) error {
+func (m *Manager) Poll(ctx context.Context, id string, mode entities.ProcurementPollMode) (bool, error) {
 	settings, exists := m.sources[id]
 	if !exists {
-		return fmt.Errorf("unknown procurement source %q", id)
+		return false, fmt.Errorf("unknown procurement source %q", id)
 	}
 	poll, err := m.beginPoll(ctx, id, mode, settings.ReconcileInterval)
 	if errors.Is(err, storage.ErrPollActive) ||
 		(err == nil && poll.Token == "" && mode == entities.ProcurementPollReconcile) {
 
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("starting %s procurement poll: %w", id, err)
+		return false, fmt.Errorf("starting %s procurement poll: %w", id, err)
 	}
 
 	complete, err := m.readPages(ctx, settings, poll)
@@ -35,10 +35,10 @@ func (m *Manager) Poll(ctx context.Context, id string, mode entities.Procurement
 	err = errors.Join(err, finishErr)
 	m.observePoll(poll, err)
 	if err != nil {
-		return fmt.Errorf("polling %s: %w", id, err)
+		return true, fmt.Errorf("polling %s: %w", id, err)
 	}
 
-	return nil
+	return true, nil
 }
 
 func (m *Manager) beginPoll(
