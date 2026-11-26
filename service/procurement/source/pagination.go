@@ -53,3 +53,26 @@ func ParseDate(value string) *time.Time {
 
 	return &utc
 }
+
+func ParseMoscowDate(value string) *time.Time {
+	if parsed := ParseDate(value); parsed != nil {
+		return parsed
+	}
+	text := strings.Join(strings.Fields(value), " ")
+	moscow := time.FixedZone("MSK", 3*60*60)
+	for _, layout := range []string{
+		"02.01.2006 15:04:05 -07:00",
+		"2.1.2006 15:04:05",
+		"2.1.2006 15:04",
+		"2.1.2006",
+		"2006-01-02 15:04:05",
+	} {
+		parsed, err := time.ParseInLocation(layout, text, moscow)
+		if err == nil {
+			at := parsed.UTC()
+			return &at
+		}
+	}
+
+	return nil
+}

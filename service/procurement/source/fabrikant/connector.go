@@ -1,0 +1,235 @@
+package fabrikant
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/net/html"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
+)
+
+const (
+	ID         = "fabrikant"
+	DefaultURL = "https://44.fabrikant.ru"
+)
+
+type Connector struct {
+	client   *http.Client
+	endpoint *url.URL
+}
+
+func New(client *http.Client, endpoint *url.URL) *Connector {
+	return &Connector{client: client, endpoint: endpoint}
+}
+
+func (c *Connector) Capabilities() source.Capabilities {
+	return source.Capabilities{}
+}
+
+func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
+	page, err := source.PageNumber(query.Cursor)
+	if err != nil {
+		return source.ListPage{}, err
+	}
+	endpoint := c.listURL(query, page)
+	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: endpoint})
+	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
+	if err != nil {
+		return result, err
+	}
+
+	root, err := source.ParseHTML(raw.Data)
+	if err != nil {
+		return result, err
+	}
+	if source.FirstClass(root, "mte-grid") == nil && source.FirstClass(root, "mte-grid-paginator") == nil {
+		return result, errors.New("fabrikant registry markup is missing")
+	}
+
+	seen := make(map[string]bool)
+	for row := range source.Elements(root, "tr") {
+		summary := c.summary(row)
+		if summary.Key.ExternalID == "" || seen[summary.Key.ExternalID] {
+			continue
+		}
+		seen[summary.Key.ExternalID] = true
+		result.Observations = append(result.Observations, summary)
+	}
+	result.End = !hasNextPage(root, page)
+	if !result.End {
+		result.NextCursor = strconv.Itoa(page + 1)
+	}
+
+	return result, nil
+}
+
+func (c *Connector) listURL(query source.ListQuery, page int) *url.URL {
+	endpoint := c.endpoint.JoinPath("44/catalog/procedure")
+	values := url.Values{"page": {strconv.Itoa(page)}}
+	if query.Mode != entities.ProcurementPollIncremental {
+		endpoint = endpoint.JoinPath("requestOffer")
+	} else {
+		moscow := time.FixedZone("MSK", 3*60*60)
+		if !query.From.IsZero() {
+			values.Set("publication_datetime[from]", query.From.In(moscow).Format("02.01.2006"))
+		}
+		if !query.To.IsZero() {
+			values.Set("publication_datetime[to]", query.To.In(moscow).Format("02.01.2006"))
+		}
+	}
+	endpoint.RawQuery = values.Encode()
+
+	return endpoint
+}
+
+func (c *Connector) summary(row *html.Node) entities.ProcurementSummary {
+	for link := range source.Elements(row, "a") {
+		address, err := c.endpoint.Parse(source.Attr(link, "href"))
+		if err != nil || address.Host != c.endpoint.Host || !strings.HasPrefix(address.Path, "/44/procedure/") {
+			continue
+		}
+		address.RawQuery = ""
+		address.Fragment = ""
+		number := path.Base(address.Path)
+		return entities.ProcurementSummary{
+			Key: entities.ProcurementKey{Source: ID, ExternalID: number}, Number: number,
+			Title: source.Text(link), URL: address.String(), Status: entities.ProcurementStatusUnknown,
+			PublishedAt: source.ParseMoscowDate(source.Text(source.FirstClass(row, "row-publication_datetime"))),
+		}
+	}
+
+	return entities.ProcurementSummary{}
+}
+
+func hasNextPage(root *html.Node, current int) bool {
+	for link := range source.Elements(root, "a") {
+		parsed, err := url.Parse(source.Attr(link, "href"))
+		if err != nil || !strings.HasPrefix(parsed.Path, "/44/catalog/procedure") {
+			continue
+		}
+		number, err := strconv.Atoi(parsed.Query().Get("page"))
+		if err == nil && number > current {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Card, error) {
+	address, err := c.endpoint.Parse(query.URL)
+	if err != nil || address.Host != c.endpoint.Host || path.Base(address.Path) != query.Key.ExternalID ||
+		!strings.HasPrefix(address.Path, "/44/procedure/") {
+
+		return source.Card{}, errors.New("invalid fabrikant card URL")
+	}
+	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: address})
+	result := source.Card{Raw: []source.RawResponse{raw}}
+	if err != nil {
+		return result, err
+	}
+	root, err := source.ParseHTML(raw.Data)
+	if err != nil {
+		return result, err
+	}
+	record, docsURL, err := parseCard(root, query, address)
+	if err != nil {
+		return result, err
+	}
+
+	if docsURL != nil {
+		files, loadErr := c.documents(ctx, docsURL, &result)
+		if loadErr != nil {
+			return result, loadErr
+		}
+		record.Files = files
+	}
+	record.AttachmentsComplete = true
+	result.Record = record
+
+	return result, nil
+}
+
+func (c *Connector) Attachment(ctx context.Context, request source.AttachmentRequest) (source.AttachmentResult, error) {
+	return source.Download(ctx, c.client, request)
+}
+
+func parseCard(
+	root *html.Node, query source.CardQuery, address *url.URL,
+) (entities.ProcurementCard, *url.URL, error) {
+
+	record := entities.ProcurementCard{ProcurementSummary: query.Summary}
+	record.Key = query.Key
+	record.Number, record.URL = query.Key.ExternalID, address.String()
+	record.Currency = "RUB"
+	for title := range source.Elements(root, "h1") {
+		text := source.Text(title)
+		if text != "" && record.Title == "" {
+			record.Title = text
+		}
+		break
+	}
+	if record.Title == "" {
+		return record, nil, errors.New("fabrikant card title is missing")
+	}
+	for node := range source.Elements(root, "time") {
+		if date := source.ParseMoscowDate(source.Attr(node, "datetime")); date != nil && record.Deadline == nil {
+			record.Deadline = date
+		}
+	}
+	for link := range source.Elements(root, "a") {
+		ref := source.Attr(link, "href")
+		if strings.HasSuffix(ref, "/documentation") && strings.Contains(ref, query.Key.ExternalID) {
+			documentURL, err := address.Parse(ref)
+			if err == nil && documentURL.Host == address.Host {
+				return record, documentURL, nil
+			}
+		}
+	}
+
+	return record, nil, nil
+}
+
+func (c *Connector) documents(
+	ctx context.Context, address *url.URL, card *source.Card,
+) ([]entities.ProcurementFile, error) {
+
+	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: address})
+	card.Raw = append(card.Raw, raw)
+	if err != nil {
+		return nil, err
+	}
+	root, err := source.ParseHTML(raw.Data)
+	if err != nil {
+		return nil, fmt.Errorf("reading fabrikant documents: %w", err)
+	}
+
+	seen := make(map[string]bool)
+	var files []entities.ProcurementFile
+	for link := range source.Elements(root, "a") {
+		ref := source.Attr(link, "href")
+		if !strings.Contains(ref, "/file/download/") || seen[ref] {
+			continue
+		}
+		parsed, parseErr := address.Parse(ref)
+		if parseErr != nil {
+			continue
+		}
+		seen[ref] = true
+		files = append(
+			files,
+			entities.ProcurementFile{ID: path.Base(parsed.Path), Name: source.Text(link), URL: parsed.String()},
+		)
+	}
+
+	return files, nil
+}

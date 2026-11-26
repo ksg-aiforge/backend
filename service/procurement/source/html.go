@@ -63,3 +63,31 @@ func writeNodeText(result *strings.Builder, node *html.Node) {
 		writeNodeText(result, child)
 	}
 }
+
+func HasClass(node *html.Node, class string) bool {
+	for _, token := range strings.Fields(Attr(node, "class")) {
+		if token == class {
+			return true
+		}
+	}
+
+	return false
+}
+
+func Text(node *html.Node) string {
+	if node == nil {
+		return ""
+	}
+
+	return strings.Join(strings.Fields(NodeText(node)), " ")
+}
+
+func FirstClass(root *html.Node, class string) *html.Node {
+	for node := range Elements(root, "") {
+		if HasClass(node, class) {
+			return node
+		}
+	}
+
+	return nil
+}

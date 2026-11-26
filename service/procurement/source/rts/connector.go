@@ -1,0 +1,221 @@
+package rts
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"golang.org/x/net/html"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
+)
+
+const (
+	ID         = "rts"
+	DefaultURL = "https://www.b2b-center.ru"
+	channel    = "b2b-center"
+	cardClass  = "card-item"
+)
+
+type Connector struct {
+	client   *http.Client
+	endpoint *url.URL
+}
+
+func New(client *http.Client, endpoint *url.URL) *Connector {
+	return &Connector{client: client, endpoint: endpoint}
+}
+
+func (c *Connector) Capabilities() source.Capabilities {
+	return source.Capabilities{}
+}
+
+func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
+	page, err := source.PageNumber(query.Cursor)
+	if err != nil {
+		return source.ListPage{}, err
+	}
+	address := c.endpoint.JoinPath("search/etps/rts-tender")
+	address.Path += "/"
+	address.RawQuery = url.Values{"page": {strconv.Itoa(page)}}.Encode()
+	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: address})
+	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
+	if err != nil {
+		return result, err
+	}
+	root, err := source.ParseHTML(raw.Data)
+	if err != nil {
+		return result, err
+	}
+
+	seen := make(map[string]bool)
+	cards := 0
+	for node := range source.Elements(root, "div") {
+		if !source.HasClass(node, cardClass) {
+			continue
+		}
+		cards++
+		record := c.summary(node)
+		if record.Key.ExternalID == "" || seen[record.Key.ExternalID] {
+			continue
+		}
+		seen[record.Key.ExternalID] = true
+		result.Observations = append(result.Observations, record)
+	}
+	last, err := endOfResults(root, page, cards)
+	if err != nil {
+		return result, err
+	}
+
+	result.SetPageBoundary(query, page, last)
+
+	return result, nil
+}
+
+func endOfResults(root *html.Node, page, cards int) (bool, error) {
+	fields := make(map[string]string)
+	for node := range source.Elements(root, "input") {
+		fields[source.Attr(node, "name")] = source.Attr(node, "value")
+	}
+
+	if reported, err := strconv.Atoi(fields["Page"]); err == nil && reported != page {
+		return false, errors.New("RTS aggregator returned a different page")
+	}
+	total, err := strconv.Atoi(fields["AllCount"])
+	if err != nil {
+		if cards == 0 {
+			return false, errors.New("RTS aggregator list markup is missing")
+		}
+		return true, nil
+	}
+	size, err := strconv.Atoi(fields["PageSize"])
+	if err != nil || size < 1 {
+		return false, errors.New("RTS aggregator page size is missing")
+	}
+	last := page*size >= total
+	if cards == 0 && !last {
+		return false, errors.New("RTS aggregator ended the list before the reported total")
+	}
+
+	return last, nil
+}
+
+func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Card, error) {
+	endpoint, err := c.endpoint.Parse(query.CardURL)
+	if err != nil || endpoint.Host != c.endpoint.Host || !strings.HasPrefix(endpoint.Path, "/search/number/") {
+		return source.Card{}, errors.New("RTS aggregator card URL is missing")
+	}
+	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: endpoint})
+	result := source.Card{Raw: []source.RawResponse{raw}}
+	if err != nil {
+		return result, err
+	}
+	root, err := source.ParseHTML(raw.Data)
+	if err != nil {
+		return result, err
+	}
+	summary := c.summary(root)
+	if summary.Key != query.Key || summary.Title == "" {
+		return result, errors.New("RTS aggregator detail does not contain the requested original number")
+	}
+	summary.CardURL = endpoint.String()
+	if summary.PublishedAt == nil {
+		summary.PublishedAt = query.Summary.PublishedAt
+	}
+	if summary.Deadline == nil {
+		summary.Deadline = query.Summary.Deadline
+	}
+	result.Record = entities.ProcurementCard{
+		ProcurementSummary:  summary,
+		AttachmentsComplete: true,
+	}
+	result.Record.Organizer.Name = annotatedText(root, "OrganizationName")
+	if items := parsePositions(root); len(items) > 0 {
+		result.Record.Lots = []entities.ProcurementLot{{ID: summary.Number, Subject: summary.Title, Items: items}}
+	}
+
+	return result, nil
+}
+
+func (c *Connector) Attachment(ctx context.Context, request source.AttachmentRequest) (source.AttachmentResult, error) {
+	return source.Download(ctx, c.client, request)
+}
+
+func (c *Connector) summary(root *html.Node) entities.ProcurementSummary {
+	summary := entities.ProcurementSummary{Channel: channel, Status: entities.ProcurementStatusUnknown}
+	summary.Title = annotatedText(root, "PurchaseName")
+	for anchor := range source.Elements(root, "a") {
+		ref := source.Attr(anchor, "href")
+		parsed, err := c.endpoint.Parse(ref)
+		if err != nil || ref == "" {
+			continue
+		}
+		host := strings.ToLower(parsed.Hostname())
+		if host == "market-lk.rts-tender.ru" && summary.URL == "" {
+			id := parsed.Query().Get("Id")
+			if id != "" {
+				summary.Number, summary.URL = id, parsed.String()
+				summary.Key = entities.ProcurementKey{Source: ID, ExternalID: id}
+			}
+		}
+		if parsed.Host == c.endpoint.Host && strings.HasPrefix(parsed.Path, "/search/number/") &&
+			summary.CardURL == "" {
+
+			summary.CardURL = parsed.String()
+		}
+	}
+
+	for node := range source.Elements(root, "time") {
+		parsed := source.ParseMoscowDate(source.Attr(node, "datetime"))
+		if parsed == nil {
+			continue
+		}
+		if summary.PublishedAt == nil {
+			summary.PublishedAt = parsed
+			continue
+		}
+		summary.Deadline = parsed
+		break
+	}
+
+	return summary
+}
+
+func annotatedText(root *html.Node, annotation string) string {
+	for node := range source.Elements(root, "") {
+		if source.Attr(node, "data-annotation") == annotation {
+			if text := source.Text(node); text != "" {
+				return text
+			}
+		}
+	}
+
+	return ""
+}
+
+func parsePositions(root *html.Node) []entities.ProcurementItem {
+	var positions []entities.ProcurementItem
+	for table := range source.Elements(root, "table") {
+		if !source.HasClass(table, "tru-position-table") {
+			continue
+		}
+		for row := range source.Elements(table, "tr") {
+			cells := make([]string, 0, 5)
+			for cell := range source.Elements(row, "td") {
+				cells = append(cells, source.Text(cell))
+			}
+			if len(cells) != 0 && cells[0] != "" {
+				positions = append(
+					positions,
+					entities.ProcurementItem{Name: cells[0], Description: strings.Join(cells, " · ")},
+				)
+			}
+		}
+	}
+
+	return positions
+}

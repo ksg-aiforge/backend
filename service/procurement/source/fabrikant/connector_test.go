@@ -1,0 +1,45 @@
+package fabrikant
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
+)
+
+func TestFabrikantPublicationRange(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values := r.URL.Query()
+		if values.Get("publication_datetime[from]") != "25.11.2026" ||
+			values.Get("publication_datetime[to]") != "26.11.2026" {
+
+			http.Error(w, "wrong calendar bounds", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`<div class="mte-grid"><table><tr>
+			<td class="row-publication_datetime">25.11.2026 12:30</td>
+			<td><a href="/44/procedure/zmo/0839500000226900127?backurl=ignored">Test procurement</a></td>
+		</tr></table></div>`))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	connector := New(server.Client(), endpoint)
+
+	page, err := connector.List(t.Context(), source.ListQuery{
+		Mode: entities.ProcurementPollIncremental,
+		From: time.Date(2026, 11, 25, 18, 0, 0, 0, time.UTC),
+		To:   time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC),
+	})
+	require.NoError(t, err)
+	require.True(t, page.End)
+	require.Len(t, page.Observations, 1)
+	require.Equal(t, "0839500000226900127", page.Observations[0].Number)
+	require.Equal(t, server.URL+"/44/procedure/zmo/0839500000226900127", page.Observations[0].URL)
+}
