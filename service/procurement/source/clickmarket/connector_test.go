@@ -51,3 +51,11 @@ func TestClickCardAndAttachments(t *testing.T) {
 	require.Equal(t, "requirements.pdf", card.Record.Files[0].Name)
 	require.Len(t, card.Raw, 3)
 }
+
+func TestReviewIsClosedForSubmissions(t *testing.T) {
+	endpoint, err := url.Parse(DefaultURL)
+	require.NoError(t, err)
+	record := New(http.DefaultClient, endpoint).summary(requestRecord{Status: "review"})
+	require.Equal(t, entities.ProcurementStatusClosed, record.Status)
+	require.Equal(t, "review", record.OriginalStatus)
+}

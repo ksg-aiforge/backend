@@ -64,6 +64,12 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		seen[summary.Key.ExternalID] = true
 		result.Observations = append(result.Observations, summary)
 	}
+	if page == 1 && len(result.Observations) == 0 &&
+		source.Text(source.FirstClass(root, "mte-grid-notfound")) == "Данных не найдено" {
+
+		result.End = true
+		return result, nil
+	}
 	result.End, err = pageBoundary(root, page)
 	if err != nil {
 		return result, err
@@ -103,14 +109,31 @@ func (c *Connector) summary(row *html.Node) entities.ProcurementSummary {
 		address.RawQuery = ""
 		address.Fragment = ""
 		number := path.Base(address.Path)
-		return entities.ProcurementSummary{
+		summary := entities.ProcurementSummary{
 			Key: entities.ProcurementKey{Source: ID, ExternalID: number}, Number: number,
 			Title: source.Text(link), URL: address.String(), Status: entities.ProcurementStatusUnknown,
 			PublishedAt: source.ParseMoscowDate(source.Text(source.FirstClass(row, "row-publication_datetime"))),
 		}
+		setStatus(&summary, source.Text(source.FirstClass(row, "row-status")))
+		return summary
 	}
 
 	return entities.ProcurementSummary{}
+}
+
+func setStatus(summary *entities.ProcurementSummary, raw string) {
+	if raw == "" {
+		return
+	}
+	summary.OriginalStatus = raw
+	switch strings.ReplaceAll(strings.ToLower(raw), "ё", "е") {
+	case "прием заявок", "прием предложений", "прием цп":
+		summary.Status = entities.ProcurementStatusOpen
+	case "завершена", "работа комиссии", "подведение итогов", "заключение контракта":
+		summary.Status = entities.ProcurementStatusClosed
+	default:
+		summary.Status = entities.ProcurementStatusUnknown
+	}
 }
 
 func pageBoundary(root *html.Node, current int) (bool, error) {
@@ -201,6 +224,7 @@ func parseCard(
 	if record.Title == "" {
 		return record, nil, errors.New("fabrikant card title is missing")
 	}
+	setStatus(&record.ProcurementSummary, currentStage(root))
 	for node := range source.Elements(root, "time") {
 		if date := source.ParseMoscowDate(source.Attr(node, "datetime")); date != nil && record.Deadline == nil {
 			record.Deadline = date
@@ -217,6 +241,20 @@ func parseCard(
 	}
 
 	return record, nil, nil
+}
+
+func currentStage(root *html.Node) string {
+	for heading := range source.Elements(root, "h2") {
+		if heading.Parent == nil || source.Text(heading) != "Этапы процедуры" {
+			continue
+		}
+		for badge := range source.Elements(heading.Parent, "span") {
+			if source.Attr(badge, "data-slot") == "badge" {
+				return source.Text(badge)
+			}
+		}
+	}
+	return ""
 }
 
 func (c *Connector) documents(

@@ -25,6 +25,7 @@ func TestFabrikantPublicationRange(t *testing.T) {
 		_, _ = w.Write([]byte(`<div class="mte-grid"><table><tr>
 			<td class="row-publication_datetime">25.11.2026 12:30</td>
 			<td><a href="/44/procedure/zmo/0839500000226900127?backurl=ignored">Test procurement</a></td>
+			<td class="row-status">Прием заявок</td>
 		</tr></table><ul class="pagination pull-left"><li class="active"><span>1</span></li>
 			<li class="disabled"><span>→</span></li></ul></div>`))
 	}))
@@ -43,6 +44,42 @@ func TestFabrikantPublicationRange(t *testing.T) {
 	require.Len(t, page.Observations, 1)
 	require.Equal(t, "0839500000226900127", page.Observations[0].Number)
 	require.Equal(t, server.URL+"/44/procedure/zmo/0839500000226900127", page.Observations[0].URL)
+	require.Equal(t, entities.ProcurementStatusOpen, page.Observations[0].Status)
+	require.Equal(t, "Прием заявок", page.Observations[0].OriginalStatus)
+}
+
+func TestPublishedCardUsesCurrentStage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<h1>Test procurement</h1><div><h2>Этапы процедуры</h2>
+			<span data-slot="badge" role="badge">Прием предложений</span></div>`))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key: entities.ProcurementKey{Source: ID, ExternalID: "0839500000226900127"},
+		URL: server.URL + "/44/procedure/zmo/0839500000226900127",
+	})
+	require.NoError(t, err)
+	require.Equal(t, entities.ProcurementStatusOpen, card.Record.Status)
+	require.Equal(t, "Прием предложений", card.Record.OriginalStatus)
+}
+
+func TestExplicitEmptyCatalogCompletesPoll(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<table class="mte-grid-table"><tr>
+			<td class="mte-grid-notfound">Данных не найдено</td></tr></table>
+			<div class="mte-grid-paginator"><ul class="pagination"></ul></div>`))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	require.True(t, page.End)
+	require.Empty(t, page.Observations)
 }
 
 func TestTruncatedListCannotCompletePoll(t *testing.T) {

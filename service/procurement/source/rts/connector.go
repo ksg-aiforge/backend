@@ -146,6 +146,10 @@ func (c *Connector) Attachment(ctx context.Context, request source.AttachmentReq
 func (c *Connector) summary(root *html.Node) entities.ProcurementSummary {
 	summary := entities.ProcurementSummary{Channel: channel, Status: entities.ProcurementStatusUnknown}
 	summary.Title = annotatedText(root, "PurchaseName")
+	summary.OriginalStatus = originalStatus(root)
+	if strings.ReplaceAll(strings.ToLower(summary.OriginalStatus), "ё", "е") == "прием заявок" {
+		summary.Status = entities.ProcurementStatusOpen
+	}
 	for anchor := range source.Elements(root, "a") {
 		ref := source.Attr(anchor, "href")
 		parsed, err := c.endpoint.Parse(ref)
@@ -181,6 +185,22 @@ func (c *Connector) summary(root *html.Node) entities.ProcurementSummary {
 	}
 
 	return summary
+}
+
+func originalStatus(root *html.Node) string {
+	card := source.FirstClass(root, cardClass)
+	if card == nil {
+		return ""
+	}
+	for node := range source.Elements(card, "div") {
+		if source.HasClass(node, "card-item__properties-cell") &&
+			source.Text(source.FirstClass(node, "card-item__properties-name")) == "Статус" {
+
+			return source.Text(source.FirstClass(node, "card-item__properties-desc"))
+		}
+	}
+
+	return ""
 }
 
 func annotatedText(root *html.Node, annotation string) string {

@@ -8,6 +8,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/net/html"
 
@@ -16,9 +17,10 @@ import (
 )
 
 const (
-	ID          = "roseltorg"
-	DefaultURL  = "https://www.roseltorg.ru"
-	resultClass = "js-etp-procedure-grid-item"
+	ID              = "roseltorg"
+	DefaultURL      = "https://www.roseltorg.ru"
+	resultClass     = "js-etp-procedure-grid-item"
+	acceptanceLabel = "Прием заявок"
 )
 
 type Connector struct {
@@ -173,18 +175,59 @@ func (c *Connector) summary(row *html.Node) (entities.ProcurementSummary, bool) 
 			Number: number, Title: source.Text(link), URL: address.String(),
 			Status: entities.ProcurementStatusUnknown,
 		}
-		for node := range source.Elements(row, "time") {
-			if summary.PublishedAt == nil {
-				summary.PublishedAt = source.ParseMoscowDate(source.Attr(node, "datetime"))
-			} else if summary.Deadline == nil {
-				summary.Deadline = source.ParseMoscowDate(source.Attr(node, "datetime"))
-			}
-		}
+		setLotStatus(&summary, source.FirstClass(row, "search-results__status"), "status__icon--acceptance")
+		setListDates(&summary, row)
 
 		return summary, true
 	}
 
 	return entities.ProcurementSummary{}, false
+}
+
+func setListDates(summary *entities.ProcurementSummary, row *html.Node) {
+	for node := range source.Elements(row, "time") {
+		parsed := source.ParseMoscowDate(source.Attr(node, "datetime"))
+		if isSubmissionDeadline(node) {
+			if parsed == nil {
+				parsed = source.ParseMoscowDate(strings.Replace(source.Text(node), " в ", " ", 1))
+			}
+			if parsed != nil {
+				summary.Deadline = parsed
+			}
+			continue
+		}
+		if summary.PublishedAt == nil {
+			summary.PublishedAt = parsed
+		} else if summary.Deadline == nil {
+			summary.Deadline = parsed
+		}
+	}
+}
+
+func isSubmissionDeadline(node *html.Node) bool {
+	if node.Parent == nil || !source.HasClass(node, "search-results__time") {
+		return false
+	}
+	label := source.Text(source.FirstClass(node.Parent, "search-results__inline-title"))
+
+	return strings.ReplaceAll(label, "ё", "е") == "Окончание приема заявок"
+}
+
+func setLotStatus(summary *entities.ProcurementSummary, badge *html.Node, acceptanceClass string) {
+	if badge == nil {
+		return
+	}
+	summary.Status = entities.ProcurementStatusUnknown
+	summary.OriginalStatus = source.Text(badge)
+	switch {
+	case source.HasClass(badge, acceptanceClass):
+		summary.Status = entities.ProcurementStatusOpen
+		summary.OriginalStatus = acceptanceLabel
+	case summary.OriginalStatus == "Процедура завершена",
+		summary.OriginalStatus == "Процедура отменена",
+		summary.OriginalStatus == "Работа комиссии":
+		summary.Status = entities.ProcurementStatusClosed
+	}
 }
 
 func parseLot(root *html.Node, query source.CardQuery) (entities.ProcurementCard, error) {
@@ -204,6 +247,11 @@ func parseLot(root *html.Node, query source.CardQuery) (entities.ProcurementCard
 		return record, errors.New("roseltorg lot title is missing")
 	}
 
+	setLotStatus(&record.ProcurementSummary, source.FirstClass(root, "lot-status"), "lot-status--acceptance")
+	if deadline := lotDeadline(root); deadline != nil {
+		record.Deadline = deadline
+	}
+
 	record.Number, record.Currency = number, "RUB"
 	record.Lots = []entities.ProcurementLot{{ID: lot, Number: lot, Subject: record.Title}}
 	record.Properties = make(map[string]string)
@@ -216,6 +264,26 @@ func parseLot(root *html.Node, query source.CardQuery) (entities.ProcurementCard
 	}
 
 	return record, nil
+}
+
+func lotDeadline(root *html.Node) *time.Time {
+	registration := source.FirstClass(root, "lot-start-registration")
+	if registration == nil {
+		return nil
+	}
+	value := source.Text(source.FirstClass(registration, "lot-card-info__value"))
+	value = strings.TrimSuffix(strings.TrimPrefix(value, "до "), " (МСК)")
+	if deadline := source.ParseMoscowDate(value); deadline != nil {
+		return deadline
+	}
+
+	deadline, err := time.Parse("02.01.06 15:04 -07:00", value+" +03:00")
+	if err != nil {
+		return nil
+	}
+	utc := deadline.UTC()
+
+	return &utc
 }
 
 func publicFiles(root *html.Node, address *url.URL) []entities.ProcurementFile {
