@@ -94,18 +94,17 @@ store.softline.ru. Для (1) нужен весь каталог (имена, в
    краулер **паузится на 10 минут внутри процесса** (процесс не завершается). Нераспознанная вёрстка → `retry_at = NULL`, `last_error`, процесс продолжает.
 3. **Parser**: чистая функция HTML → `entities.CatalogProduct`; фикстуры (с ценой, «по запросу», оборудование, `hasVat=false`, без категории, `minQuantity>1`); `parser_version`.
    Повторный разбор из S3 в MVP не реализуем (нет `GetObject`); сырьё хранится для ручного разбора; запасной план — повторный обход приоритетных.
-4. **Feed builder** (`worker.Scheduler`, интервал `--feed-interval`, по умолчанию выключен): читает `catalog_products` (price > 0, vendor/категория не пусты, дедуп `vendorCode`), формирует YML по
+4. **Feed builder** (разовая подкоманда `ai-forge catalog feed`, вызывается из ручной CI-задачи `catalog_feed` через `kubectl exec`): читает `catalog_products` (price > 0, vendor/категория не пусты, дедуп `vendorCode`), формирует YML по
    `catalog-requirements.md` Dealmate: `currencies`, `categories` (id первого уровня без `parentId`), `offer id` = `product_id`, `units` = «шт», `price` и `price_1…price_11` одинаково, `vendor`,
    `vendorCode` = `sku`, `categoryId`, `description` (при пустом — склейка «название, вендор, категория»), `picture`, `param` с числовыми id (фиксированный справочник: Тип лицензии, Срок действия, Платформа, Версия).
    Цена: берётся как есть (`price`), `hasVat`/`vat_percent` попадают в `vat`; правило для `hasVat=false` описывается в README фида и в вопросах владельцу. Запись — **новый метод S3 «положить по фиксированному ключу»**
-   (`Store` не перезаписывает): `catalog/feed/<UTC>.xml` (неизменяемый) и `catalog/feed/latest.xml` + `latest.sha256`; предыдущее число офферов читается из последнего `catalog_feed_runs`;
-   защита «сжатие вдвое» срабатывает, только если предыдущий снимок есть. Самопроверка (уникальность id, `categoryId/parentId`, числовые поля, UTF-8) пишется в `catalog/feed/<UTC>.report.json`.
+   (`Store` не перезаписывает): `catalog/feed/<UTC>.xml` (неизменяемый) и `catalog/feed/latest.xml` + `latest.sha256`; защиту «сжатие вдвое» выполняет импорт Dealmate (§13 требований), своей таблицы запусков нет. Самопроверка (уникальность id, `categoryId/parentId`, числовые поля, UTF-8) пишется в `catalog/feed/<UTC>.report.json`.
 5. **Статус**: подкоманда `ai-forge catalog status` печатает счётчики из БД (очередь по приоритетам, обработано, ошибки по классам, снятые, доля с ценой, последний фид); вызывается из CI-задачи `catalog_status`
    через `kubectl exec`. Метрики Prometheus — минимальный набор (очередь, обработано, ошибки) с префиксом `ai_forge_catalog_`.
 
 ### Параметры (аргументы команды в `.helm/values.ai-forge.catalog.yaml`)
 
-`--base-url`, `--user-agent`, `--rps`, `--workers`, `--max-failure-ratio`, `--priority-vendors`, `--seed-limit` (для смоука: сколько URL взять из каждого файла), `--store-raw`, `--feed-interval`, `--reseed`.
+`--base-url`, `--user-agent`, `--rps`, `--workers`, `--max-failure-ratio`, `--priority-vendors`, `--seed-limit` (для смоука: сколько URL взять из каждого файла), `--store-raw`, `--reseed`.
 
 ## Журнал и доказательство работы в рамках хакатона
 
