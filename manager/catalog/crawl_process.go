@@ -61,7 +61,7 @@ func (c *crawler) process(ctx context.Context, claim entities.CatalogClaim) bool
 		if rawErr != nil {
 			if ctx.Err() == nil {
 				c.settings.Logger.WarnContext(ctx, "storing raw catalog page", slog.String("url", claim.URL),
-					slog.Any("error", err))
+					slog.Any("error", rawErr))
 				c.fail(ctx, claim, c.retry(claim, "storage_error", 0))
 			}
 
