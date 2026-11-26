@@ -1,10 +1,13 @@
 package bidzaar
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -45,35 +48,54 @@ func TestBidzaarProcedureIdentity(t *testing.T) {
 
 func TestBidzaarClosedForSubmissions(t *testing.T) {
 	const id = "01981dea-849b-788a-9f56-40638a32682f"
-	handler := http.NewServeMux()
-	handler.HandleFunc("GET /api/process/light/procedures/available", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"items":[{"id":"` + id + `","number":"232-092","status":2,
-			"acceptanceEndDate":"2026-09-25T09:00:00Z"}],"totalCount":1}`))
-	})
-	handler.HandleFunc("GET /app/process/light/"+id, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`<script type="application/json" id="bidzaar-state">{
-			"one":{"b":{"id":"` + id + `","generalInformation":{"number":"232-092","status":2},
-				"parameters":{"acceptanceEndDate":"2026-09-25T09:00:00Z"}}}
-		}</script>`))
-	})
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-	endpoint, parseErr := url.Parse(server.URL)
-	require.NoError(t, parseErr)
-	connector := New(server.Client(), endpoint)
+	now := time.Now().UTC()
+	past := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	future := now.Add(24 * time.Hour).Format(time.RFC3339)
+	tests := []struct {
+		name     string
+		status   int
+		deadline string
+		want     entities.ProcurementStatus
+	}{
+		{"review", 2, past, entities.ProcurementStatusClosed},
+		{"code_3_expired", 3, past, entities.ProcurementStatusClosed},
+		{"code_3_future", 3, future, entities.ProcurementStatusUnknown},
+		{"code_3_missing_deadline", 3, "", entities.ProcurementStatusUnknown},
+		{"code_3_invalid_deadline", 3, "invalid", entities.ProcurementStatusUnknown},
+	}
 
-	t.Run("list", func(t *testing.T) {
-		list, err := connector.List(t.Context(), source.ListQuery{})
-		require.NoError(t, err)
-		require.Len(t, list.Observations, 1)
-		require.Equal(t, entities.ProcurementStatusClosed, list.Observations[0].Status)
-		require.Equal(t, "2", list.Observations[0].OriginalStatus)
-	})
-	t.Run("card", func(t *testing.T) {
-		key := entities.ProcurementKey{Source: ID, ExternalID: id}
-		card, err := connector.Card(t.Context(), source.CardQuery{Key: key})
-		require.NoError(t, err)
-		require.Equal(t, entities.ProcurementStatusClosed, card.Record.Status)
-		require.Equal(t, "2", card.Record.OriginalStatus)
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := http.NewServeMux()
+			handler.HandleFunc(
+				"GET /api/process/light/procedures/available",
+				func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprintf(w, `{"items":[{"id":%q,"number":"232-092","status":%d,
+					"acceptanceEndDate":%q}],"totalCount":1}`, id, tt.status, tt.deadline)
+				},
+			)
+			handler.HandleFunc("GET /app/process/light/"+id, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `<script type="application/json" id="bidzaar-state">{
+					"one":{"b":{"id":%q,"generalInformation":{"number":"232-092","status":%d},
+						"parameters":{"acceptanceEndDate":%q}}}
+				}</script>`, id, tt.status, tt.deadline)
+			})
+			server := httptest.NewServer(handler)
+			t.Cleanup(server.Close)
+			endpoint, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			connector := New(server.Client(), endpoint)
+
+			list, err := connector.List(t.Context(), source.ListQuery{})
+			require.NoError(t, err)
+			require.Len(t, list.Observations, 1)
+			require.Equal(t, tt.want, list.Observations[0].Status)
+			require.Equal(t, strconv.Itoa(tt.status), list.Observations[0].OriginalStatus)
+
+			card, err := connector.Card(t.Context(), source.CardQuery{Key: list.Observations[0].Key})
+			require.NoError(t, err)
+			require.Equal(t, tt.want, card.Record.Status)
+			require.Equal(t, strconv.Itoa(tt.status), card.Record.OriginalStatus)
+		})
+	}
 }

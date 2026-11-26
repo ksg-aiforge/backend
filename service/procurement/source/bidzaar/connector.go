@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
@@ -98,19 +99,24 @@ func (c *Connector) Attachment(ctx context.Context, request source.AttachmentReq
 }
 
 func (c *Connector) summary(item listItem) entities.ProcurementSummary {
+	deadline := source.ParseDate(item.Deadline)
 	status := entities.ProcurementStatusUnknown
 	switch item.Status {
 	case 1:
 		status = entities.ProcurementStatusOpen
 	case 2: // Bidzaar is reviewing offers after submissions ended.
 		status = entities.ProcurementStatusClosed
+	case 3:
+		if deadline != nil && !deadline.After(time.Now()) {
+			status = entities.ProcurementStatusClosed
+		}
 	}
 
 	return entities.ProcurementSummary{
 		Key: entities.ProcurementKey{Source: ID, ExternalID: item.ID}, Number: item.Number, Title: item.Name,
 		URL: c.endpoint.JoinPath("app/process/light", item.ID).String(), Status: status,
 		OriginalStatus: strconv.Itoa(item.Status),
-		PublishedAt:    source.ParseDate(item.Published), Deadline: source.ParseDate(item.Deadline),
+		PublishedAt:    source.ParseDate(item.Published), Deadline: deadline,
 	}
 }
 
