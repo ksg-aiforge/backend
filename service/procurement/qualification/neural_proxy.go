@@ -97,7 +97,7 @@ func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings Ne
 	if err != nil {
 		return nil, err
 	}
-	identity := fmt.Sprintf("rules-v2\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
+	identity := fmt.Sprintf("rules-v3\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
 		documentSourceVersion, settings.Provider, model, effort, settings.MaxTokens, prompt, findingsSchema)
 	version := fingerprintNeuralSettings(identity)
 

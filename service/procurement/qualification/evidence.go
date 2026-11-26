@@ -28,6 +28,10 @@ type EvidenceFragment struct {
 	Version string `json:"version,omitempty"`
 	LotID   string `json:"lot_id,omitempty"`
 	Text    string `json:"text"`
+
+	ambiguousLot  bool
+	startsMidLine bool
+	endsMidLine   bool
 }
 
 type EvidenceSet struct {
@@ -76,6 +80,11 @@ type evidenceBuilder struct {
 
 func (b *evidenceBuilder) add(source, version, lot, text string) {
 	text = strings.TrimSpace(strings.ToValidUTF8(text, " "))
+	ambiguousLot := lot == "" && namedLot.MatchString(text)
+	if ambiguousLot {
+		b.result.Complete = false
+	}
+	startsMidLine := false
 	for len(text) > 0 {
 		size := min(len(text), b.budget, fragmentMaxBytes)
 		for size < len(text) && size > 0 && !utf8.RuneStart(text[size]) {
@@ -90,10 +99,14 @@ func (b *evidenceBuilder) add(source, version, lot, text string) {
 				size = boundary
 			}
 		}
+		endsMidLine := size < len(text) &&
+			!strings.HasPrefix(strings.TrimLeft(text[size:], " \t\r"), "\n")
 		b.result.Fragments = append(b.result.Fragments, EvidenceFragment{
 			ID: fmt.Sprintf("e%d", len(b.result.Fragments)+1), Source: source, Version: version,
 			LotID: lot, Text: strings.TrimSpace(text[:size]),
+			ambiguousLot: ambiguousLot, startsMidLine: startsMidLine, endsMidLine: endsMidLine,
 		})
+		startsMidLine = endsMidLine
 		b.budget -= size
 		text = strings.TrimSpace(text[size:])
 	}

@@ -17,7 +17,7 @@ func TestApplyFindingsChecksScopeAndCoverage(t *testing.T) {
 	facts := CheckCard(entities.ProcurementCard{}, time.Time{})
 	facts.LotID = "second"
 	finding := ModelFinding{Code: entities.QualificationSubmission, Verdict: entities.QualificationYes,
-		LotID: "second", Stage: "submission", Evidence: []ModelCitation{{ID: "e1", Quote: quote}}}
+		LotID: "second", Stage: submissionStage, Evidence: []ModelCitation{{ID: "e1", Quote: quote}}}
 	require.Equal(
 		t,
 		entities.QualificationUnknown,

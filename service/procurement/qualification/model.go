@@ -41,10 +41,8 @@ type ModelUsage struct {
 	Provider         string   `json:"-"`
 }
 
-var nmcAmount = regexp.MustCompile(
-	`(?:^|[[:space:][:punct:]])(?:нмцк?|начальная(?: \(максимальная\))? цена)[: \t–—-]*` +
-		`([0-9][0-9 \x{00a0}\x{202f}]*(?:[.,][0-9]+)?)[ ]*(?:₽|руб|\brub\b|\brur\b)`,
-)
+const submissionStage = "submission"
+
 var namedLot = regexp.MustCompile(`(?i)(?:лот[а-я]*\s+(?:№\s*)?[0-9]|лот[а-я]*\s*№)`)
 
 func ApplyFindings(
@@ -52,7 +50,7 @@ func ApplyFindings(
 ) entities.QualificationFacts {
 
 	facts.EvidenceComplete = evidence.Complete
-	checkUnpublishedNMC(&facts, evidence)
+	checkDocumentRules(&facts, evidence, findings)
 	byCode := make(map[string][]ModelFinding, len(findings))
 	for _, finding := range findings {
 		byCode[finding.Code] = append(byCode[finding.Code], finding)
@@ -66,45 +64,12 @@ func ApplyFindings(
 	return facts
 }
 
-func checkUnpublishedNMC(facts *entities.QualificationFacts, set EvidenceSet) {
-	if !facts.PriceAbsent {
-		return
-	}
-	for _, fragment := range set.Fragments {
-		if !applicableFragment(fragment, facts.LotID) {
-			continue
-		}
-		text := normalized(fragment.Text)
-		if amount := nmcAmount.FindString(text); amount != "" {
-			check := &facts.Conditions[nmcIndex]
-			check.Conflict = true
-			check.Note = "Опубликованные сведения о НМЦ расходятся."
-			check.Evidence = append(check.Evidence, entities.QualificationEvidence{
-				Source:  fragment.Source,
-				Version: fragment.Version,
-				LotID:   fragment.LotID,
-				Quote:   strings.TrimSpace(amount),
-			})
-			facts.PriceAbsent = false
-			return
-		}
-	}
-}
-
 func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, index int, finding ModelFinding) {
-	if finding.LotID != facts.LotID || (index == softwareIndex && facts.MixedSubject) {
+	if index == nmcIndex || finding.LotID != facts.LotID || (index == softwareIndex && facts.MixedSubject) {
 		return
 	}
 	proofs := verifiedCitations(finding, evidence)
 	if len(proofs) == 0 || contradictingEvidence(index, finding, evidence) {
-		return
-	}
-	if index == nmcIndex && evidence.Complete && finding.Verdict == entities.QualificationUnknown &&
-		finding.Value == "absent" && anyProof(proofs, absentNMC) && !hasPublishedNMC(evidence, facts.LotID) {
-
-		facts.PriceAbsent = true
-		facts.Conditions[index].Note = "В документах прямо указано отсутствие НМЦ."
-		facts.Conditions[index].Evidence = proofs
 		return
 	}
 	if finding.Verdict != entities.QualificationYes && finding.Verdict != entities.QualificationNo {
@@ -119,9 +84,6 @@ func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, inde
 	}
 	facts.Conditions[index] = entities.QualificationCheck{
 		Code: facts.Conditions[index].Code, Verdict: finding.Verdict, Note: note, Evidence: proofs,
-	}
-	if index == nmcIndex {
-		facts.PriceAbsent = false
 	}
 }
 
@@ -155,6 +117,9 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 }
 
 func applicableFragment(fragment EvidenceFragment, lotID string) bool {
+	if fragment.ambiguousLot {
+		return false
+	}
 	if fragment.LotID != "" {
 		return fragment.LotID == lotID
 	}
@@ -179,15 +144,6 @@ func asserted(text, phrase string) bool {
 	return strings.Contains(text, phrase) && !quoteNegated(text, phrase)
 }
 
-func hasPublishedNMC(set EvidenceSet, lotID string) bool {
-	for _, fragment := range set.Fragments {
-		if applicableFragment(fragment, lotID) && nmcAmount.MatchString(normalized(fragment.Text)) {
-			return true
-		}
-	}
-	return false
-}
-
 func contradictingEvidence(index int, finding ModelFinding, set EvidenceSet) bool {
 	for _, fragment := range set.Fragments {
 		if !applicableFragment(fragment, finding.LotID) {
@@ -195,10 +151,6 @@ func contradictingEvidence(index int, finding ModelFinding, set EvidenceSet) boo
 		}
 		proof := []entities.QualificationEvidence{{Quote: fragment.Text}}
 		switch index {
-		case nmcIndex:
-			if finding.Value != "" && finding.Value != "absent" && conflictsWithAmount(fragment.Text, finding.Value) {
-				return true
-			}
 		case submissionIndex:
 			if finding.Verdict == entities.QualificationYes && submissionNote(entities.QualificationNo, proof) != "" {
 				return true
@@ -223,42 +175,14 @@ func findingNote(index int, f ModelFinding, proofs []entities.QualificationEvide
 		if f.Verdict == entities.QualificationYes && anyProof(proofs, softwareSubject) {
 			return "В источнике прямо указана закупка ПО или лицензии."
 		}
-	case nmcIndex:
-		if CheckAmount(f.Value, f.Currency) == f.Verdict && anyProof(proofs, func(text string) bool {
-			return nmcQuoteContains(text, f.Value)
-		}) {
-
-			return priceNote(f.Verdict, f.Value)
-		}
 	case submissionIndex:
-		if f.Stage == "submission" {
+		if f.Stage == submissionStage {
 			return submissionNote(f.Verdict, proofs)
 		}
 	case smbIndex:
 		return smbNote(f.Verdict, proofs)
 	}
 	return ""
-}
-
-func nmcQuoteContains(text, value string) bool {
-	match := nmcAmount.FindStringSubmatch(text)
-	if len(match) != 2 || !asserted(text, strings.TrimSpace(match[0])) {
-		return false
-	}
-	return equalAmount(value, match[1])
-}
-
-func conflictsWithAmount(text, value string) bool {
-	text = normalized(text)
-	if absentNMC(text) {
-		return true
-	}
-	for _, match := range nmcAmount.FindAllStringSubmatch(text, -1) {
-		if !equalAmount(value, match[1]) {
-			return true
-		}
-	}
-	return false
 }
 
 func equalAmount(x, y string) bool {
@@ -287,9 +211,13 @@ func anyProof(proofs []entities.QualificationEvidence, predicate func(string) bo
 
 func submissionNote(verdict entities.QualificationVerdict, proofs []entities.QualificationEvidence) string {
 	extra := anyProof(proofs, func(text string) bool {
-		return asserted(text, "должен быть приложен к заявке") ||
-			asserted(text, "в составе заявки необходимо") ||
-			asserted(text, "обеспечение заявки требуется")
+		for _, line := range strings.Split(text, "\n") {
+			line = strings.TrimSpace(line)
+			if requiresAdditionalDocument(line) || asserted(line, "обеспечение заявки требуется") {
+				return true
+			}
+		}
+		return false
 	})
 	if verdict == entities.QualificationNo && extra {
 		return "В требованиях к подаче указаны дополнительные документы или обеспечение заявки."

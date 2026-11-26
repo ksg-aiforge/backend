@@ -87,7 +87,8 @@ func (m *QualificationManager) qualifyUnit(
 	facts := qualification.CheckCard(unit.Card, time.Now())
 	initial := qualification.Decide(facts)
 	if unit.CardVersion == "" || unit.Card.Status != entities.ProcurementStatusOpen || facts.StatusConflict ||
-		initial.State == entities.QualificationExcluded || initial.State == entities.QualificationAdmitted {
+		initial.State == entities.QualificationExcluded ||
+		(initial.State == entities.QualificationAdmitted && len(unit.Documents) == 0) {
 
 		return withPendingCard(unit, initial), false
 	}
@@ -97,17 +98,27 @@ func (m *QualificationManager) qualifyUnit(
 	if !evidence.Complete {
 		appendUnresolvedNote(&facts, " Часть источников недоступна или прочитана не полностью.")
 	}
-	return qualification.Decide(facts), !ok || !modelOK
+	result := qualification.Decide(facts)
+	if !evidence.Complete && result.State == entities.QualificationAdmitted {
+		result.State, result.Selection = entities.QualificationReview, entities.QualificationNone
+		result.Reason = "Часть источников недоступна или прочитана не полностью."
+	}
+	return result, !ok || !modelOK
 }
 
 func (m *QualificationManager) assessEvidence(
 	ctx context.Context, facts *entities.QualificationFacts, evidence qualification.EvidenceSet,
 ) bool {
 
-	facts.EvidenceComplete = evidence.Complete
+	*facts = qualification.ApplyFindings(*facts, evidence, nil)
+	if qualification.Decide(*facts).State == entities.QualificationExcluded {
+		return true
+	}
 	var criteria []string
 	for _, check := range facts.Conditions {
-		if check.Verdict == entities.QualificationUnknown {
+		if check.Verdict == entities.QualificationUnknown && !check.Conflict &&
+			(check.Code != entities.QualificationNMC || !facts.PriceAbsent) {
+
 			criteria = append(criteria, check.Code)
 		}
 	}
@@ -120,8 +131,6 @@ func (m *QualificationManager) assessEvidence(
 	})
 	m.logUsage(ctx, "qualification model usage", time.Since(start), usage)
 	if err != nil {
-		*facts = qualification.ApplyFindings(*facts, evidence, nil)
-		facts.PriceAbsent = false
 		appendUnresolvedNote(facts, " Модель не смогла проверить условие.")
 		return false
 	}
