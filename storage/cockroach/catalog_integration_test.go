@@ -408,3 +408,24 @@ func TestCatalogEnsureCategoriesAreStable(t *testing.T) {
 	require.Contains(t, again, [2]string{first, "C"})
 	require.NotContains(t, distinct, again[[2]string{first, "C"}])
 }
+
+func TestCatalogSeededFilesListsPlainAndTrialKeys(t *testing.T) {
+	f := newCatalogFixture(t)
+	ctx := t.Context()
+	plain, trial := f.prefix+"plain.xml", f.prefix+"trial.xml#limit=5"
+
+	before, err := f.db.SeededFiles(ctx)
+	require.NoError(t, err)
+	require.NotContains(t, before, plain)
+
+	_, _, err = f.db.SeedFile(ctx, plain, f.urls(2, catalogTestPriority), false)
+	require.NoError(t, err)
+	_, _, err = f.db.SeedFile(ctx, trial, f.urls(1, catalogTestPriority), false)
+	require.NoError(t, err)
+
+	after, err := f.db.SeededFiles(ctx)
+	require.NoError(t, err)
+	require.Contains(t, after, plain)
+	require.Contains(t, after, trial)
+	require.NotContains(t, after, f.prefix+"trial.xml", "a trial key must not count as the plain file")
+}

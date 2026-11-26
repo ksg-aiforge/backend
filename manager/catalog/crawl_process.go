@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	catalogsvc "git.limits.run/ksg/ai_forge/backend/service/catalog"
 	"git.limits.run/ksg/ai_forge/backend/service/catalog/parser"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
 	"git.limits.run/ksg/ai_forge/backend/storage"
@@ -102,6 +103,15 @@ func (c *crawler) handleFetchError(ctx context.Context, claim entities.CatalogCl
 	var httpErr *source.HTTPError
 	if errors.As(cause, &httpErr) && (httpErr.Status == http.StatusNotFound || httpErr.Status == http.StatusGone) {
 		c.remove(ctx, claim)
+
+		return false
+	}
+
+	var redirect *catalogsvc.RedirectError
+	if errors.As(cause, &redirect) {
+		c.settings.Logger.InfoContext(ctx, "catalog page redirected to another page",
+			slog.String("url", claim.URL), slog.String("final_url", redirect.FinalURL))
+		c.fail(ctx, claim, entities.CatalogFailure{Reason: "redirected"})
 
 		return false
 	}

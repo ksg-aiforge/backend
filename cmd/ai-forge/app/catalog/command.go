@@ -3,6 +3,7 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -63,6 +64,57 @@ func NewCommand(version string) *cobra.Command {
 	return command
 }
 
+// errSeedDone stops the group after `--seed only` has queued the files; run turns it into a clean exit.
+var errSeedDone = errors.New("seeding finished")
+
+// logResume tells in one line that the service continues with the stored queue rather than starting an import.
+func logResume(ctx context.Context, log *slog.Logger, source counterSource) {
+	counters, err := source.Counters(ctx)
+	if err != nil {
+		log.WarnContext(ctx, "reading catalog counters at start", slog.Any("error", err))
+
+		return
+	}
+
+	log.InfoContext(ctx, fmt.Sprintf("resuming crawl: queued=%d, leased=%d, products=%d",
+		sumCounts(counters.Queued), sumCounts(counters.Leased), counters.Products))
+}
+
+// seedQueue runs the seeding step of the chosen mode. done tells that the process has nothing else to do
+// (--seed only); a failed file in that mode is an error, because the one-off run has to be complete.
+func seedQueue(ctx context.Context, log *slog.Logger, seeder *catalogsvc.Seeder, mode string) (bool, error) {
+	if mode == seedOff {
+		log.InfoContext(ctx, "seeding is off: the sitemap is not read")
+
+		return false, nil
+	}
+
+	report, err := seeder.Run(ctx)
+	if err != nil && ctx.Err() == nil {
+		log.WarnContext(ctx, "seeding catalog queue", slog.Any("error", err))
+	}
+	log.InfoContext(ctx, "catalog seeding finished",
+		slog.Int("files", report.Files), slog.Int("skipped", report.Skipped), slog.Int("inserted", report.Inserted))
+
+	if mode != seedOnly {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("seeding catalog queue: %w", err)
+	}
+
+	return true, nil
+}
+
+func sumCounts(byPriority map[int]int64) int64 {
+	var total int64
+	for _, count := range byPriority {
+		total += count
+	}
+
+	return total
+}
+
 func run(ctx context.Context, config *config, options Options, spacing time.Duration, log *slog.Logger) error {
 	client, err := s3.New(config.S3)
 	if err != nil {
@@ -99,12 +151,15 @@ func run(ctx context.Context, config *config, options Options, spacing time.Dura
 	// Seeding and crawling share one service: the group stops everything when any service returns, and Crawl
 	// only returns once the context ends, including while it is paused after a burst of failures.
 	service := runtime.ServiceFunc(func(ctx context.Context) error {
-		report, seedErr := seeder.Run(ctx)
-		if seedErr != nil && ctx.Err() == nil {
-			log.WarnContext(ctx, "seeding catalog queue", slog.Any("error", seedErr))
+		logResume(ctx, log, store)
+
+		if done, seedErr := seedQueue(ctx, log, seeder, options.Seed); seedErr != nil || done {
+			if seedErr != nil {
+				return seedErr
+			}
+
+			return errSeedDone
 		}
-		log.InfoContext(ctx, "catalog seeding finished",
-			slog.Int("files", report.Files), slog.Int("skipped", report.Skipped), slog.Int("inserted", report.Inserted))
 
 		return crawler.Crawl(ctx, manager.CrawlSettings{
 			Fetcher:         fetcher,
@@ -132,7 +187,7 @@ func run(ctx context.Context, config *config, options Options, spacing time.Dura
 	if err != nil {
 		return fmt.Errorf("assembling catalog runtime: %w", err)
 	}
-	if err = process.Run(ctx); err != nil {
+	if err = process.Run(ctx); err != nil && !errors.Is(err, errSeedDone) {
 		return fmt.Errorf("running catalog crawler: %w", err)
 	}
 
