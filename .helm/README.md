@@ -5,16 +5,16 @@
 выполняет миграции перед установкой и обновлением агента. Стадия deploy под
 блокировкой релиза сверяет коммит с текущей основной веткой перед Helm.
 
-1. Подготовить бакет S3 проекта и указать его имя и endpoint в копии
-   `agent.config.example.yaml`. Загрузить заполненный YAML как файловую переменную
-   GitLab CI/CD `AI_FORGE_AGENT_CONFIG`. YAML содержит пути к смонтированным
-   файлам и восемь согласованных источников.
+1. Заполнить в копии `agent.config.example.yaml` параметры S3 `endpoint`,
+   `bucket`, `accessKeyId` и `secretAccessKey`. Загрузить YAML
+   как файловую переменную GitLab CI/CD `AI_FORGE_AGENT_CONFIG`. Стадия `config`
+   переносит весь YAML, включая ключи S3, в ConfigMap.
 2. Настроить `AI_FORGE_KUBE_CONTEXT`, `AI_FORGE_IMAGE_REPOSITORY`,
    `AI_FORGE_IMAGE_PULL_SECRET`, `SCR_URL`, `SCR_USER` и `SCR_PASS`.
-   Образ должен быть доступен из `ai-forge`. Secret `ai-forge-s3-client` содержит
-   ключи `accessKeyId` и `secretAccessKey`. Для CockroachDB используются готовые
-   `ai-forge-cockroachdb-client` и `cockroachdb-node-secret`. Общие проекции
-   доступны Job и агенту. `init` открывает только соединение с CockroachDB.
+   Образ должен быть доступен из `ai-forge`. Для CockroachDB используются
+   готовые `ai-forge-cockroachdb-client` и `cockroachdb-node-secret`.
+   Job и агент монтируют ConfigMap и проекции CockroachDB.
+   `init` открывает соединение с CockroachDB.
 3. Проверить, что Job завершился, агент отвечает на `/health/ready` и `/metrics`,
    а новые карточка и вложение появились в хранилищах.
 

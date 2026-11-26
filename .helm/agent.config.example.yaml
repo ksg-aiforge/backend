@@ -11,8 +11,8 @@ s3:
   endpoint: s3.example.invalid
   bucket: ai-forge
   useSsl: true
-  accessKeyIdFile: /var/run/ai-forge/s3/accessKeyId
-  secretAccessKeyFile: /var/run/ai-forge/s3/secretAccessKey
+  accessKeyId: ""
+  secretAccessKey: ""
 
 health:
   address: :8081

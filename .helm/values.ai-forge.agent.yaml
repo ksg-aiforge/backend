@@ -49,15 +49,6 @@ volumes:
             items:
               - key: ca.crt
                 path: ca.crt
-  - name: s3-credentials
-    secret:
-      secretName: ai-forge-s3-client
-      defaultMode: 288
-      items:
-        - key: accessKeyId
-          path: accessKeyId
-        - key: secretAccessKey
-          path: secretAccessKey
 
 volumeMounts:
   - name: config
@@ -65,9 +56,6 @@ volumeMounts:
     readOnly: true
   - name: cockroach-credentials
     mountPath: /var/run/ai-forge/cockroach
-    readOnly: true
-  - name: s3-credentials
-    mountPath: /var/run/ai-forge/s3
     readOnly: true
 
 hookJob:
