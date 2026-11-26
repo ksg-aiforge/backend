@@ -11,7 +11,7 @@ import (
 
 const (
 	defaultBaseURL   = "https://store.softline.ru"
-	defaultUserAgent = "AIForgeCatalogBot/1.0 (+hackathon prototype; contact: https://git.limits.run/ksg/ai_forge)"
+	defaultUserAgent = "AIForgeCatalog/1.0 (+https://git.limits.run/ksg/ai_forge)"
 )
 
 // Options are the crawl parameters taken from the command line; the Helm values pass them as arguments.
