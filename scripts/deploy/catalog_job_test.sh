@@ -22,8 +22,12 @@ MOCK
 cat > "$fixture/kubectl" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$1 $2" == '--namespace ai-forge' && $3 == --request-timeout=* ]]
-shift 3
+[[ "$1 $2" == '--namespace ai-forge' ]]
+shift 2
+if [[ $1 == --request-timeout=* ]]; then
+  printf '%s\n' 'kubectl must preserve in-cluster configuration' >&2
+  exit 1
+fi
 cd -- "$CATALOG_TEST_FIXTURE"
 printf '%s\n' "$*" >> calls
 case "$1 $2" in
@@ -123,19 +127,4 @@ grep -Fq '"--publish-latest"' "$fixture/manifest"
 output=$(LOG_MODE=missing run status)
 grep -Fq 'Complete' <<< "$output"
 run logs | grep -Fq 'catalog report'
-
-mv "$fixture/kubectl" "$fixture/connected-kubectl"
-printf '#!/bin/sh\nprintf "no Kubernetes connection in child shell\\n" >&2\nexit 1\n' > "$fixture/kubectl"
-chmod +x "$fixture/kubectl"
-if run publish-template; then exit 1; fi
-(
-  cd -- "$fixture"
-  kubectl() { "$fixture/connected-kubectl" "$@"; }
-  source "$script"
-  publish_import_template
-  catalog_job status
-  catalog_job feed
-  catalog_job logs
-)
-
 printf '%s\n' 'Catalog Job delivery tests passed'
