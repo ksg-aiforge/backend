@@ -88,12 +88,13 @@ func (s *Seeder) Run(ctx context.Context) (SeedReport, error) {
 
 	var errs []error
 	for _, file := range files {
-		inserted, already, seedErr := s.seedFile(ctx, file)
+		name := path.Base(file)
+		inserted, already, seedErr := s.seedFile(ctx, file, name)
 		if seedErr != nil {
 			if ctx.Err() != nil {
 				return report, fmt.Errorf("seeding catalog: %w", ctx.Err())
 			}
-			errs = append(errs, fmt.Errorf("seeding %s: %w", file, seedErr))
+			errs = append(errs, fmt.Errorf("seeding %s: %w", name, seedErr))
 
 			continue
 		}
@@ -104,7 +105,7 @@ func (s *Seeder) Run(ctx context.Context) (SeedReport, error) {
 			report.Skipped++
 		}
 		s.settings.Logger.InfoContext(ctx, "catalog sitemap file seeded",
-			slog.String("file", file), slog.Int("inserted", inserted), slog.Bool("already", already))
+			slog.String("file", name), slog.Int("inserted", inserted), slog.Bool("already", already))
 	}
 
 	return report, errors.Join(errs...)
@@ -114,9 +115,10 @@ func (s *Seeder) productFiles(ctx context.Context) ([]string, error) {
 	var files []string
 
 	err := s.stream(ctx, s.settings.BaseURL+sitemapIndexPath, func(location string) bool {
-		name := path.Base(locationPath(location))
-		if productSitemap.MatchString(name) {
-			files = append(files, name)
+		// The index keeps the files under /sitemap/, so the whole path is kept for the download.
+		filePath := locationPath(location)
+		if productSitemap.MatchString(path.Base(filePath)) {
+			files = append(files, filePath)
 		}
 
 		return true
@@ -128,10 +130,11 @@ func (s *Seeder) productFiles(ctx context.Context) ([]string, error) {
 	return files, nil
 }
 
-func (s *Seeder) seedFile(ctx context.Context, file string) (int, bool, error) {
+// seedFile downloads the sitemap at filePath and queues it under the stable key name (the file's base name).
+func (s *Seeder) seedFile(ctx context.Context, filePath, name string) (int, bool, error) {
 	var urls []entities.CatalogSeedURL
 
-	err := s.stream(ctx, s.settings.BaseURL+"/"+file, func(location string) bool {
+	err := s.stream(ctx, s.settings.BaseURL+"/"+strings.TrimPrefix(filePath, "/"), func(location string) bool {
 		urls = append(urls, entities.CatalogSeedURL{URL: location, Priority: s.priorityOf(location)})
 
 		return s.settings.SeedLimit <= 0 || len(urls) < s.settings.SeedLimit
@@ -140,7 +143,7 @@ func (s *Seeder) seedFile(ctx context.Context, file string) (int, bool, error) {
 		return 0, false, err
 	}
 
-	inserted, already, err := s.store.SeedFile(ctx, file, urls, s.settings.Force)
+	inserted, already, err := s.store.SeedFile(ctx, name, urls, s.settings.Force)
 	if err != nil {
 		return 0, false, fmt.Errorf("queueing urls: %w", err)
 	}

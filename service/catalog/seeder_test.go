@@ -67,19 +67,19 @@ func newSitemapServer(t *testing.T) (*httptest.Server, *[]string) {
 	}
 
 	serve("/https-sitemap.xml", `<?xml version="1.0"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-		<sitemap><loc>https://store.softline.ru/softwareProducts-1.xml</loc></sitemap>
-		<sitemap><loc>https://store.softline.ru/softwareProducts-2.xml</loc></sitemap>
-		<sitemap><loc>https://store.softline.ru/hardwareProducts.xml</loc></sitemap>
-		<sitemap><loc>https://store.softline.ru/categories.xml</loc></sitemap>
-		<sitemap><loc>https://store.softline.ru/softwareProducts-1.xml.gz</loc></sitemap>
+		<sitemap><loc>https://store.softline.ru/sitemap/softwareProducts-1.xml</loc></sitemap>
+		<sitemap><loc>https://store.softline.ru/sitemap/softwareProducts-2.xml</loc></sitemap>
+		<sitemap><loc>https://store.softline.ru/sitemap/hardwareProducts.xml</loc></sitemap>
+		<sitemap><loc>https://store.softline.ru/sitemap/categories.xml</loc></sitemap>
+		<sitemap><loc>https://store.softline.ru/sitemap/softwareProducts-1.xml.gz</loc></sitemap>
 	</sitemapindex>`)
-	serve("/softwareProducts-1.xml", urlset(
+	serve("/sitemap/softwareProducts-1.xml", urlset(
 		"https://store.softline.ru/kaspersky/kis-1/", "https://store.softline.ru/zoho/zp-2/",
 		"https://store.softline.ru/Astralinux/al-3/", "https://store.softline.ru/misc/m-4/",
 	))
-	serve("/softwareProducts-2.xml", urlset("https://store.softline.ru/kaspersky/kes-5/"))
-	serve("/hardwareProducts.xml", urlset("https://store.softline.ru/canon/c-6/&amp;x"))
-	serve("/categories.xml", urlset("https://store.softline.ru/category/"))
+	serve("/sitemap/softwareProducts-2.xml", urlset("https://store.softline.ru/kaspersky/kes-5/"))
+	serve("/sitemap/hardwareProducts.xml", urlset("https://store.softline.ru/canon/c-6/&amp;x"))
+	serve("/sitemap/categories.xml", urlset("https://store.softline.ru/category/"))
 
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
@@ -189,7 +189,7 @@ func TestSeederLimitsURLsPerFile(t *testing.T) {
 func TestSeederReportsFailedFileAndContinues(t *testing.T) {
 	server, _ := newSitemapServer(t)
 	store := &seedStore{}
-	failing := &http.Client{Transport: failPath{base: server.Client().Transport, path: "/softwareProducts-2.xml"}}
+	failing := &http.Client{Transport: failPath{base: server.Client().Transport, path: "/sitemap/softwareProducts-2.xml"}}
 
 	report, err := catalog.NewSeeder(failing, store, catalog.SeederSettings{BaseURL: server.URL}).
 		Run(context.Background())
