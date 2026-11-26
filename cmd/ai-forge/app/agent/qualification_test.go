@@ -10,14 +10,14 @@ import (
 )
 
 func TestQualificationServicesDisabled(t *testing.T) {
-	services, closeModel, err := qualificationServices(ProcurementConfig{}, slog.Default(), nil)
+	services, closeModel, err := qualificationServices(ProcurementConfig{}, slog.Default(), nil, nil)
 	require.NoError(t, err)
 	require.Empty(t, services)
 	require.Nil(t, closeModel)
 }
 
-func TestQualificationRequiresConfiguredDocumentRoute(t *testing.T) {
-	_, _, err := qualificationServices(ProcurementConfig{QualificationWorkers: 2}, slog.Default(), nil)
+func TestQualificationRequiresConverterConfig(t *testing.T) {
+	_, _, err := qualificationServices(ProcurementConfig{QualificationWorkers: 2}, slog.Default(), nil, nil)
 	require.Error(t, err)
 }
 
@@ -27,15 +27,14 @@ func TestQualificationRegistersIndependentWorkers(t *testing.T) {
 	cfg := ProcurementConfig{
 		QualificationWorkers: 2,
 		Qualification: &QualificationConfig{
-			ConverterURL:   "http://converter.example.invalid",
-			DocumentOrigin: "https://files.example.invalid",
+			ConverterURL: "http://converter.example.invalid",
 			LLM: &QualificationLLMConfig{
 				ProxyAddress: "neural-proxy.example.invalid:9090", Provider: "openrouter",
 				Model: "openai/gpt-oss-20b", Reasoning: "low", MaxTokens: 2800, ProviderKeyFile: keyFile,
 			},
 		},
 	}
-	services, closeModel, err := qualificationServices(cfg, slog.Default(), nil)
+	services, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(closeModel)
 	require.Len(t, services, 3)
@@ -46,11 +45,11 @@ func TestQualificationRequiresProxyAddress(t *testing.T) {
 	cfg := ProcurementConfig{
 		QualificationWorkers: 1,
 		Qualification: &QualificationConfig{
-			ConverterURL: "http://converter.example.invalid", DocumentOrigin: "https://files.example.invalid",
-			LLM: &QualificationLLMConfig{ProxyAddress: "https://neural-proxy.example.invalid"},
+			ConverterURL: "http://converter.example.invalid",
+			LLM:          &QualificationLLMConfig{ProxyAddress: "https://neural-proxy.example.invalid"},
 		},
 	}
-	_, closeModel, err := qualificationServices(cfg, slog.Default(), nil)
+	_, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
 	require.ErrorContains(t, err, "proxyAddress")
 	require.Nil(t, closeModel)
 }

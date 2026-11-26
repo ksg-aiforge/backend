@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -69,6 +71,14 @@ func (c *Client) PutObject(
 	}
 
 	return result, nil
+}
+
+func (c *Client) PresignGet(ctx context.Context, key string, validFor time.Duration) (*url.URL, error) {
+	signed, err := c.client.PresignedGetObject(ctx, c.bucket, key, validFor, nil)
+	if err != nil {
+		return nil, fmt.Errorf("signing S3 object download: %w", err)
+	}
+	return signed, nil
 }
 
 func keyFromFile(fallback, path string) (string, error) {

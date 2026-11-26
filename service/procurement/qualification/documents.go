@@ -11,31 +11,59 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
+	"unicode"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 )
 
+const (
+	documentURLLifetime   = 2 * time.Minute
+	documentSourceVersion = "signed-s3-get-v1"
+	readyDocument         = "ready"
+)
+
+type AttachmentURLSigner interface {
+	PresignGet(ctx context.Context, key string, validFor time.Duration) (*url.URL, error)
+}
+
 type Converter struct {
 	client   *http.Client
 	endpoint *url.URL
-	origin   *url.URL
+	signer   AttachmentURLSigner
 }
 
-func NewConverter(client *http.Client, endpoint, documentOrigin *url.URL) *Converter {
-	return &Converter{client: client, endpoint: endpoint.JoinPath("api/v1/convert"), origin: documentOrigin}
+func NewConverter(client *http.Client, endpoint *url.URL, signer AttachmentURLSigner) *Converter {
+	return &Converter{client: client, endpoint: endpoint.JoinPath("api/v1/convert"), signer: signer}
 }
 
 func (c *Converter) Extract(ctx context.Context, file entities.QualificationDocument) (DocumentText, error) {
 	result := DocumentText{File: file, Limited: true}
-	source, err := c.documentURL(file)
+	fileName, err := conversionFileName(file)
 	if err != nil {
 		return result, err
 	}
+	source, err := c.signer.PresignGet(ctx, file.Object.Key, documentURLLifetime)
+	if err != nil {
+		return result, errors.New("signing the saved attachment for conversion")
+	}
+	if source == nil || source.Scheme != "https" || source.Hostname() == "" ||
+		source.User != nil || source.RawQuery == "" {
+
+		return result, errors.New("attachment requires a signed HTTPS download URL")
+	}
+
 	payload, err := json.Marshal(struct {
+		FileName     string `json:"file_name"`
 		FileURL      string `json:"file_url"`
 		OutputFormat string `json:"output_format"`
 		Compact      bool   `json:"compact"`
-	}{FileURL: source.String(), OutputFormat: "markdown", Compact: true})
+	}{
+		FileName:     fileName,
+		FileURL:      source.String(),
+		OutputFormat: "markdown",
+		Compact:      true,
+	})
 	if err != nil {
 		return result, fmt.Errorf("encoding conversion request: %w", err)
 	}
@@ -71,21 +99,25 @@ func (c *Converter) Extract(ctx context.Context, file entities.QualificationDocu
 	return result, nil
 }
 
-func (c *Converter) documentURL(file entities.QualificationDocument) (*url.URL, error) {
-	if file.State != "ready" || file.Object == nil {
-		return nil, errors.New("current attachment is unavailable")
+func conversionFileName(file entities.QualificationDocument) (string, error) {
+	if file.State != readyDocument || file.Object == nil {
+		return "", errors.New("current attachment is unavailable")
 	}
 	key := file.Object.SHA256
 	digest, err := hex.DecodeString(key)
 	if err != nil || len(digest) != 32 || file.Object.Key != "sha256/"+key {
-		return nil, errors.New("invalid attachment version")
+		return "", errors.New("invalid attachment version")
 	}
-	extension := strings.ToLower(path.Ext(path.Base(strings.ReplaceAll(file.File.Name, "\\", "/"))))
-	switch extension {
+	name := strings.TrimSpace(path.Base(strings.ReplaceAll(file.File.Name, "\\", "/")))
+	extension := path.Ext(name)
+	if len(extension) == len(name) || strings.ContainsFunc(name, unicode.IsControl) {
+		return "", errors.New("invalid attachment name")
+	}
+	switch strings.ToLower(extension) {
 	case ".doc", ".docx", ".pdf", ".xls", ".xlsx", ".txt", ".rtf", ".odt", ".csv", ".html", ".htm",
 		".xml", ".png", ".jpg", ".jpeg", ".tiff":
-		return c.origin.JoinPath("sha256", key+extension), nil
+		return name, nil
 	default:
-		return nil, errors.New("unsupported attachment format")
+		return "", errors.New("unsupported attachment format")
 	}
 }

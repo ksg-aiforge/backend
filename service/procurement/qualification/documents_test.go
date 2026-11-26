@@ -1,13 +1,16 @@
 package qualification
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -32,7 +35,12 @@ func TestExtractDocumentUsesSavedVersion(t *testing.T) {
 	defer srv.Close()
 	endpoint, err := url.Parse(srv.URL)
 	require.NoError(t, err)
-	origin := &url.URL{Scheme: "https", Host: "docs.example.invalid", Path: "/procurement"}
+	signed := &url.URL{
+		Scheme:   "https",
+		Host:     "s3.example.invalid",
+		Path:     "/private/sha256/" + strings.Repeat("a", 64),
+		RawQuery: "X-Amz-Signature=test-signature",
+	}
 	digest := strings.Repeat("a", 64)
 	doc := entities.QualificationDocument{
 		File: entities.ProcurementFile{
@@ -40,14 +48,58 @@ func TestExtractDocumentUsesSavedVersion(t *testing.T) {
 			URL:  "https://source.example.invalid/different",
 		},
 		Object: &entities.ProcurementObject{SHA256: digest, Key: "sha256/" + digest},
-		State:  "ready",
+		State:  readyDocument,
 	}
-	result, err := NewConverter(srv.Client(), endpoint, origin).Extract(t.Context(), doc)
+	var signedKey string
+	var validFor time.Duration
+	sign := documentSignerFunc(func(_ context.Context, key string, ttl time.Duration) (*url.URL, error) {
+		signedKey, validFor = key, ttl
+		return signed, nil
+	})
+	result, err := NewConverter(srv.Client(), endpoint, sign).Extract(t.Context(), doc)
 	require.NoError(t, err)
 	require.Equal(t, "Лицензия Альт Образование 11", result.Text)
 	require.False(t, result.Limited)
 	request := <-inputs
-	require.Equal(t, "https://docs.example.invalid/procurement/sha256/"+digest+".docx", request["file_url"])
+	require.Equal(t, doc.Object.Key, signedKey)
+	require.Equal(t, 2*time.Minute, validFor)
+	require.Equal(t, signed.String(), request["file_url"])
+	require.Equal(t, doc.File.Name, request["file_name"])
 	require.Equal(t, "markdown", request["output_format"])
 	require.Equal(t, true, request["compact"])
+}
+
+func TestExtractDocumentDoesNotForwardFailedSigning(t *testing.T) {
+	converterURL := &url.URL{Scheme: "http", Host: "converter.example.invalid"}
+	digest := strings.Repeat("b", 64)
+	document := entities.QualificationDocument{
+		State:  readyDocument,
+		File:   entities.ProcurementFile{Name: "Извещение.pdf"},
+		Object: &entities.ProcurementObject{SHA256: digest, Key: "sha256/" + digest},
+	}
+	for _, test := range []struct {
+		name string
+		url  *url.URL
+		err  error
+	}{
+		{name: "failed", err: errors.New("https://s3.example.invalid?X-Amz-Signature=secret")},
+		{name: "insecure", url: &url.URL{Scheme: "http", Host: "s3.example.invalid", RawQuery: "X-Amz-Signature=secret"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sign := documentSignerFunc(func(context.Context, string, time.Duration) (*url.URL, error) {
+				return test.url, test.err
+			})
+			// The converter is never called when signing fails.
+			result, err := NewConverter(nil, converterURL, sign).Extract(t.Context(), document)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "X-Amz-Signature")
+			require.True(t, result.Limited)
+		})
+	}
+}
+
+type documentSignerFunc func(context.Context, string, time.Duration) (*url.URL, error)
+
+func (f documentSignerFunc) PresignGet(ctx context.Context, key string, ttl time.Duration) (*url.URL, error) {
+	return f(ctx, key, ttl)
 }

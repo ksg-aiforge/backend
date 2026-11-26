@@ -29,8 +29,7 @@ metrics:
 procurement:
   qualificationWorkers: 0
   # qualification:
-  #   converterUrl: http://converter.example.invalid
-  #   documentOrigin: https://documents.example.invalid/ai-forge
+  #   converterUrl: http://service.converter.svc.cluster.local:8080
   #   llm:
   #     proxyAddress: neural-proxy.common.svc.cluster.local:9090
   #     provider: openrouter
@@ -38,7 +37,6 @@ procurement:
   #     reasoning: low
   #     maxTokens: 2800
   #     providerKeyFile: /var/run/ai-forge/openrouter/token
-  # documentOrigin serves immutable sha256/<digest>.<ext> with HEAD and GET.
   discoveryInterval: 15m
   refreshInterval: 1h
   reconcileInterval: 24h

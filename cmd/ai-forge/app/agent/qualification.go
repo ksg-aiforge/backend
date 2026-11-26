@@ -28,9 +28,8 @@ import (
 const httpsScheme = "https"
 
 type QualificationConfig struct {
-	ConverterURL   string                  `yaml:"converterUrl"`
-	DocumentOrigin string                  `yaml:"documentOrigin"`
-	LLM            *QualificationLLMConfig `yaml:"llm"`
+	ConverterURL string                  `yaml:"converterUrl"`
+	LLM          *QualificationLLMConfig `yaml:"llm"`
 }
 
 type QualificationLLMConfig struct {
@@ -44,6 +43,7 @@ type QualificationLLMConfig struct {
 
 func qualificationServices(
 	config ProcurementConfig, log *slog.Logger, db storage.ProcurementQualification,
+	signer qualification.AttachmentURLSigner,
 ) ([]runtime.Service, func(), error) {
 
 	if config.QualificationWorkers == 0 {
@@ -60,10 +60,6 @@ func qualificationServices(
 	if err != nil {
 		return nil, nil, fmt.Errorf("configuring qualification converter: %w", err)
 	}
-	originURL, err := qualificationURL(settings.DocumentOrigin)
-	if err != nil || originURL.Scheme != httpsScheme {
-		return nil, nil, errors.New("qualification document origin must be an HTTPS URL")
-	}
 	model, closeModel, err := qualificationModel(settings.LLM)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configuring qualification model: %w", err)
@@ -76,7 +72,7 @@ func qualificationServices(
 		},
 	}
 	handler := procurement.NewQualificationManager(
-		db, qualification.NewConverter(client, converterURL, originURL), model, model.Version(), log,
+		db, qualification.NewConverter(client, converterURL, signer), model, model.Version(), log,
 	)
 	services := []runtime.Service{
 		worker.NewScheduler(log, "scheduling qualification", handler.Schedule, 15*time.Second),
