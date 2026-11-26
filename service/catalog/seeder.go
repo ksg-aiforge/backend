@@ -1,0 +1,217 @@
+package catalog
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"strings"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+)
+
+const (
+	sitemapIndexPath = "/https-sitemap.xml"
+	maxSitemapBytes  = 64 << 20
+	seedHighPriority = 0
+	seedLowPriority  = 1
+)
+
+// productSitemap matches the sitemap files that list product cards; other files list categories and pages.
+var productSitemap = regexp.MustCompile(`^(softwareProducts-\d+|hardwareProducts)\.xml$`)
+
+// SeedStore is the part of storage.Catalog the seeder needs.
+type SeedStore interface {
+	SeedFile(
+		ctx context.Context, file string, urls []entities.CatalogSeedURL, force bool,
+	) (inserted int, already bool, err error)
+}
+
+// SeederSettings configures the seeder.
+type SeederSettings struct {
+	// BaseURL is the site root, such as https://store.softline.ru.
+	BaseURL   string
+	UserAgent string
+	// PriorityVendors are vendor slugs (the first path segment of a card address) queued first.
+	PriorityVendors []string
+	// SeedLimit, when positive, takes only that many URLs from each sitemap file (for smoke runs).
+	SeedLimit int
+	// Force queues files again even if they were seeded before (--reseed).
+	Force  bool
+	Logger *slog.Logger
+}
+
+// SeedReport counts what one Run did.
+type SeedReport struct {
+	Files    int
+	Skipped  int // Files that were seeded before.
+	Inserted int
+}
+
+// Seeder queues the cards listed in the product sitemap files.
+type Seeder struct {
+	client   *http.Client
+	store    SeedStore
+	settings SeederSettings
+	priority map[string]struct{}
+}
+
+func NewSeeder(client *http.Client, store SeedStore, settings SeederSettings) *Seeder {
+	if settings.Logger == nil {
+		settings.Logger = slog.Default()
+	}
+	settings.BaseURL = strings.TrimRight(settings.BaseURL, "/")
+
+	priority := make(map[string]struct{}, len(settings.PriorityVendors))
+	for _, vendor := range settings.PriorityVendors {
+		priority[strings.ToLower(strings.TrimSpace(vendor))] = struct{}{}
+	}
+
+	return &Seeder{client: client, store: store, settings: settings, priority: priority}
+}
+
+// Run reads the sitemap index and queues every product file once. A file that fails does not stop the
+// others; the errors come back together.
+func (s *Seeder) Run(ctx context.Context) (SeedReport, error) {
+	var report SeedReport
+
+	files, err := s.productFiles(ctx)
+	if err != nil {
+		return report, err
+	}
+
+	var errs []error
+	for _, file := range files {
+		inserted, already, seedErr := s.seedFile(ctx, file)
+		if seedErr != nil {
+			if ctx.Err() != nil {
+				return report, fmt.Errorf("seeding catalog: %w", ctx.Err())
+			}
+			errs = append(errs, fmt.Errorf("seeding %s: %w", file, seedErr))
+
+			continue
+		}
+
+		report.Files++
+		report.Inserted += inserted
+		if already {
+			report.Skipped++
+		}
+		s.settings.Logger.InfoContext(ctx, "catalog sitemap file seeded",
+			slog.String("file", file), slog.Int("inserted", inserted), slog.Bool("already", already))
+	}
+
+	return report, errors.Join(errs...)
+}
+
+func (s *Seeder) productFiles(ctx context.Context) ([]string, error) {
+	var files []string
+
+	err := s.stream(ctx, s.settings.BaseURL+sitemapIndexPath, func(location string) bool {
+		name := path.Base(locationPath(location))
+		if productSitemap.MatchString(name) {
+			files = append(files, name)
+		}
+
+		return true
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading sitemap index: %w", err)
+	}
+
+	return files, nil
+}
+
+func (s *Seeder) seedFile(ctx context.Context, file string) (int, bool, error) {
+	var urls []entities.CatalogSeedURL
+
+	err := s.stream(ctx, s.settings.BaseURL+"/"+file, func(location string) bool {
+		urls = append(urls, entities.CatalogSeedURL{URL: location, Priority: s.priorityOf(location)})
+
+		return s.settings.SeedLimit <= 0 || len(urls) < s.settings.SeedLimit
+	})
+	if err != nil {
+		return 0, false, err
+	}
+
+	inserted, already, err := s.store.SeedFile(ctx, file, urls, s.settings.Force)
+	if err != nil {
+		return 0, false, fmt.Errorf("queueing urls: %w", err)
+	}
+
+	return inserted, already, nil
+}
+
+func (s *Seeder) priorityOf(location string) int {
+	segments := strings.FieldsFunc(locationPath(location), func(r rune) bool { return r == '/' })
+	if len(segments) > 0 {
+		if _, ok := s.priority[strings.ToLower(segments[0])]; ok {
+			return seedHighPriority
+		}
+	}
+
+	return seedLowPriority
+}
+
+// locationPath returns the path of a sitemap address; the host is ignored so that files are always read
+// from the configured site.
+func locationPath(location string) string {
+	parsed, err := url.Parse(strings.TrimSpace(location))
+	if err != nil {
+		return ""
+	}
+
+	return parsed.Path
+}
+
+// stream downloads an XML sitemap and calls visit with the text of every <loc> element until visit returns
+// false. The document is decoded token by token, never held in memory as a whole.
+func (s *Seeder) stream(ctx context.Context, address string, visit func(location string) bool) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return fmt.Errorf("building sitemap request: %w", err)
+	}
+	if s.settings.UserAgent != "" {
+		request.Header.Set("User-Agent", s.settings.UserAgent)
+	}
+
+	response, err := s.client.Do(request)
+	if err != nil {
+		return fmt.Errorf("requesting %s: %w", address, err)
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("requesting %s: HTTP %d", address, response.StatusCode)
+	}
+
+	decoder := xml.NewDecoder(io.LimitReader(response.Body, maxSitemapBytes))
+	for {
+		token, tokenErr := decoder.Token()
+		if errors.Is(tokenErr, io.EOF) {
+			return nil
+		}
+		if tokenErr != nil {
+			return fmt.Errorf("decoding %s: %w", address, tokenErr)
+		}
+
+		start, ok := token.(xml.StartElement)
+		if !ok || start.Name.Local != "loc" {
+			continue
+		}
+
+		var location string
+		if err = decoder.DecodeElement(&location, &start); err != nil {
+			return fmt.Errorf("decoding %s: %w", address, err)
+		}
+		if location = strings.TrimSpace(location); location != "" && !visit(location) {
+			return nil
+		}
+	}
+}
