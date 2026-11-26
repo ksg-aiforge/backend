@@ -62,6 +62,7 @@ func (o *Options) validate() (time.Duration, error) {
 	address, err := url.Parse(o.BaseURL)
 	if err != nil || address.Host == "" || address.User != nil ||
 		(address.Scheme != "http" && address.Scheme != "https") {
+
 		return 0, errors.New("base-url must be an http(s) address")
 	}
 	if o.RPS <= 0 {
