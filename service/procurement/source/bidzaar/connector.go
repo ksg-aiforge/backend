@@ -99,8 +99,11 @@ func (c *Connector) Attachment(ctx context.Context, request source.AttachmentReq
 
 func (c *Connector) summary(item listItem) entities.ProcurementSummary {
 	status := entities.ProcurementStatusUnknown
-	if item.Status == 1 {
+	switch item.Status {
+	case 1:
 		status = entities.ProcurementStatusOpen
+	case 2: // Bidzaar is reviewing offers after submissions ended.
+		status = entities.ProcurementStatusClosed
 	}
 
 	return entities.ProcurementSummary{
