@@ -11,38 +11,75 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
 )
 
+// DefaultMaxBodyBytes caps one card page. source.Fetch would read up to 8 MiB per request, which the memory
+// budget of 16 workers does not allow; real cards are well below this.
+const DefaultMaxBodyBytes = 3 << 20
+
 // Fetcher downloads card pages. The client decides how fast: give it source.NewPublicClientWithConns.
 // Accept-Encoding is left to the transport, which unpacks gzip by itself.
 type Fetcher struct {
 	client    *http.Client
 	userAgent string
+	maxBody   int64
 }
 
-func NewFetcher(client *http.Client, userAgent string) *Fetcher {
-	return &Fetcher{client: client, userAgent: userAgent}
+// FetcherOption tunes a Fetcher.
+type FetcherOption func(*Fetcher)
+
+// WithMaxBodyBytes sets the page size limit; a non-positive value keeps DefaultMaxBodyBytes.
+func WithMaxBodyBytes(limit int64) FetcherOption {
+	return func(f *Fetcher) {
+		if limit > 0 {
+			f.maxBody = limit
+		}
+	}
 }
 
-// Fetch returns the page body; any answer other than 200 comes back as *source.HTTPError.
+func NewFetcher(client *http.Client, userAgent string, options ...FetcherOption) *Fetcher {
+	fetcher := &Fetcher{client: client, userAgent: userAgent, maxBody: DefaultMaxBodyBytes}
+	for _, option := range options {
+		option(fetcher)
+	}
+
+	return fetcher
+}
+
+// Fetch returns the page body; any answer other than 200 comes back as *source.HTTPError, a body above the
+// limit as source.ErrBodyTooLarge.
 func (f *Fetcher) Fetch(ctx context.Context, pageURL string) ([]byte, error) {
 	address, err := url.Parse(pageURL)
 	if err != nil || address.Host == "" {
 		return nil, errors.New("catalog page address is not a valid URL")
 	}
 
-	headers := http.Header{}
-	headers.Set("Accept", "text/html")
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.String(), nil)
+	if err != nil {
+		return nil, errors.New("building catalog page request")
+	}
+	request.Header.Set("Accept", "text/html")
 	if f.userAgent != "" {
-		headers.Set("User-Agent", f.userAgent)
+		request.Header.Set("User-Agent", f.userAgent)
 	}
 
-	response, _, err := source.Fetch(
-		ctx,
-		f.client,
-		source.HTTPRequest{Method: http.MethodGet, URL: address, Headers: headers},
-	)
+	response, err := f.client.Do(request)
+	if err != nil {
+		var requestError *url.Error
+		if errors.As(err, &requestError) {
+			err = requestError.Err
+		}
+
+		return nil, fmt.Errorf("fetching catalog page: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetching catalog page: %w", source.ResponseError(response))
+	}
+
+	body, err := source.ReadBody(response.Body, f.maxBody)
 	if err != nil {
 		return nil, fmt.Errorf("fetching catalog page: %w", err)
 	}
 
-	return response.Data, nil
+	return body, nil
 }
