@@ -14,6 +14,8 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/pkg/metricserver"
 	"git.limits.run/ksg/ai_forge/backend/pkg/runtime"
 	"git.limits.run/ksg/ai_forge/backend/pkg/s3"
+	cockroachStorage "git.limits.run/ksg/ai_forge/backend/storage/cockroach"
+	s3Storage "git.limits.run/ksg/ai_forge/backend/storage/s3"
 )
 
 func NewCommand(version string) *cobra.Command {
@@ -40,7 +42,8 @@ func NewCommand(version string) *cobra.Command {
 }
 
 func run(ctx context.Context, config *Config, log *slog.Logger) error {
-	if _, err := s3.New(config.S3); err != nil {
+	client, err := s3.New(config.S3)
+	if err != nil {
 		return fmt.Errorf("initializing object storage: %w", err)
 	}
 
@@ -56,13 +59,15 @@ func run(ctx context.Context, config *Config, log *slog.Logger) error {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 
-	group, err := runtime.NewGroup(
-		runtime.Logger[runtime.Group](log),
-		runtime.Services[runtime.Group](
-			health.NewServer(config.Health, log, db.DB),
-			metricserver.NewServer(config.Metrics, log, registry),
-		),
+	services, err := procurementServices(config.Procurement, log, cockroachStorage.New(log, db), s3Storage.New(client))
+	if err != nil {
+		return fmt.Errorf("assembling procurement services: %w", err)
+	}
+	services = append(services,
+		health.NewServer(config.Health, log, db.DB),
+		metricserver.NewServer(config.Metrics, log, registry),
 	)
+	group, err := runtime.NewGroup(runtime.Logger[runtime.Group](log), runtime.Services[runtime.Group](services...))
 	if err != nil {
 		return fmt.Errorf("assembling agent services: %w", err)
 	}

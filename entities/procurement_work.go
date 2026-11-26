@@ -1,0 +1,58 @@
+package entities
+
+import "time"
+
+type ProcurementStage string
+
+const (
+	ProcurementStageCard       ProcurementStage = "card"
+	ProcurementStageAttachment ProcurementStage = "attachment"
+)
+
+type ProcurementPoll struct {
+	Source           string
+	Token            string
+	Mode             ProcurementPollMode
+	StartedAt        time.Time
+	CompletedThrough *time.Time
+	Cursor           string
+}
+
+type ProcurementObject struct {
+	Key       string `json:"key"`
+	SHA256    string `json:"sha256"`
+	MediaType string `json:"mediaType"`
+	Size      int64  `json:"size"`
+}
+
+type ProcurementListObservation struct {
+	Records    []ProcurementSummary
+	Raw        *ProcurementObject
+	NextCursor string
+}
+
+type ProcurementClaim struct {
+	Key          ProcurementKey
+	Stage        ProcurementStage
+	Token        string
+	Attempt      int
+	FileKey      string
+	URL          string
+	CardURL      string
+	File         ProcurementFile
+	ETag         string
+	LastModified string
+}
+
+type ProcurementAttachment struct {
+	Object       *ProcurementObject
+	ETag         string
+	LastModified string
+}
+
+type ProcurementWorkFailure struct {
+	Reason      string
+	RetryAt     *time.Time
+	RefreshCard bool
+	Raw         []ProcurementObject
+}

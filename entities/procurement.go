@@ -1,0 +1,88 @@
+package entities
+
+import "time"
+
+type ProcurementKey struct {
+	Source     string `json:"source"`
+	ExternalID string `json:"externalId"`
+}
+
+type ProcurementStatus string
+
+const (
+	ProcurementStatusUnknown     ProcurementStatus = "unknown"
+	ProcurementStatusOpen        ProcurementStatus = "open"
+	ProcurementStatusClosed      ProcurementStatus = "closed"
+	ProcurementStatusUnconfirmed ProcurementStatus = "unconfirmed"
+)
+
+type ProcurementParty struct {
+	Name string `json:"name"`
+	INN  string `json:"inn,omitempty"`
+}
+
+type ProcurementItem struct {
+	ID          string  `json:"id,omitempty"`
+	Name        string  `json:"name"`
+	Quantity    *string `json:"quantity,omitempty"`
+	Unit        string  `json:"unit,omitempty"`
+	OKPD2       string  `json:"okpd2,omitempty"`
+	Description string  `json:"description,omitempty"`
+}
+
+type ProcurementFile struct {
+	ID          string     `json:"id"`
+	LotID       string     `json:"lotId,omitempty"`
+	Name        string     `json:"name"`
+	URL         string     `json:"url"`
+	PublishedAt *time.Time `json:"publishedAt,omitempty"`
+}
+
+type ProcurementLot struct {
+	ID             string             `json:"id"`
+	Number         string             `json:"number,omitempty"`
+	Subject        string             `json:"subject"`
+	Price          *string            `json:"price,omitempty"`
+	OriginalStatus string             `json:"originalStatus,omitempty"`
+	Customers      []ProcurementParty `json:"customers,omitempty"`
+	DeliveryPlaces []string           `json:"deliveryPlaces,omitempty"`
+	Items          []ProcurementItem  `json:"items,omitempty"`
+}
+
+type ProcurementSummary struct {
+	Key            ProcurementKey    `json:"key"`
+	Number         string            `json:"number"`
+	URL            string            `json:"url,omitempty"`
+	Channel        string            `json:"channel,omitempty"`
+	CardURL        string            `json:"cardUrl,omitempty"`
+	Title          string            `json:"title,omitempty"`
+	Status         ProcurementStatus `json:"status"`
+	OriginalStatus string            `json:"originalStatus,omitempty"`
+	PublishedAt    *time.Time        `json:"publishedAt,omitempty"`
+	UpdatedAt      *time.Time        `json:"updatedAt,omitempty"`
+	Deadline       *time.Time        `json:"deadline,omitempty"`
+}
+
+type ProcurementCard struct {
+	ProcurementSummary
+
+	Kind                string              `json:"kind,omitempty"`
+	Organizer           ProcurementParty    `json:"organizer"`
+	Price               *string             `json:"price,omitempty"`
+	Currency            string              `json:"currency,omitempty"`
+	SmallFirms          *bool               `json:"smallFirms,omitempty"`
+	Lots                []ProcurementLot    `json:"lots,omitempty"`
+	Files               []ProcurementFile   `json:"files,omitempty"`
+	Properties          map[string]string   `json:"properties,omitempty"`
+	Raw                 []ProcurementObject `json:"-"`
+	RefreshAt           *time.Time          `json:"-"`
+	AttachmentsComplete bool                `json:"-"`
+}
+
+type ProcurementPollMode string
+
+const (
+	ProcurementPollBootstrap   ProcurementPollMode = "bootstrap"
+	ProcurementPollIncremental ProcurementPollMode = "incremental"
+	ProcurementPollReconcile   ProcurementPollMode = "reconcile"
+)

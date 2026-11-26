@@ -1,0 +1,97 @@
+package procurement
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
+)
+
+func (m *Manager) processCard(ctx context.Context, claim entities.ProcurementClaim, settings Settings) error {
+	result, sourceErr := settings.Connector.Card(ctx, source.CardQuery{
+		Key: claim.Key, URL: claim.URL, CardURL: claim.CardURL,
+	})
+	raw, err := m.storeRaw(ctx, result.Raw)
+	if err != nil {
+		return m.fail(ctx, claim, err, nil)
+	}
+	if sourceErr != nil {
+		return m.fail(ctx, claim, sourceErr, raw)
+	}
+	if result.Partial || result.Record.Key != claim.Key {
+		return m.fail(ctx, claim, errors.New("incomplete procurement card"), raw)
+	}
+
+	card := result.Record
+	card.Raw = raw
+	now := time.Now().UTC()
+	setRefresh(&card, settings, now)
+
+	if err = m.store.SaveProcurementCard(ctx, claim, card); err != nil {
+		return fmt.Errorf("saving full procurement card: %w", err)
+	}
+
+	return nil
+}
+
+func setRefresh(card *entities.ProcurementCard, settings Settings, now time.Time) {
+	if card.Status == entities.ProcurementStatusClosed {
+		return
+	}
+	if card.Deadline != nil {
+		if !card.Deadline.After(now) {
+			card.Status = entities.ProcurementStatusUnconfirmed
+			return
+		}
+
+		card.RefreshAt = card.Deadline
+	}
+	if !settings.Connector.Capabilities().UpdatesKnownRecords ||
+		card.Status == entities.ProcurementStatusUnknown || len(card.Files) > 0 {
+
+		recheck := now.Add(settings.RefreshInterval)
+		if card.RefreshAt == nil || card.RefreshAt.After(recheck) {
+			card.RefreshAt = &recheck
+		}
+	}
+}
+
+func (m *Manager) fail(
+	ctx context.Context, claim entities.ProcurementClaim, cause error, raw []entities.ProcurementObject,
+) error {
+
+	retry := time.Now().UTC().Add(time.Minute * time.Duration(1<<min(claim.Attempt-1, 6)))
+	failure := entities.ProcurementWorkFailure{Reason: "source_or_storage_error", RetryAt: &retry, Raw: raw}
+
+	var httpErr *source.HTTPError
+	switch {
+	case errors.As(cause, &httpErr):
+		failure.Reason = fmt.Sprintf("http_%d", httpErr.Status)
+		switch httpErr.Status {
+		case http.StatusTooManyRequests:
+			deferUntil := time.Now().UTC().Add(httpErr.RetryAfter)
+			if deferUntil.After(retry) {
+				failure.RetryAt = &deferUntil
+			}
+		case http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+			if claim.Attempt >= 2 {
+				failure.RetryAt = nil
+			} else if claim.Stage == entities.ProcurementStageAttachment {
+				failure.RefreshCard = true
+			}
+		}
+	case errors.Is(cause, source.ErrBodyTooLarge):
+		failure.Reason = "size_limit"
+		failure.RetryAt = nil
+	}
+
+	if err := m.store.FailProcurementWork(ctx, claim, failure); err != nil {
+		return fmt.Errorf("recording %s failure: %w", claim.Stage, err)
+	}
+
+	return cause
+}

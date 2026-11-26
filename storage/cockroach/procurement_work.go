@@ -1,0 +1,195 @@
+package cockroach
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+)
+
+const taskLease = "2 minutes"
+
+func (s *Storage) enqueueWork(
+	ctx context.Context, key entities.ProcurementKey, stage entities.ProcurementStage, file string, reset bool,
+) error {
+
+	_, err := s.connection(ctx).ExecContext(ctx, `
+		INSERT INTO procurement_work (source, external_id, stage, file_key, retry_at)
+		VALUES ($1, $2, $3, $4, now())
+		ON CONFLICT (source, external_id, stage, file_key) DO UPDATE SET
+			retry_at = now(), lease_token = NULL, lease_until = NULL, attempts = 0, last_error = NULL
+		WHERE $5
+	`, key.Source, key.ExternalID, string(stage), file, reset)
+	if err != nil {
+		return fmt.Errorf("enqueuing procurement %s: %w", stage, err)
+	}
+
+	return nil
+}
+
+func (s *Storage) EnqueueDueProcurementCards(ctx context.Context, source string, now time.Time) error {
+	return s.RunInTx(ctx, func(ctx context.Context) error {
+		var ids []string
+		err := s.connection(ctx).SelectContext(ctx, &ids, `
+			UPDATE procurement SET next_refresh = NULL
+			WHERE source = $1 AND next_refresh <= $2 AND external_id IN (
+				SELECT external_id FROM procurement WHERE source = $1 AND next_refresh <= $2
+				ORDER BY next_refresh LIMIT 100
+			)
+			RETURNING external_id
+		`, source, now)
+		if err != nil {
+			return fmt.Errorf("selecting due procurement cards: %w", err)
+		}
+
+		for _, id := range ids {
+			key := entities.ProcurementKey{Source: source, ExternalID: id}
+			if err = s.enqueueWork(ctx, key, entities.ProcurementStageCard, "", false); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+}
+
+type workRow struct {
+	Source     string `db:"source"`
+	ExternalID string `db:"external_id"`
+	FileKey    string `db:"file_key"`
+	Attempt    int    `db:"attempts"`
+}
+
+func (s *Storage) ClaimProcurementWork(
+	ctx context.Context, stage entities.ProcurementStage, limit int,
+) ([]entities.ProcurementClaim, error) {
+
+	token := rand.Text()
+	var claims []entities.ProcurementClaim
+	err := s.RunInTx(ctx, func(ctx context.Context) error {
+		db := s.connection(ctx)
+		claims = claims[:0]
+
+		var rows []workRow
+		err := db.SelectContext(ctx, &rows, `
+			WITH due AS (
+				SELECT w.source, w.external_id, w.file_key
+				FROM procurement_work w
+				WHERE w.stage = $1 AND w.retry_at <= now()
+				AND (w.lease_until IS NULL OR w.lease_until <= now())
+				AND (w.stage = 'card' OR EXISTS (
+					SELECT 1 FROM procurement_file f
+					WHERE (f.source, f.external_id, f.file_key) = (w.source, w.external_id, w.file_key) AND f.active
+				))
+				ORDER BY w.retry_at, w.source, w.external_id, w.file_key
+				LIMIT $2
+			)
+			UPDATE procurement_work w SET lease_token = $3, lease_until = now() + $4::INTERVAL,
+				attempts = attempts + 1
+			FROM due
+			WHERE (w.source, w.external_id, w.file_key) = (due.source, due.external_id, due.file_key) AND w.stage = $1
+			RETURNING w.source, w.external_id, w.file_key, w.attempts
+		`, string(stage), limit, token, taskLease)
+		if err != nil {
+			return fmt.Errorf("claiming procurement work: %w", err)
+		}
+
+		for _, row := range rows {
+			claim := entities.ProcurementClaim{
+				Key:   entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID},
+				Stage: stage, Token: token, Attempt: row.Attempt, FileKey: row.FileKey,
+			}
+			if err = s.loadClaim(ctx, &claim); err != nil {
+				return err
+			}
+			claims = append(claims, claim)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return claims, nil
+}
+
+func (s *Storage) loadClaim(ctx context.Context, claim *entities.ProcurementClaim) error {
+	db := s.connection(ctx)
+	if claim.Stage == entities.ProcurementStageCard {
+		var data []byte
+		err := db.GetContext(ctx, &data, "SELECT summary FROM procurement WHERE source = $1 AND external_id = $2",
+			claim.Key.Source, claim.Key.ExternalID)
+		if err != nil {
+			return fmt.Errorf("loading procurement summary: %w", err)
+		}
+
+		var summary entities.ProcurementSummary
+		if err = json.Unmarshal(data, &summary); err != nil {
+			return fmt.Errorf("decoding stored procurement summary: %w", err)
+		}
+		claim.URL, claim.CardURL = summary.URL, summary.CardURL
+
+		return nil
+	}
+
+	var row struct {
+		File         []byte `db:"file"`
+		ETag         string `db:"etag"`
+		LastModified string `db:"last_modified"`
+	}
+	err := db.GetContext(ctx, &row, `
+		SELECT file, etag, last_modified FROM procurement_file
+		WHERE source = $1 AND external_id = $2 AND file_key = $3
+	`, claim.Key.Source, claim.Key.ExternalID, claim.FileKey)
+	if err != nil {
+		return fmt.Errorf("loading procurement attachment: %w", err)
+	}
+	if err = json.Unmarshal(row.File, &claim.File); err != nil {
+		return fmt.Errorf("decoding stored procurement attachment: %w", err)
+	}
+	claim.ETag, claim.LastModified = row.ETag, row.LastModified
+
+	return nil
+}
+
+func (s *Storage) finishWork(ctx context.Context, claim entities.ProcurementClaim) error {
+	result, err := s.connection(ctx).ExecContext(ctx, `
+		DELETE FROM procurement_work
+		WHERE (source, external_id, stage, file_key) = ($1, $2, $3, $4)
+		AND lease_token = $5 AND lease_until > now()
+	`, claim.Key.Source, claim.Key.ExternalID, string(claim.Stage), claim.FileKey, claim.Token)
+
+	return requireLease(result, err, "finishing procurement work")
+}
+
+func (s *Storage) FailProcurementWork(
+	ctx context.Context, claim entities.ProcurementClaim, failure entities.ProcurementWorkFailure,
+) error {
+
+	return s.RunInTx(ctx, func(ctx context.Context) error {
+		result, err := s.connection(ctx).ExecContext(ctx, `
+			UPDATE procurement_work SET lease_token = NULL, lease_until = NULL, retry_at = $6, last_error = $7
+			WHERE (source, external_id, stage, file_key) = ($1, $2, $3, $4)
+			AND lease_token = $5 AND lease_until > now()
+		`, claim.Key.Source, claim.Key.ExternalID, string(claim.Stage), claim.FileKey, claim.Token,
+			failure.RetryAt, failure.Reason)
+		if err = requireLease(result, err, "recording procurement failure"); err != nil {
+			return err
+		}
+
+		for _, object := range failure.Raw {
+			if err = s.saveRaw(ctx, claim.Key, string(claim.Stage)+"_error", object); err != nil {
+				return err
+			}
+		}
+		if failure.RefreshCard {
+			return s.enqueueWork(ctx, claim.Key, entities.ProcurementStageCard, "", false)
+		}
+
+		return nil
+	})
+}

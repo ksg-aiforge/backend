@@ -1,0 +1,2 @@
+DROP INDEX procurement_work@procurement_work_retry_idx;
+DROP INDEX procurement@procurement_refresh_idx;

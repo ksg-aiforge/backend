@@ -1,0 +1,12 @@
+DROP TABLE procurement_work;
+DROP TABLE procurement_observation;
+DROP TABLE procurement_file_version;
+DROP TABLE procurement_file;
+DROP TABLE procurement_card_version;
+DROP TABLE procurement;
+ALTER TABLE procurement_source_state
+    DROP COLUMN next_cursor,
+    DROP COLUMN poll_started,
+    DROP COLUMN poll_mode,
+    DROP COLUMN lease_until,
+    DROP COLUMN lease_token;

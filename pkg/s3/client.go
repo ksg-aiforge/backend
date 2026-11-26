@@ -1,8 +1,10 @@
 package s3
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -43,4 +45,16 @@ func New(cfg *Config) (*Client, error) {
 	}
 
 	return &Client{client: client, bucket: cfg.Bucket}, nil
+}
+
+func (c *Client) PutObject(
+	ctx context.Context, key string, data io.Reader, size int64, options minio.PutObjectOptions,
+) (minio.UploadInfo, error) {
+
+	result, err := c.client.PutObject(ctx, c.bucket, key, data, size, options)
+	if err != nil {
+		return minio.UploadInfo{}, fmt.Errorf("putting S3 object: %w", err)
+	}
+
+	return result, nil
 }
