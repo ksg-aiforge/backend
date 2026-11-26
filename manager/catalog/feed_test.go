@@ -467,3 +467,24 @@ func TestFeedLatestPublishing(t *testing.T) {
 		}
 	}
 }
+
+func TestFeedMatchesCategoriesWithIrregularSpaces(t *testing.T) {
+	categories := map[[2]string]int64{
+		{"Антивирусы", ""}:          1,
+		{"Антивирусы", "Для  дома"}: 10,
+	}
+	product := goodProduct(1, "A")
+	product.Category2 = "Для\u00a0 дома"
+
+	objects := &fakeFeedObjects{}
+	store := &fakeFeedStore{products: []entities.CatalogProduct{product}, categories: categories}
+
+	result, err := newTestBuilder(store, objects).Build(context.Background(), FeedOptions{})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	if body := feedBody(objects); result.Report.SkippedNoCategory != 0 || !strings.Contains(body, "<categoryId>10</categoryId>") {
+		t.Errorf("offer lost its second-level category: %+v\n%s", result.Report, body)
+	}
+}

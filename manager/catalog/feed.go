@@ -169,6 +169,8 @@ func (b *FeedBuilder) Build(ctx context.Context, opts FeedOptions) (FeedResult, 
 		return FeedResult{}, fmt.Errorf("ensuring categories: %w", err)
 	}
 
+	categories = normalizeCategories(categories)
+
 	report := FeedReport{
 		GeneratedAt:     started.Format(time.RFC3339),
 		FeedDate:        started.In(time.FixedZone("MSK", feedUTCOffset)).Format(feedDateLayout),
@@ -376,4 +378,19 @@ func sortedCategoryPairs(categories map[[2]string]int64) ([][2]string, [][2]stri
 	sort.Slice(second, less(second))
 
 	return first, second
+}
+
+// normalizeCategories collapses the whitespace inside the category names, the way offers are matched to them
+// (feedText); when two names collapse into one, the smaller id stays.
+func normalizeCategories(categories map[[2]string]int64) map[[2]string]int64 {
+	result := make(map[[2]string]int64, len(categories))
+
+	for pair, id := range categories {
+		key := [2]string{feedText(pair[0]), feedText(pair[1])}
+		if known, ok := result[key]; !ok || id < known {
+			result[key] = id
+		}
+	}
+
+	return result
 }

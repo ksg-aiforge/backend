@@ -85,8 +85,8 @@ func Parse(page []byte, pageURL string) (entities.CatalogProduct, error) {
 		SKU:           sku(root, item),
 		Name:          cleanText(source.Text(heading)),
 		Type:          productType(data, item),
-		Category1:     firstNonEmpty(item.Category, at(crumbs, 0)),
-		Category2:     firstNonEmpty(item.Category2, at(crumbs, 1)),
+		Category1:     collapseSpaces(firstNonEmpty(item.Category, at(crumbs, 0))),
+		Category2:     collapseSpaces(firstNonEmpty(item.Category2, at(crumbs, 1))),
 		Price:         price,
 		HasVAT:        data.HasVAT,
 		VATPercent:    data.VATPercents,
@@ -329,6 +329,12 @@ func specPair(item *html.Node) entities.CatalogParam {
 // cleanText decodes entities that the site escapes twice (a literal &quot; in a product name).
 func cleanText(text string) string {
 	return strings.Join(strings.Fields(html.UnescapeString(text)), " ")
+}
+
+// collapseSpaces trims the text and folds every run of whitespace into one space, the same way the feed
+// compares category names.
+func collapseSpaces(text string) string {
+	return strings.Join(strings.Fields(text), " ")
 }
 
 func firstNonEmpty(values ...string) string {

@@ -275,3 +275,17 @@ func TestParsePicksProductBlockMatchingTheAddress(t *testing.T) {
 		t.Fatalf("several blocks without a match must not be guessed: %v", err)
 	}
 }
+
+func TestParseCollapsesCategorySpaces(t *testing.T) {
+	t.Parallel()
+
+	page := []byte(`<html><body><h1 class="b-product-head__name">Card</h1><script>
+		{"product": {"id": 7, "price": "1"}}
+		"ecommerceProductList": [{"item_category": "Anti  virus", "item_category2": " For  home "}]
+	</script></body></html>`)
+
+	got, err := parser.Parse(page, "https://store.softline.ru/zoho/card-7")
+	if err != nil || got.Category1 != "Anti virus" || got.Category2 != "For home" {
+		t.Fatalf("categories: %q / %q, %v", got.Category1, got.Category2, err)
+	}
+}
