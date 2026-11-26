@@ -143,7 +143,13 @@ func (s *Seeder) seedFile(ctx context.Context, filePath, name string) (int, bool
 		return 0, false, err
 	}
 
-	inserted, already, err := s.store.SeedFile(ctx, name, urls, s.settings.Force)
+	// A trial run (SeedLimit) marks the file under its own key, so that the full run does not skip the file.
+	key := name
+	if s.settings.SeedLimit > 0 {
+		key = fmt.Sprintf("%s#limit=%d", name, s.settings.SeedLimit)
+	}
+
+	inserted, already, err := s.store.SeedFile(ctx, key, urls, s.settings.Force)
 	if err != nil {
 		return 0, false, fmt.Errorf("queueing urls: %w", err)
 	}

@@ -181,8 +181,19 @@ func TestSeederLimitsURLsPerFile(t *testing.T) {
 	if report.Inserted != 2+1+1 {
 		t.Fatalf("inserted %d, want 4 (2 from the first file, 1 from each other)", report.Inserted)
 	}
-	if got := len(store.files["softwareProducts-1.xml"]); got != 2 {
+	if got := len(store.files["softwareProducts-1.xml#limit=2"]); got != 2 {
 		t.Fatalf("first file queued %d URLs, want 2", got)
+	}
+	if _, plain := store.files["softwareProducts-1.xml"]; plain {
+		t.Fatal("a trial run must not mark the plain file name as seeded")
+	}
+
+	full, err := runSeeder(t, server, store, catalog.SeederSettings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.Skipped != 0 || len(store.files["softwareProducts-1.xml"]) != 4 {
+		t.Fatalf("the full run must not skip files seeded by a trial run, got %+v", full)
 	}
 }
 
