@@ -71,6 +71,44 @@ func TestCardRecognizesOpenForSubmissions(t *testing.T) {
 	require.Equal(t, time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC), *card.Record.Deadline)
 }
 
+func TestFilteredListReadsPublicationDateFromLot(t *testing.T) {
+	handler := http.NewServeMux()
+	handler.HandleFunc("GET /procedures/search", func(w http.ResponseWriter, r *http.Request) {
+		values := r.URL.Query()
+		if values.Get("status[]") != "0" || values.Get("start_date_published") != "26.10.26" ||
+			values.Get("end_date_published") != "26.11.26" || values.Get("sort") != "date_published_down" {
+
+			http.Error(w, "invalid registry filters", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`<div class="js-etp-procedure-grid">
+			<div class="js-etp-procedure-grid-item"><a class="search-results__link--description"
+			href="/procedure/B2511261007149/2">Test lot</a>
+			<div class="search-results__status status__icon--acceptance">Прием заявок</div></div>
+			</div><nav class="pagination"><button class="pagination__link--active" data-href="?page=0">1</button></nav>`))
+	})
+	handler.HandleFunc("GET /procedure/B2511261007149/2", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<h1 class="lot-expand-text__text">Test lot</h1>
+			<div class="lot-common-info__row"><div class="lot-common-info__text">Публикация извещения</div>
+			<div class="lot-common-info__value">25.11.26 10:07 (МСК)</div></div>`))
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{
+		PublishedSince: time.Date(2026, 10, 26, 0, 0, 0, 0, time.UTC),
+		To:             time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC),
+	})
+	require.NoError(t, err)
+	require.True(t, page.End)
+	require.Len(t, page.Observations, 1)
+	publication := page.Observations[0].PublishedAt
+	require.NotNil(t, publication)
+	require.Equal(t, time.Date(2026, 11, 25, 7, 7, 0, 0, time.UTC), *publication)
+}
+
 func TestTruncatedListCannotCompletePoll(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(

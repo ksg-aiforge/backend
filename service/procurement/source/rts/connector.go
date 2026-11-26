@@ -1,6 +1,7 @@
 package rts
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,7 +35,7 @@ func New(client *http.Client, endpoint *url.URL) *Connector {
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
-	return source.Capabilities{}
+	return source.Capabilities{PublishedNewestFirst: true}
 }
 
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
@@ -77,24 +78,28 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	if err != nil {
 		return result, err
 	}
-	confirmed, err := c.confirmStatuses(ctx, result.Observations)
+	confirmed, err := c.confirmStatuses(ctx, result.Observations, query.PublishedSince)
 	if err != nil {
 		result.Observations = nil
 		return result, err
 	}
 
-	result.SetPageBoundary(query, page, last)
+	result.SetPageBoundary(page, last)
 	result.Observations = confirmed
 
 	return result, nil
 }
 
 func (c *Connector) confirmStatuses(
-	ctx context.Context, records []entities.ProcurementSummary,
+	ctx context.Context, records []entities.ProcurementSummary, publishedSince time.Time,
 ) ([]entities.ProcurementSummary, error) {
 
 	confirmed := make([]entities.ProcurementSummary, 0, len(records))
 	for _, record := range records {
+		if !publishedSince.IsZero() && record.PublishedAt != nil && record.PublishedAt.Before(publishedSince) {
+			confirmed = append(confirmed, record)
+			continue
+		}
 		if record.Status == entities.ProcurementStatusUnknown && record.CardURL != "" {
 			card, err := c.Card(ctx, source.CardQuery{Key: record.Key, CardURL: record.CardURL, Summary: record})
 			if err != nil {
@@ -108,6 +113,7 @@ func (c *Connector) confirmStatuses(
 			}
 			record.Status = card.Record.Status
 			record.OriginalStatus = card.Record.OriginalStatus
+			record.PublishedAt = cmp.Or(record.PublishedAt, card.Record.PublishedAt)
 		}
 		if record.Status != entities.ProcurementStatusUnknown {
 			confirmed = append(confirmed, record)

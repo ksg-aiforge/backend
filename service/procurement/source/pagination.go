@@ -5,8 +5,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"git.limits.run/ksg/ai_forge/backend/entities"
 )
 
 func PageNumber(cursor string) (int, error) {
@@ -21,27 +19,13 @@ func PageNumber(cursor string) (int, error) {
 	return page, nil
 }
 
-func (page *ListPage) SetPageBoundary(query ListQuery, current int, last bool) {
-	if last || alreadyBeforeWindow(query, page.Observations) {
+func (page *ListPage) SetPageBoundary(current int, last bool) {
+	if last {
 		page.End = true
 		return
 	}
 
 	page.NextCursor = strconv.Itoa(current + 1)
-}
-
-func alreadyBeforeWindow(query ListQuery, observations []entities.ProcurementSummary) bool {
-	if query.Mode != entities.ProcurementPollIncremental || query.From.IsZero() || len(observations) == 0 {
-		return false
-	}
-
-	for _, entry := range observations {
-		if entry.PublishedAt == nil || !entry.PublishedAt.Before(query.From) {
-			return false
-		}
-	}
-
-	return true
 }
 
 func ParseDate(value string) *time.Time {

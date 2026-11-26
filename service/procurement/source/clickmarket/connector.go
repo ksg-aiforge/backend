@@ -31,7 +31,7 @@ func New(client *http.Client, endpoint *url.URL) *Connector {
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
-	return source.Capabilities{}
+	return source.Capabilities{PublishedNewestFirst: true}
 }
 
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
@@ -39,7 +39,9 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	if err != nil {
 		return source.ListPage{}, err
 	}
-	body, err := json.Marshal(searchRequest{Page: page, PerPage: pageSize})
+	body, err := json.Marshal(searchRequest{
+		Page: page, PerPage: pageSize, OrderBy: map[string]string{"publishedAt": "DESC"},
+	})
 	if err != nil {
 		return source.ListPage{}, fmt.Errorf("encoding Click.Market search: %w", err)
 	}
@@ -76,7 +78,7 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 			return result, errors.New("Click.Market ended the list before the reported total")
 		}
 	}
-	result.SetPageBoundary(query, page, last)
+	result.SetPageBoundary(page, last)
 
 	return result, nil
 }

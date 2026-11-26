@@ -54,7 +54,9 @@ func TestProcurementTEKTorgEndToEnd(t *testing.T) {
 	})
 	ctx := t.Context()
 
-	require.NoError(t, manager.Poll(ctx, tektorg.ID, entities.ProcurementPollBootstrap))
+	performed, err := manager.Poll(ctx, tektorg.ID, entities.ProcurementPollBootstrap)
+	require.NoError(t, err)
+	require.True(t, performed)
 	for _, stage := range []entities.ProcurementStage{entities.ProcurementStageCard, entities.ProcurementStageAttachment} {
 		worked, processErr := manager.ProcessNext(ctx, stage)
 		require.NoError(t, processErr)
@@ -78,7 +80,9 @@ func TestProcurementTEKTorgEndToEnd(t *testing.T) {
 	bucket.mu.Unlock()
 	require.Equal(t, fixtureFile, string(stored))
 
-	require.NoError(t, manager.Poll(ctx, tektorg.ID, entities.ProcurementPollIncremental))
+	performed, err = manager.Poll(ctx, tektorg.ID, entities.ProcurementPollIncremental)
+	require.NoError(t, err)
+	require.True(t, performed)
 	checkCounts()
 	var through time.Time
 	err = db.GetContext(ctx, &through, "SELECT completed_through FROM procurement_source_state WHERE source = $1",

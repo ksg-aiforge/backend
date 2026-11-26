@@ -18,6 +18,7 @@ type pollStore struct {
 
 	started      entities.ProcurementPoll
 	records      []entities.ProcurementSummary
+	cutoff       time.Time
 	complete     bool
 	finishCalled bool
 }
@@ -38,6 +39,7 @@ func (s *pollStore) SaveProcurementListPage(
 ) error {
 
 	s.records = append(s.records, page.Records...)
+	s.cutoff = page.PublishedSince
 	return nil
 }
 
@@ -52,6 +54,7 @@ type sourceStub struct {
 	queries []source.ListQuery
 	pages   []source.ListPage
 	pageErr error
+	caps    source.Capabilities
 }
 
 func (c *sourceStub) List(_ context.Context, query source.ListQuery) (source.ListPage, error) {
@@ -65,8 +68,8 @@ func (c *sourceStub) List(_ context.Context, query source.ListQuery) (source.Lis
 	return page, nil
 }
 
-func (*sourceStub) Capabilities() source.Capabilities {
-	return source.Capabilities{}
+func (c *sourceStub) Capabilities() source.Capabilities {
+	return c.caps
 }
 
 func TestPollKeepsWatermarkAfterPageError(t *testing.T) {
@@ -78,7 +81,10 @@ func TestPollKeepsWatermarkAfterPageError(t *testing.T) {
 		pages: []source.ListPage{
 			{
 				Observations: []entities.ProcurementSummary{
-					{Key: entities.ProcurementKey{Source: "tektorg", ExternalID: "1"}},
+					{
+						Key:         entities.ProcurementKey{Source: "tektorg", ExternalID: "1"},
+						PublishedAt: &fake.started.StartedAt,
+					},
 				},
 				NextCursor: "2",
 			},
@@ -87,7 +93,9 @@ func TestPollKeepsWatermarkAfterPageError(t *testing.T) {
 	}
 	manager := New(fake, nil, map[string]Settings{"tektorg": {Connector: c, Overlap: time.Hour}})
 
-	require.ErrorIs(t, manager.Poll(t.Context(), "tektorg", entities.ProcurementPollIncremental), pageErr)
+	performed, err := manager.Poll(t.Context(), "tektorg", entities.ProcurementPollIncremental)
+	require.ErrorIs(t, err, pageErr)
+	require.True(t, performed)
 	require.True(t, fake.finishCalled)
 	require.False(t, fake.complete)
 	require.Len(t, fake.records, 1)
@@ -102,7 +110,9 @@ func TestBootstrapPersistsFirstBoundary(t *testing.T) {
 	c := &sourceStub{pages: []source.ListPage{{End: true}}}
 	manager := New(fake, nil, map[string]Settings{"tektorg": {Connector: c, Overlap: time.Hour}})
 
-	require.NoError(t, manager.Poll(t.Context(), "tektorg", entities.ProcurementPollBootstrap))
+	performed, err := manager.Poll(t.Context(), "tektorg", entities.ProcurementPollBootstrap)
+	require.NoError(t, err)
+	require.True(t, performed)
 	require.True(t, fake.complete)
 	require.True(t, c.queries[0].From.IsZero())
 	require.Equal(t, started, c.queries[0].To)
@@ -111,8 +121,99 @@ func TestBootstrapPersistsFirstBoundary(t *testing.T) {
 	fake.started.CompletedThrough = &started
 	fake.started.StartedAt = started.Add(15 * time.Minute)
 	c.pages = []source.ListPage{{End: true}}
-	require.NoError(t, manager.Poll(t.Context(), "tektorg", entities.ProcurementPollIncremental))
+	performed, err = manager.Poll(t.Context(), "tektorg", entities.ProcurementPollIncremental)
+	require.NoError(t, err)
+	require.True(t, performed)
 	require.Equal(t, started.Add(-time.Hour), c.queries[1].From)
+}
+
+func TestPollPassesCutoffAndLeavesUndatedPageIncomplete(t *testing.T) {
+	now := time.Now().UTC()
+	recent := now.Add(-24 * time.Hour)
+	old := now.Add(-45 * 24 * time.Hour)
+	fake := &pollStore{started: entities.ProcurementPoll{
+		Source: "bidzaar", Mode: entities.ProcurementPollBootstrap, StartedAt: now,
+	}}
+	c := &sourceStub{pages: []source.ListPage{{
+		Observations: []entities.ProcurementSummary{
+			{Number: "recent", PublishedAt: &recent},
+			{Number: "old", PublishedAt: &old},
+			{Number: "undated"},
+		},
+		End: true,
+	}}}
+	manager := New(fake, nil, map[string]Settings{"bidzaar": {Connector: c}})
+
+	_, err := manager.Poll(t.Context(), "bidzaar", entities.ProcurementPollBootstrap)
+	require.ErrorContains(t, err, "without publication dates")
+	require.False(t, fake.complete)
+	require.Len(t, fake.records, 3)
+	require.Equal(t, c.queries[0].PublishedSince, fake.cutoff)
+	require.WithinDuration(t, publicationCutoff(now), fake.cutoff, time.Second)
+}
+
+func TestPublicationCutoffClampsMonthEndInMoscow(t *testing.T) {
+	now := time.Date(2026, 3, 30, 22, 10, 0, 0, time.UTC)
+
+	require.Equal(t, time.Date(2026, 2, 27, 22, 10, 0, 0, time.UTC), publicationCutoff(now))
+}
+
+func TestBootstrapStopsAtVerifiedOldTail(t *testing.T) {
+	now := time.Now().UTC()
+	fresh := now.Add(-time.Hour)
+	newer := fresh.Add(time.Minute)
+	old := now.Add(-45 * 24 * time.Hour)
+	older := old.Add(-time.Hour)
+	for _, scenario := range []struct {
+		name      string
+		sorted    bool
+		first     []entities.ProcurementSummary
+		second    []entities.ProcurementSummary
+		wantPages int
+	}{
+		{
+			name: "mixed old tail", sorted: true, wantPages: 1,
+			first: []entities.ProcurementSummary{{PublishedAt: &fresh}, {PublishedAt: &old}},
+		},
+		{
+			name: "unordered source", wantPages: 2,
+			first: []entities.ProcurementSummary{{PublishedAt: &old}},
+		},
+		{
+			name: "inconsistent page order", sorted: true, wantPages: 2,
+			first: []entities.ProcurementSummary{{PublishedAt: &older}, {PublishedAt: &old}},
+		},
+		{
+			name: "inconsistent order across pages", sorted: true, wantPages: 3,
+			first:  []entities.ProcurementSummary{{PublishedAt: &fresh}},
+			second: []entities.ProcurementSummary{{PublishedAt: &newer}, {PublishedAt: &old}},
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			fake := &pollStore{started: entities.ProcurementPoll{
+				Source: "bidzaar", Mode: entities.ProcurementPollBootstrap, StartedAt: now,
+			}}
+			connector := &sourceStub{
+				caps:  source.Capabilities{PublishedNewestFirst: scenario.sorted},
+				pages: []source.ListPage{{Observations: scenario.first, NextCursor: "2"}},
+			}
+			if scenario.second != nil {
+				connector.pages = append(
+					connector.pages,
+					source.ListPage{Observations: scenario.second, NextCursor: "3"},
+				)
+			}
+			connector.pages = append(connector.pages, source.ListPage{
+				Observations: []entities.ProcurementSummary{{PublishedAt: &fresh}}, End: true,
+			})
+			manager := New(fake, nil, map[string]Settings{"bidzaar": {Connector: connector}})
+
+			_, err := manager.Poll(t.Context(), "bidzaar", entities.ProcurementPollBootstrap)
+			require.NoError(t, err)
+			require.True(t, fake.complete)
+			require.Len(t, connector.queries, scenario.wantPages)
+		})
+	}
 }
 
 type cardStore struct {

@@ -63,12 +63,13 @@ func procurementServices(
 			services,
 			worker.NewScheduler(log, "scheduling procurement card refresh", schedule, time.Minute),
 		)
+		backoff := worker.NewPollBackoff(item.ID, item.DiscoveryInterval)
 		services = append(services, worker.NewPoller(
-			manager, log, item.ID, entities.ProcurementPollIncremental, item.DiscoveryInterval,
+			manager, log, backoff, entities.ProcurementPollIncremental, item.DiscoveryInterval,
 		))
 		if settings[item.ID].Connector.Capabilities().UnorderedPublication {
 			services = append(services, worker.NewPoller(
-				manager, log, item.ID, entities.ProcurementPollReconcile, min(item.ReconcileInterval, 15*time.Minute),
+				manager, log, backoff, entities.ProcurementPollReconcile, min(item.ReconcileInterval, 15*time.Minute),
 			))
 		}
 	}

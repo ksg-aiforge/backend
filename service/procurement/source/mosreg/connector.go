@@ -48,12 +48,17 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	if err != nil {
 		return source.ListPage{}, err
 	}
+	dateFilter := ""
+	if !query.PublishedSince.IsZero() {
+		dateFilter = fmt.Sprintf(`,"filterDateFrom":%q`, query.PublishedSince.UTC().Format("2006-01-02T15:04:05.000Z"))
+	}
 	payload := fmt.Appendf(
 		nil,
-		`{"page":%d,"itemsPerPage":%d,"tradeState":"%s","sortingParams":[]}`,
+		`{"page":%d,"itemsPerPage":%d,"tradeState":"%s","sortingParams":[]%s}`,
 		page,
 		pageSize,
 		active,
+		dateFilter,
 	)
 	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{
 		Method: http.MethodPost,

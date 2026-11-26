@@ -3,8 +3,9 @@ package clickmarket
 import "encoding/json"
 
 type searchRequest struct {
-	Page    int `json:"page"`
-	PerPage int `json:"perPage"`
+	Page    int               `json:"page"`
+	PerPage int               `json:"perPage"`
+	OrderBy map[string]string `json:"orderBy"`
 }
 
 type requestRecord struct {

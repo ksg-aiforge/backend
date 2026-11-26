@@ -1,6 +1,7 @@
 package clickmarket
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,7 +16,12 @@ import (
 
 func TestClickCardAndAttachments(t *testing.T) {
 	handler := http.NewServeMux()
-	handler.HandleFunc("POST /search", func(w http.ResponseWriter, _ *http.Request) {
+	handler.HandleFunc("POST /search", func(w http.ResponseWriter, r *http.Request) {
+		var body searchRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OrderBy["publishedAt"] != "DESC" {
+			http.Error(w, "invalid publication sorting", http.StatusBadRequest)
+			return
+		}
 		_, _ = w.Write([]byte(`[{"id":"fixture-id","number":3724,"name":"Dr.Web","status":"OPEN"}]`))
 	})
 	handler.HandleFunc("GET /fixture-id", func(w http.ResponseWriter, _ *http.Request) {

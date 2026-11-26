@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	ID         = "bidzaar"
-	DefaultURL = "https://bidzaar.com"
-	pageSize   = 25
+	ID             = "bidzaar"
+	DefaultURL     = "https://bidzaar.com"
+	pageSize       = 25
+	publishedField = "publishDate"
 )
 
 type Connector struct {
@@ -30,7 +31,7 @@ func New(client *http.Client, endpoint *url.URL) *Connector {
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
-	return source.Capabilities{}
+	return source.Capabilities{PublishedNewestFirst: true}
 }
 
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
@@ -39,10 +40,22 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		return source.ListPage{}, err
 	}
 	endpoint := c.endpoint.JoinPath("api/process/light/procedures/available")
-	endpoint.RawQuery = url.Values{
-		"paging.page": {strconv.Itoa(page)},
-		"paging.size": {strconv.Itoa(pageSize)},
-	}.Encode()
+	values := url.Values{
+		"paging.page":         {strconv.Itoa(page)},
+		"paging.size":         {strconv.Itoa(pageSize)},
+		"sorting.key":         {publishedField},
+		"sorting.direction":   {"desc"},
+		"logic":               {"and"},
+		"filters[0].field":    {"status"},
+		"filters[0].operator": {"eq"},
+		"filters[0].value":    {"1"},
+	}
+	if !query.PublishedSince.IsZero() {
+		values.Set("filters[1].field", publishedField)
+		values.Set("filters[1].operator", "gte")
+		values.Set("filters[1].value", query.PublishedSince.UTC().Format(time.RFC3339))
+	}
+	endpoint.RawQuery = values.Encode()
 	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: endpoint})
 	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
 	if err != nil {
@@ -66,7 +79,7 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		}
 		result.Observations = append(result.Observations, c.summary(item))
 	}
-	result.SetPageBoundary(query, page, last)
+	result.SetPageBoundary(page, last)
 
 	return result, nil
 }

@@ -32,7 +32,7 @@ func New(client *http.Client, endpoint *url.URL) *Connector {
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
-	return source.Capabilities{}
+	return source.Capabilities{PublishedNewestFirst: true}
 }
 
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
@@ -83,17 +83,20 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 
 func (c *Connector) listURL(query source.ListQuery, page int) *url.URL {
 	endpoint := c.endpoint.JoinPath("44/catalog/procedure")
-	values := url.Values{"page": {strconv.Itoa(page)}}
-	if query.Mode != entities.ProcurementPollIncremental {
-		endpoint = endpoint.JoinPath("requestOffer")
-	} else {
-		moscow := time.FixedZone("MSK", 3*60*60)
-		if !query.From.IsZero() {
-			values.Set("publication_datetime[from]", query.From.In(moscow).Format("02.01.2006"))
-		}
-		if !query.To.IsZero() {
-			values.Set("publication_datetime[to]", query.To.In(moscow).Format("02.01.2006"))
-		}
+	values := url.Values{
+		"page": {strconv.Itoa(page)}, "lot_status_id[]": {"25", "103"},
+		"order": {"publication_datetime"}, "dir": {"desc"},
+	}
+	moscow := time.FixedZone("MSK", 3*60*60)
+	from := query.PublishedSince
+	if query.Mode == entities.ProcurementPollIncremental && query.From.After(from) {
+		from = query.From
+	}
+	if !from.IsZero() {
+		values.Set("publication_datetime-from", from.In(moscow).Format("02.01.2006"))
+	}
+	if !query.To.IsZero() {
+		values.Set("publication_datetime-to", query.To.In(moscow).Format("02.01.2006"))
 	}
 	endpoint.RawQuery = values.Encode()
 
@@ -112,13 +115,35 @@ func (c *Connector) summary(row *html.Node) entities.ProcurementSummary {
 		summary := entities.ProcurementSummary{
 			Key: entities.ProcurementKey{Source: ID, ExternalID: number}, Number: number,
 			Title: source.Text(link), URL: address.String(), Status: entities.ProcurementStatusUnknown,
-			PublishedAt: source.ParseMoscowDate(source.Text(source.FirstClass(row, "row-publication_datetime"))),
+			PublishedAt: publicationDate(source.FirstClass(row, "row-publication_datetime")),
 		}
 		setStatus(&summary, source.Text(source.FirstClass(row, "row-status")))
 		return summary
 	}
 
 	return entities.ProcurementSummary{}
+}
+
+func publicationDate(cell *html.Node) *time.Time {
+	if cell == nil {
+		return nil
+	}
+	value := source.Text(cell)
+	zone := source.Text(source.FirstClass(cell, "tz"))
+	published := source.ParseMoscowDate(strings.TrimSpace(strings.TrimSuffix(value, zone)))
+	if published == nil || zone == "" {
+		return published
+	}
+	if !strings.HasPrefix(zone, "(MSK") || !strings.HasSuffix(zone, ")") {
+		return nil
+	}
+	offset, err := time.Parse("-07:00", zone[len("(MSK"):len(zone)-1])
+	if err != nil {
+		return nil
+	}
+	_, seconds := offset.Zone()
+	utc := published.Add(-time.Duration(seconds) * time.Second)
+	return &utc
 }
 
 func setStatus(summary *entities.ProcurementSummary, raw string) {

@@ -16,14 +16,18 @@ import (
 func TestFabrikantPublicationRange(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		values := r.URL.Query()
-		if values.Get("publication_datetime[from]") != "25.11.2026" ||
-			values.Get("publication_datetime[to]") != "26.11.2026" {
+		if r.URL.Path != "/44/catalog/procedure" ||
+			values.Get("publication_datetime-from") != "25.11.2026" ||
+			values.Get("publication_datetime-to") != "26.11.2026" ||
+			len(values["lot_status_id[]"]) != 2 || values["lot_status_id[]"][0] != "25" ||
+			values["lot_status_id[]"][1] != "103" || values.Get("order") != "publication_datetime" ||
+			values.Get("dir") != "desc" {
 
 			http.Error(w, "wrong calendar bounds", http.StatusBadRequest)
 			return
 		}
 		_, _ = w.Write([]byte(`<div class="mte-grid"><table><tr>
-			<td class="row-publication_datetime">25.11.2026 12:30</td>
+			<td class="row-publication_datetime">25.11.2026 12:30:00<span class="tz"><br/>(MSK+00:00)</span></td>
 			<td><a href="/44/procedure/zmo/0839500000226900127?backurl=ignored">Test procurement</a></td>
 			<td class="row-status">Прием заявок</td>
 		</tr></table><ul class="pagination pull-left"><li class="active"><span>1</span></li>
@@ -46,6 +50,8 @@ func TestFabrikantPublicationRange(t *testing.T) {
 	require.Equal(t, server.URL+"/44/procedure/zmo/0839500000226900127", page.Observations[0].URL)
 	require.Equal(t, entities.ProcurementStatusOpen, page.Observations[0].Status)
 	require.Equal(t, "Прием заявок", page.Observations[0].OriginalStatus)
+	require.NotNil(t, page.Observations[0].PublishedAt)
+	require.Equal(t, time.Date(2026, 11, 25, 9, 30, 0, 0, time.UTC), *page.Observations[0].PublishedAt)
 }
 
 func TestPublishedCardUsesCurrentStage(t *testing.T) {

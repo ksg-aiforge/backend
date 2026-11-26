@@ -3,6 +3,7 @@ package roseltorg
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path"
@@ -33,7 +34,7 @@ func New(client *http.Client, endpoint *url.URL) *Connector {
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
-	return source.Capabilities{UnorderedPublication: true}
+	return source.Capabilities{UnorderedPublication: true, PublishedNewestFirst: true}
 }
 
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
@@ -41,8 +42,11 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	if err != nil {
 		return source.ListPage{}, err
 	}
-	address := c.endpoint.JoinPath("procedures/search")
-	address.RawQuery = url.Values{"place": {"com"}, "section": {"business"}, "page": {strconv.Itoa(page - 1)}}.Encode()
+	// The poll lease must still cover saving the validated page.
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+
+	address := c.listURL(query, page)
 	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: address})
 	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
 	if err != nil {
@@ -72,6 +76,10 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		}
 	}
 
+	if page == 1 && len(result.Observations) == 0 && hasEmptyResults(root) {
+		result.End = true
+		return result, nil
+	}
 	result.End, err = pageBoundary(root, page-1)
 	if err != nil {
 		return result, err
@@ -79,11 +87,68 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	if !result.End && len(result.Observations) == 0 {
 		return result, errors.New("roseltorg returned an empty page with pagination")
 	}
+	if !query.PublishedSince.IsZero() {
+		result.Observations, err = c.fillPublicationDates(ctx, result.Observations)
+		if err != nil {
+			return result, err
+		}
+	}
 	if !result.End {
 		result.NextCursor = strconv.Itoa(page + 1)
 	}
 
 	return result, nil
+}
+
+func (c *Connector) listURL(query source.ListQuery, page int) *url.URL {
+	address := c.endpoint.JoinPath("procedures/search")
+	values := url.Values{
+		"place": {"com"}, "section": {"business"}, "page": {strconv.Itoa(page - 1)},
+		"status[]": {"0"}, "sort": {"date_published_down"},
+	}
+	moscow := time.FixedZone("MSK", 3*60*60)
+	if !query.PublishedSince.IsZero() {
+		values.Set("start_date_published", query.PublishedSince.In(moscow).Format("02.01.06"))
+	}
+	if !query.To.IsZero() {
+		values.Set("end_date_published", query.To.In(moscow).Format("02.01.06"))
+	}
+	address.RawQuery = values.Encode()
+	return address
+}
+
+func hasEmptyResults(root *html.Node) bool {
+	message := source.Text(source.FirstClass(root, "search-autocomplete__no-result-text"))
+	return strings.HasPrefix(message, "Нет результатов, соответствующих всем условиям.")
+}
+
+func (c *Connector) fillPublicationDates(
+	ctx context.Context, records []entities.ProcurementSummary,
+) ([]entities.ProcurementSummary, error) {
+
+	dated := records[:0]
+	for _, record := range records {
+		if record.PublishedAt == nil {
+			card, err := c.Card(ctx, source.CardQuery{Key: record.Key, URL: record.URL, Summary: record})
+			if err != nil {
+				var response *source.HTTPError
+				if errors.As(err, &response) &&
+					(response.Status == http.StatusNotFound || response.Status == http.StatusGone) {
+
+					continue
+				}
+				return nil, fmt.Errorf(
+					"reading publication date for Roseltorg procurement %s: %w",
+					record.Key.ExternalID,
+					err,
+				)
+			}
+			record.PublishedAt = card.Record.PublishedAt
+		}
+		dated = append(dated, record)
+	}
+
+	return dated, nil
 }
 
 func pageBoundary(root *html.Node, current int) (bool, error) {
@@ -248,6 +313,9 @@ func parseLot(root *html.Node, query source.CardQuery) (entities.ProcurementCard
 	}
 
 	setLotStatus(&record.ProcurementSummary, source.FirstClass(root, "lot-status"), "lot-status--acceptance")
+	if published := lotPublication(root); published != nil {
+		record.PublishedAt = published
+	}
 	if deadline := lotDeadline(root); deadline != nil {
 		record.Deadline = deadline
 	}
@@ -271,7 +339,21 @@ func lotDeadline(root *html.Node) *time.Time {
 	if registration == nil {
 		return nil
 	}
-	value := source.Text(source.FirstClass(registration, "lot-card-info__value"))
+	return parseLotDate(source.Text(source.FirstClass(registration, "lot-card-info__value")))
+}
+
+func lotPublication(root *html.Node) *time.Time {
+	for row := range source.Elements(root, "div") {
+		if source.HasClass(row, "lot-common-info__row") &&
+			source.Text(source.FirstClass(row, "lot-common-info__text")) == "Публикация извещения" {
+
+			return parseLotDate(source.Text(source.FirstClass(row, "lot-common-info__value")))
+		}
+	}
+	return nil
+}
+
+func parseLotDate(value string) *time.Time {
 	value = strings.TrimSuffix(strings.TrimPrefix(value, "до "), " (МСК)")
 	if deadline := source.ParseMoscowDate(value); deadline != nil {
 		return deadline

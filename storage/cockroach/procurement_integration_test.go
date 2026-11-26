@@ -59,6 +59,7 @@ func TestStaleProcurementPollCannotAdvanceWatermark(t *testing.T) {
 	id := "test-" + rand.Text()
 	stale, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollBootstrap)
 	require.NoError(t, err)
+	require.NoError(t, db.SaveProcurementListPage(ctx, stale, entities.ProcurementListObservation{}))
 	_, err = db.db.ExecContext(
 		ctx,
 		"UPDATE procurement_source_state SET lease_until = now() - '1s'::INTERVAL WHERE source = $1",
@@ -69,6 +70,8 @@ func TestStaleProcurementPollCannotAdvanceWatermark(t *testing.T) {
 	fresh, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollBootstrap)
 	require.NoError(t, err)
 	require.NotEqual(t, stale.Token, fresh.Token)
+	require.Nil(t, fresh.CompletedThrough)
+	require.Empty(t, fresh.Cursor)
 	require.ErrorIs(
 		t,
 		db.SaveProcurementListPage(ctx, stale, entities.ProcurementListObservation{}),
@@ -112,6 +115,57 @@ func TestStaleClaimCannotComplete(t *testing.T) {
 	card := entities.ProcurementCard{ProcurementSummary: summary, AttachmentsComplete: true}
 	require.ErrorIs(t, db.SaveProcurementCard(ctx, stale, card), storage.ErrStaleLease)
 	require.NoError(t, db.SaveProcurementCard(ctx, claims[0], card))
+}
+
+func TestPublicationCutoffAppliesToNewProcurements(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	source := "test-window-" + rand.Text()
+	t.Cleanup(func() {
+		_, _ = store.db.Exec("DELETE FROM procurement_work WHERE source = $1", source)
+		_, _ = store.db.Exec("DELETE FROM procurement WHERE source = $1", source)
+		_, _ = store.db.Exec("DELETE FROM procurement_source_state WHERE source = $1", source)
+	})
+	cutoff := time.Now().UTC().Truncate(time.Second)
+	old := cutoff.Add(-time.Second)
+	known := entities.ProcurementSummary{
+		Key: entities.ProcurementKey{Source: source, ExternalID: "known"}, Number: "known",
+		Status: entities.ProcurementStatusOpen, PublishedAt: &old,
+	}
+	poll, err := store.BeginProcurementPoll(ctx, source, entities.ProcurementPollBootstrap)
+	require.NoError(t, err)
+	require.NoError(t, store.SaveProcurementListPage(ctx, poll, entities.ProcurementListObservation{
+		Records: []entities.ProcurementSummary{known},
+	}))
+
+	known.Title, known.PublishedAt = "updated", nil
+	newRecord := func(id string, published *time.Time) entities.ProcurementSummary {
+		return entities.ProcurementSummary{
+			Key: entities.ProcurementKey{Source: source, ExternalID: id}, Number: id,
+			Status: entities.ProcurementStatusOpen, PublishedAt: published,
+		}
+	}
+	require.NoError(t, store.SaveProcurementListPage(ctx, poll, entities.ProcurementListObservation{
+		PublishedSince: cutoff,
+		Records: []entities.ProcurementSummary{
+			known, newRecord("old", &old), newRecord("undated", nil), newRecord("boundary", &cutoff),
+		},
+	}))
+
+	var ids []string
+	require.NoError(t, store.db.SelectContext(ctx, &ids,
+		"SELECT external_id FROM procurement WHERE source = $1 ORDER BY external_id", source))
+	require.Equal(t, []string{"boundary", "known"}, ids)
+	require.NoError(t, store.db.SelectContext(ctx, &ids,
+		"SELECT external_id FROM procurement_work WHERE source = $1 ORDER BY external_id", source))
+	require.Equal(t, []string{"boundary", "known"}, ids)
+
+	var updated bool
+	require.NoError(t, store.db.GetContext(ctx, &updated, `
+		SELECT summary->>'title' = 'updated' AND (summary->>'publishedAt')::TIMESTAMPTZ = $2
+		FROM procurement WHERE source = $1 AND external_id = 'known'
+	`, source, old))
+	require.True(t, updated)
 }
 
 func TestProcurementReconciliationKeepsMissingCardAndPersistsSchedule(t *testing.T) {

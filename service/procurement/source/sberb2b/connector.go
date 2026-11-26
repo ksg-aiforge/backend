@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
@@ -17,6 +18,8 @@ const (
 	ID         = "sberb2b"
 	DefaultURL = "https://sberb2b.ru"
 	pageSize   = 25
+	descending = "desc"
+	receiving  = "receiving_kp"
 )
 
 type Connector struct {
@@ -29,7 +32,7 @@ func New(client *http.Client, endpoint *url.URL) *Connector {
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
-	return source.Capabilities{}
+	return source.Capabilities{PublishedNewestFirst: true}
 }
 
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
@@ -38,8 +41,20 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		return source.ListPage{}, err
 	}
 	endpoint := c.endpoint.JoinPath("request/get-public-requests")
-	endpoint.RawQuery = url.Values{"r_published_at": {"desc"}}.Encode()
-	payload := fmt.Appendf(nil, `{"pagination":{"page":%d,"size":%d},"extra":{"subjectDomain":null}}`, page, pageSize)
+	endpoint.RawQuery = url.Values{"r_published_at": {descending}}.Encode()
+	where := map[string]string{"r_public_request_status": receiving}
+	if !query.PublishedSince.IsZero() {
+		where["published_at"] = query.PublishedSince.In(time.FixedZone("MSK", 3*60*60)).Format(time.RFC3339)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"orderBy":    map[string]string{"r_published_at": descending},
+		"selectBy":   map[string]any{"where": where},
+		"pagination": map[string]int{"page": page, "size": pageSize},
+		"extra":      map[string]any{"subjectDomain": nil},
+	})
+	if err != nil {
+		return source.ListPage{}, fmt.Errorf("encoding Sber B2B search: %w", err)
+	}
 	raw, _, err := source.Fetch(
 		ctx,
 		c.client,
@@ -71,7 +86,7 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	if !decoded.Data.Infinite && decoded.Data.Total > 0 {
 		last = page*pageSize >= decoded.Data.Total
 	}
-	result.SetPageBoundary(query, page, last)
+	result.SetPageBoundary(page, last)
 
 	return result, nil
 }
@@ -117,7 +132,7 @@ func (c *Connector) summary(record requestRecord) entities.ProcurementSummary {
 		original = record.Status
 	}
 	switch strings.ToLower(original) {
-	case "receiving_kp":
+	case receiving:
 		status = entities.ProcurementStatusOpen
 	case "finished", "closed", "cancelled", "canceled", "archived", "rejected":
 		status = entities.ProcurementStatusClosed
