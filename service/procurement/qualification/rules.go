@@ -1,0 +1,213 @@
+package qualification
+
+import (
+	"math/big"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+)
+
+const (
+	softwareIndex = iota
+	nmcIndex
+	submissionIndex
+	smbIndex
+)
+
+var money = regexp.MustCompile(`^[0-9]+(?:[.,][0-9]{1,2})?$`)
+
+func CheckCard(card entities.ProcurementCard, at time.Time) entities.QualificationFacts {
+	facts := entities.QualificationFacts{Status: card.Status}
+	if card.Deadline != nil && !card.Deadline.After(at) && card.Status == entities.ProcurementStatusOpen {
+		facts.StatusConflict = true
+	}
+
+	facts.Conditions[softwareIndex] = subjectCheck(card)
+	facts.Conditions[nmcIndex], facts.PriceAbsent = priceCheck(card)
+	facts.Conditions[submissionIndex] = submissionCheck(card)
+	facts.Conditions[smbIndex] = smbCheck(card)
+	if len(card.Lots) == 1 {
+		facts.LotID = card.Lots[0].ID
+	}
+
+	return facts
+}
+
+func subjectCheck(card entities.ProcurementCard) entities.QualificationCheck {
+	var software, other, uncertain bool
+	for _, lot := range card.Lots {
+		for _, item := range lot.Items {
+			switch {
+			case strings.HasPrefix(item.OKPD2, "58.29.") || softwareSubject(item.Name):
+				software = true
+			case outOfScopeCode(item.OKPD2):
+				other = true
+			default:
+				uncertain = true
+			}
+		}
+	}
+	switch {
+	case software && (other || uncertain):
+		return check(entities.QualificationSoftware, entities.QualificationUnknown,
+			"В составе заявки разные позиции. Возможность отдельной поставки ПО требует проверки.", "", "")
+	case software:
+		return check(entities.QualificationSoftware, entities.QualificationYes,
+			"Позиции закупки содержат лицензии или программное обеспечение.", "card.lots.items", "")
+	case other && !uncertain && !softwareSubject(card.Title):
+		return check(entities.QualificationSoftware, entities.QualificationNo,
+			"Позиции закупки относятся к товарам вне категории ПО.", "card.lots.items", "")
+	case !other && !uncertain && softwareSubject(card.Title):
+		return check(entities.QualificationSoftware, entities.QualificationYes,
+			"В названии прямо указана закупка ПО или права его использования.", "card.title", card.Title)
+	default:
+		return check(entities.QualificationSoftware, entities.QualificationUnknown,
+			"Предмет закупки ПО требует подтверждения по позициям или документам.", "", "")
+	}
+}
+
+func softwareSubject(value string) bool {
+	text := normalized(value)
+	return strings.HasPrefix(text, "поставка программного обеспечения") ||
+		strings.HasPrefix(text, "закупка лицензий") ||
+		strings.Contains(text, "прав на использование программного обеспечения") ||
+		strings.Contains(text, "право использования программного обеспечения") ||
+		strings.Contains(text, "предоставление неисключительных прав на использование программы для эвм")
+}
+
+func outOfScopeCode(code string) bool {
+	// Equipment can include a license in the specification.
+	return slices.ContainsFunc([]string{"01.", "10.", "17.", "31."},
+		func(prefix string) bool { return strings.HasPrefix(code, prefix) })
+}
+
+func priceCheck(card entities.ProcurementCard) (entities.QualificationCheck, bool) {
+	if card.InitialPrice != nil {
+		if verdict := CheckAmount(*card.InitialPrice, card.Currency); verdict != entities.QualificationUnknown {
+			return check(entities.QualificationNMC, verdict, priceNote(verdict, *card.InitialPrice),
+				"card.initialPrice", *card.InitialPrice), false
+		}
+		return check(entities.QualificationNMC, entities.QualificationUnknown,
+			"Значение или валюта НМЦ требуют подтверждения.", "card.initialPrice", *card.InitialPrice), false
+	}
+	if value, field := property(card.Properties, "нмц", "начальная (максимальная) цена"); field != "" {
+		switch normalized(value) {
+		case "без нмц", "не указана", "не указано", "не установлена":
+			return check(entities.QualificationNMC, entities.QualificationUnknown,
+				"Площадка прямо указывает, что НМЦ отсутствует.", field, value), true
+		default:
+			verdict := CheckAmount(value, card.Currency)
+			if verdict != entities.QualificationUnknown {
+				return check(entities.QualificationNMC, verdict, priceNote(verdict, value), field, value), false
+			}
+		}
+	}
+	note := "НМЦ не подтверждена."
+	if card.Price != nil {
+		note = "В карточке есть общая цена, но её назначение как НМЦ не подтверждено."
+	}
+	return check(entities.QualificationNMC, entities.QualificationUnknown, note, "", ""), false
+}
+
+func CheckAmount(value, currency string) entities.QualificationVerdict {
+	switch normalized(currency) {
+	case "rub", "rur", "₽", "руб", "руб.", "российский рубль":
+	default:
+		return entities.QualificationUnknown
+	}
+
+	amount := strings.Join(strings.Fields(value), "")
+	if !money.MatchString(amount) {
+		return entities.QualificationUnknown
+	}
+	valueRat, ok := new(big.Rat).SetString(strings.ReplaceAll(amount, ",", "."))
+	if !ok || valueRat.Sign() <= 0 {
+		return entities.QualificationUnknown
+	}
+	if valueRat.Cmp(big.NewRat(1000000, 1)) > 0 {
+		return entities.QualificationNo
+	}
+	return entities.QualificationYes
+}
+
+func priceNote(verdict entities.QualificationVerdict, value string) string {
+	if verdict == entities.QualificationNo {
+		return "НМЦ " + value + " ₽ превышает лимит 1 млн ₽."
+	}
+	return "Подтверждённая НМЦ " + value + " ₽ укладывается в лимит 1 млн ₽."
+}
+
+func submissionCheck(card entities.ProcurementCard) entities.QualificationCheck {
+	value, field := property(card.Properties, "способ проведения", "способ закупки", "тип процедуры")
+	if field == "" {
+		value, field = card.Kind, "card.kind"
+	}
+	kind := normalized(value)
+	if strings.Contains(kind, "аукцион") || strings.HasPrefix(kind, "конкурс") ||
+		strings.HasPrefix(kind, "открытый конкурс") || strings.HasPrefix(kind, "закрытый конкурс") {
+		return check(entities.QualificationSubmission, entities.QualificationNo,
+			"Площадка указала конкурсную процедуру.", field, value)
+	}
+	if value, field = property(card.Properties, "обеспечение заявки"); normalized(value) == "требуется" ||
+		normalized(value) == "предусмотрено" {
+		return check(entities.QualificationSubmission, entities.QualificationNo,
+			"Для участия требуется обеспечение заявки.", field, value)
+	}
+	if value, field = property(card.Properties, "состав заявки", "порядок подачи"); field != "" {
+		switch normalized(value) {
+		case "только коммерческое предложение", "для участия достаточно коммерческого предложения":
+			return check(entities.QualificationSubmission, entities.QualificationYes,
+				"Площадка прямо указывает, что для участия достаточно КП.", field, value)
+		}
+	}
+	return check(entities.QualificationSubmission, entities.QualificationUnknown,
+		"Упрощённая подача КП требует подтверждения.", "", "")
+}
+
+func smbCheck(card entities.ProcurementCard) entities.QualificationCheck {
+	summary, details := card.SmallBusinessesOnly, card.SmallFirms
+	if summary != nil && details != nil && *summary != *details {
+		return check(entities.QualificationSMB, entities.QualificationUnknown,
+			"Отметки об ограничении МСП в списке и карточке расходятся.", "", "")
+	}
+	field := "card.smallFirms"
+	if details == nil {
+		details, field = summary, "card.smallBusinessesOnly"
+	}
+	if details == nil {
+		return check(entities.QualificationSMB, entities.QualificationUnknown,
+			"Условия участия поставщиков вне МСП не подтверждены.", "", "")
+	}
+	if *details {
+		return check(entities.QualificationSMB, entities.QualificationNo,
+			"Площадка ограничила участие субъектами МСП.", field, "true")
+	}
+	return check(entities.QualificationSMB, entities.QualificationYes,
+		"Площадка явно указала отсутствие ограничения по МСП.", field, "false")
+}
+
+func check(code string, verdict entities.QualificationVerdict, note, field, quote string) entities.QualificationCheck {
+	result := entities.QualificationCheck{Code: code, Verdict: verdict, Note: note}
+	if field != "" {
+		result.Evidence = []entities.QualificationEvidence{{Source: field, Quote: quote}}
+	}
+	return result
+}
+
+func property(properties map[string]string, labels ...string) (string, string) {
+	for _, label := range labels {
+		for name, value := range properties {
+			if normalized(name) == label {
+				return value, name
+			}
+		}
+	}
+	return "", ""
+}
+
+func normalized(text string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(text)), "ё", "е")
+}
