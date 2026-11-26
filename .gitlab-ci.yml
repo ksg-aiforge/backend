@@ -21,12 +21,13 @@ build_selectel:
     name: mirror.gcr.io/moby/buildkit:rootless
     entrypoint: [""]
   stage: build
+  variables:
+    DESTINATION: '$SCR_URL/limits-registry/$CI_PROJECT_NAME:$DOCKER_TAG'
   tags:
     - selectel
   script:
     - |
       set -eu
-      : "${IMAGE_REPOSITORY:?Set the AI Forge image repository}"
       : "${SCR_URL:?Set the registry host}"
       : "${SCR_USER:?Set the registry user}"
       : "${SCR_PASS:?Set the registry password}"
@@ -39,7 +40,7 @@ build_selectel:
         --local dockerfile=.docker \
         --opt filename=Dockerfile \
         --opt build-arg:DOCKER_TAG="$DOCKER_TAG" \
-        --output "type=image,name=$IMAGE_REPOSITORY:$DOCKER_TAG,push=true"
+        --output "type=image,name=$DESTINATION,push=true"
 
 config_selectel:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
@@ -49,7 +50,6 @@ config_selectel:
   script:
     - |
       set -eu
-      : "${KUBE_CONTEXT:?Set the Kubernetes context}"
       if [ ! -s "${HELM_VALUES_FILE:-}" ]; then
         echo "Set HELM_VALUES_FILE to a non-empty GitLab file variable" >&2
         exit 1
@@ -57,11 +57,11 @@ config_selectel:
       config_digest="$(sha256sum "$HELM_VALUES_FILE")"
       config_digest="${config_digest%% *}"
       config_name="ai-forge-agent-config-$(printf '%s' "$config_digest" | cut -c1-24)"
-      kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+      kubectl --namespace "$NAMESPACE" \
         create configmap "$config_name" --from-file="agent.yaml=$HELM_VALUES_FILE" \
         --dry-run=client -o yaml > configmap.yaml
       printf '\nimmutable: true\n' >> configmap.yaml
-      kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+      kubectl --namespace "$NAMESPACE" \
         apply -f configmap.yaml
       rm -f configmap.yaml
       printf 'PLATFORM_CONFIG_NAME=%s\n' "$config_name" > config.env
@@ -85,9 +85,6 @@ deploy_selectel:
     - |
       set -eu
       : "${PLATFORM_CONFIG_NAME:?Missing ConfigMap name from config_selectel}"
-      : "${KUBE_CONTEXT:?Set the Kubernetes context}"
-      : "${IMAGE_REPOSITORY:?Set the AI Forge image repository}"
-      : "${IMAGE_PULL_SECRET:?Set the image pull Secret name}"
       live_ref="$(git ls-remote --exit-code origin "refs/heads/$CI_DEFAULT_BRANCH" 2>/dev/null)" || {
         echo "Cannot verify the current default-branch revision" >&2
         exit 1
@@ -99,12 +96,11 @@ deploy_selectel:
       fi
       printf '%s' "$SCR_PASS" | helm registry login cr.selcloud.ru --username "$SCR_USER" --password-stdin
       helm upgrade --install "$PROJECT_NAME" oci://cr.selcloud.ru/helm-chart/limits-chart \
-        --kube-context "$KUBE_CONTEXT" \
         --namespace "$NAMESPACE" \
         --version "$CHART_VERSION_SELECTEL" \
         --values "$VALUES_FILE" \
         --atomic --timeout "$HELM_TIMEOUT" --history-max 3 \
-        --set-string "image.repository=$IMAGE_REPOSITORY" \
+        --set-string "image.repository=$SCR_URL/limits-registry/$CI_PROJECT_NAME" \
         --set-string "image.tag=$DOCKER_TAG" \
-        --set-string "imagePullSecrets[0].name=$IMAGE_PULL_SECRET" \
+        --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"

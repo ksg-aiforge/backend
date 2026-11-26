@@ -10,9 +10,10 @@
    как файловую переменную GitLab CI/CD `HELM_VALUES_FILE`. Стадия `config`
    передаёт весь YAML, включая ключи S3, в ConfigMap. Переменная
    `VALUES_FILE` в пайплайне указывает на Helm values из репозитория.
-2. Настроить `KUBE_CONTEXT`, `IMAGE_REPOSITORY`,
-   `IMAGE_PULL_SECRET`, `SCR_URL`, `SCR_USER` и `SCR_PASS`.
-   Образ должен быть доступен из `ai-forge`. Для CockroachDB используются
+2. Задания используют подключение Kubernetes раннера `selectel`,
+   а реестр настраивается переменными `SCR_URL`, `SCR_USER` и `SCR_PASS`.
+   Образ публикуется в `$SCR_URL/limits-registry/$CI_PROJECT_NAME` и скачивается
+   с помощью `craas-auth` в namespace `ai-forge`. Для CockroachDB используются
    готовые `ai-forge-cockroachdb-client` и `cockroachdb-node-secret`.
    Job и агент монтируют ConfigMap и проекции CockroachDB.
    `init` открывает соединение с CockroachDB.
