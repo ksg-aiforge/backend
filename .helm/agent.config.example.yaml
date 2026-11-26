@@ -31,7 +31,13 @@ procurement:
   # qualification:
   #   converterUrl: http://converter.example.invalid
   #   documentOrigin: https://documents.example.invalid/ai-forge
-  #   openRouterTokenFile: /var/run/ai-forge/openrouter/token
+  #   llm:
+  #     proxyAddress: neural-proxy.common.svc.cluster.local:9090
+  #     provider: openrouter
+  #     model: openai/gpt-oss-20b
+  #     reasoning: low
+  #     maxTokens: 2800
+  #     providerKeyFile: /var/run/ai-forge/openrouter/token
   # documentOrigin serves immutable sha256/<digest>.<ext> with HEAD and GET.
   discoveryInterval: 15m
   refreshInterval: 1h

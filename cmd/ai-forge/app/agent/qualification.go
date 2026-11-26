@@ -4,14 +4,20 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	proxyv1 "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
 	"git.limits.run/ksg/ai_forge/backend/manager/procurement"
 	"git.limits.run/ksg/ai_forge/backend/pkg/runtime"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
@@ -22,44 +28,45 @@ import (
 const httpsScheme = "https"
 
 type QualificationConfig struct {
-	ConverterURL        string `yaml:"converterUrl"`
-	DocumentOrigin      string `yaml:"documentOrigin"`
-	OpenRouterTokenFile string `yaml:"openRouterTokenFile"`
-	OpenRouterURL       string `yaml:"openRouterUrl"`
+	ConverterURL   string                  `yaml:"converterUrl"`
+	DocumentOrigin string                  `yaml:"documentOrigin"`
+	LLM            *QualificationLLMConfig `yaml:"llm"`
+}
+
+type QualificationLLMConfig struct {
+	ProxyAddress    string `yaml:"proxyAddress"`
+	Provider        string `yaml:"provider"`
+	Model           string `yaml:"model"`
+	Reasoning       string `yaml:"reasoning"`
+	MaxTokens       int32  `yaml:"maxTokens"`
+	ProviderKeyFile string `yaml:"providerKeyFile"`
 }
 
 func qualificationServices(
 	config ProcurementConfig, log *slog.Logger, db storage.ProcurementQualification,
-) ([]runtime.Service, error) {
+) ([]runtime.Service, func(), error) {
 
 	if config.QualificationWorkers == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if config.QualificationWorkers < 0 {
-		return nil, errors.New("qualification worker count cannot be negative")
+		return nil, nil, errors.New("qualification worker count cannot be negative")
 	}
 	if config.Qualification == nil {
-		return nil, errors.New("procurement.qualification is required when qualification workers are enabled")
+		return nil, nil, errors.New("procurement.qualification is required when qualification workers are enabled")
 	}
 	settings := config.Qualification
 	converterURL, err := qualificationURL(settings.ConverterURL)
 	if err != nil {
-		return nil, fmt.Errorf("configuring qualification converter: %w", err)
+		return nil, nil, fmt.Errorf("configuring qualification converter: %w", err)
 	}
 	originURL, err := qualificationURL(settings.DocumentOrigin)
 	if err != nil || originURL.Scheme != httpsScheme {
-		return nil, errors.New("qualification document origin must be an HTTPS URL")
+		return nil, nil, errors.New("qualification document origin must be an HTTPS URL")
 	}
-	routerURL := &url.URL{Scheme: httpsScheme, Host: "openrouter.ai", Path: "/api/v1"}
-	if settings.OpenRouterURL != "" {
-		routerURL, err = qualificationURL(settings.OpenRouterURL)
-		if err != nil || routerURL.Scheme != httpsScheme {
-			return nil, errors.New("qualification OpenRouter endpoint must be an HTTPS URL")
-		}
-	}
-	key, err := os.ReadFile(filepath.Clean(settings.OpenRouterTokenFile))
-	if err != nil || strings.TrimSpace(string(key)) == "" {
-		return nil, errors.New("reading qualification OpenRouter token file")
+	model, closeModel, err := qualificationModel(settings.LLM)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configuring qualification model: %w", err)
 	}
 
 	client := &http.Client{
@@ -68,11 +75,8 @@ func qualificationServices(
 			return http.ErrUseLastResponse
 		},
 	}
-	version := qualification.PipelineVersion()
 	handler := procurement.NewQualificationManager(
-		db, qualification.NewConverter(client, converterURL, originURL),
-		qualification.NewOpenRouter(client, routerURL, strings.TrimSpace(string(key)), version),
-		version, log,
+		db, qualification.NewConverter(client, converterURL, originURL), model, model.Version(), log,
 	)
 	services := []runtime.Service{
 		worker.NewScheduler(log, "scheduling qualification", handler.Schedule, 15*time.Second),
@@ -80,7 +84,45 @@ func qualificationServices(
 	for range config.QualificationWorkers {
 		services = append(services, worker.New(handler, log, entities.ProcurementStageQualification))
 	}
-	return services, nil
+	return services, closeModel, nil
+}
+
+func qualificationModel(config *QualificationLLMConfig) (*qualification.NeuralProxy, func(), error) {
+	if config == nil {
+		return nil, nil, errors.New("procurement.qualification.llm is required when qualification workers are enabled")
+	}
+
+	address := strings.TrimSpace(config.ProxyAddress)
+	host, port, err := net.SplitHostPort(address)
+	portNumber, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || host == "" || strings.ContainsAny(host, "/ ?#@") || portErr != nil || portNumber == 0 {
+		return nil, nil, errors.New("qualification llm.proxyAddress must be a host and port")
+	}
+	key, err := os.ReadFile(filepath.Clean(config.ProviderKeyFile))
+	if err != nil {
+		return nil, nil, errors.New("reading qualification llm.providerKeyFile")
+	}
+
+	// The proxy address is the deployment's trusted internal gRPC endpoint.
+	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, nil, fmt.Errorf("initializing NeuralProxy connection: %w", err)
+	}
+	closeModel := func() { _ = connection.Close() }
+	model, err := qualification.NewNeuralProxy(
+		proxyv1.NewNeuralProxyAPIClient(connection), strings.TrimSpace(string(key)), qualification.NeuralSettings{
+			Provider:  config.Provider,
+			Model:     config.Model,
+			Reasoning: config.Reasoning,
+			MaxTokens: config.MaxTokens,
+		},
+	)
+	if err != nil {
+		closeModel()
+		return nil, nil, err
+	}
+
+	return model, closeModel, nil
 }
 
 func qualificationURL(raw string) (*url.URL, error) {

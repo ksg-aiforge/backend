@@ -10,13 +10,14 @@ import (
 )
 
 func TestQualificationServicesDisabled(t *testing.T) {
-	services, err := qualificationServices(ProcurementConfig{}, slog.Default(), nil)
+	services, closeModel, err := qualificationServices(ProcurementConfig{}, slog.Default(), nil)
 	require.NoError(t, err)
 	require.Empty(t, services)
+	require.Nil(t, closeModel)
 }
 
 func TestQualificationRequiresConfiguredDocumentRoute(t *testing.T) {
-	_, err := qualificationServices(ProcurementConfig{QualificationWorkers: 2}, slog.Default(), nil)
+	_, _, err := qualificationServices(ProcurementConfig{QualificationWorkers: 2}, slog.Default(), nil)
 	require.Error(t, err)
 }
 
@@ -26,13 +27,30 @@ func TestQualificationRegistersIndependentWorkers(t *testing.T) {
 	cfg := ProcurementConfig{
 		QualificationWorkers: 2,
 		Qualification: &QualificationConfig{
-			ConverterURL:        "http://converter.example.invalid",
-			DocumentOrigin:      "https://files.example.invalid",
-			OpenRouterTokenFile: keyFile,
+			ConverterURL:   "http://converter.example.invalid",
+			DocumentOrigin: "https://files.example.invalid",
+			LLM: &QualificationLLMConfig{
+				ProxyAddress: "neural-proxy.example.invalid:9090", Provider: "openrouter",
+				Model: "openai/gpt-oss-20b", Reasoning: "low", MaxTokens: 2800, ProviderKeyFile: keyFile,
+			},
 		},
 	}
-	services, err := qualificationServices(cfg, slog.Default(), nil)
+	services, closeModel, err := qualificationServices(cfg, slog.Default(), nil)
 	require.NoError(t, err)
+	t.Cleanup(closeModel)
 	require.Len(t, services, 3)
 	require.NotSame(t, services[1], services[2])
+}
+
+func TestQualificationRequiresProxyAddress(t *testing.T) {
+	cfg := ProcurementConfig{
+		QualificationWorkers: 1,
+		Qualification: &QualificationConfig{
+			ConverterURL: "http://converter.example.invalid", DocumentOrigin: "https://files.example.invalid",
+			LLM: &QualificationLLMConfig{ProxyAddress: "https://neural-proxy.example.invalid"},
+		},
+	}
+	_, closeModel, err := qualificationServices(cfg, slog.Default(), nil)
+	require.ErrorContains(t, err, "proxyAddress")
+	require.Nil(t, closeModel)
 }

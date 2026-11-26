@@ -73,9 +73,12 @@ func run(ctx context.Context, config *Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("assembling procurement services: %w", err)
 	}
-	qualification, err := qualificationServices(config.Procurement, log, store)
+	qualification, closeModel, err := qualificationServices(config.Procurement, log, store)
 	if err != nil {
 		return fmt.Errorf("assembling procurement qualification services: %w", err)
+	}
+	if closeModel != nil {
+		defer closeModel()
 	}
 	services = append(services, qualification...)
 	services = append(services,
