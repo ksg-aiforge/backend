@@ -59,7 +59,13 @@ func run(ctx context.Context, config *Config, log *slog.Logger) error {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 
-	services, err := procurementServices(config.Procurement, log, cockroachStorage.New(log, db), s3Storage.New(client))
+	services, err := procurementServices(
+		config.Procurement,
+		log,
+		cockroachStorage.New(log, db),
+		s3Storage.New(client),
+		registry,
+	)
 	if err != nil {
 		return fmt.Errorf("assembling procurement services: %w", err)
 	}

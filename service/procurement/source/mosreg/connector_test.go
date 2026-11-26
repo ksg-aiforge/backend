@@ -28,6 +28,7 @@ func TestMosregActivePage(t *testing.T) {
 		if err := json.NewDecoder(r.Body).
 			Decode(&body); err != nil || body.State != "15" ||
 			string(body.Sorting) != "[]" {
+
 			http.Error(w, "invalid active query", http.StatusBadRequest)
 			return
 		}

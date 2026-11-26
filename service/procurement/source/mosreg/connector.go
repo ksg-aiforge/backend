@@ -191,6 +191,7 @@ func parseCard(
 	summary entities.ProcurementSummary,
 	key entities.ProcurementKey,
 ) (entities.ProcurementCard, error) {
+
 	root, err := source.ParseHTML(data)
 	if err != nil {
 		return entities.ProcurementCard{}, err
@@ -214,6 +215,7 @@ func buildCard(
 	summary entities.ProcurementSummary,
 	key entities.ProcurementKey,
 ) entities.ProcurementCard {
+
 	fields := cardFields(root)
 	summary.Key = key
 	summary.Number = key.ExternalID

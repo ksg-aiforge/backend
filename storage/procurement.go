@@ -15,6 +15,8 @@ var (
 
 type Procurement interface {
 	Transactional
+	ProcurementReconciliationDue(context.Context, string, time.Time) (bool, error)
+	ProcurementBacklog(context.Context) ([]entities.ProcurementBacklog, error)
 	BeginProcurementPoll(context.Context, string, entities.ProcurementPollMode) (entities.ProcurementPoll, error)
 	RenewProcurementPoll(context.Context, entities.ProcurementPoll) error
 	SaveProcurementListPage(context.Context, entities.ProcurementPoll, entities.ProcurementListObservation) error

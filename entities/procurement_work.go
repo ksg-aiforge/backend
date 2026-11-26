@@ -57,3 +57,9 @@ type ProcurementWorkFailure struct {
 	RefreshCard bool
 	Raw         []ProcurementObject
 }
+
+type ProcurementBacklog struct {
+	Source  string           `db:"source"`
+	Stage   ProcurementStage `db:"stage"`
+	Pending int64            `db:"pending"`
+}

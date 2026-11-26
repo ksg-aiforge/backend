@@ -113,3 +113,45 @@ func TestStaleClaimCannotComplete(t *testing.T) {
 	require.ErrorIs(t, db.SaveProcurementCard(ctx, stale, card), storage.ErrStaleLease)
 	require.NoError(t, db.SaveProcurementCard(ctx, claims[0], card))
 }
+
+func TestProcurementReconciliationKeepsMissingCardAndPersistsSchedule(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	id := "test-" + rand.Text()
+	cutoff := time.Now().UTC().Add(-24 * time.Hour)
+
+	due, err := db.ProcurementReconciliationDue(ctx, id, cutoff)
+	require.NoError(t, err)
+	require.False(t, due)
+
+	start, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollBootstrap)
+	require.NoError(t, err)
+	key := entities.ProcurementKey{Source: id, ExternalID: "known"}
+	record := entities.ProcurementSummary{Key: key, Number: "known", Status: entities.ProcurementStatusOpen}
+	require.NoError(t, db.SaveProcurementListPage(ctx, start, entities.ProcurementListObservation{
+		Records: []entities.ProcurementSummary{record},
+	}))
+	require.NoError(t, db.FinishProcurementPoll(ctx, start, true))
+
+	due, err = db.ProcurementReconciliationDue(ctx, id, cutoff)
+	require.NoError(t, err)
+	require.True(t, due)
+
+	reconcile, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollReconcile)
+	require.NoError(t, err)
+	require.NoError(t, db.SaveProcurementListPage(ctx, reconcile, entities.ProcurementListObservation{}))
+	require.NoError(t, db.FinishProcurementPoll(ctx, reconcile, true))
+
+	due, err = db.ProcurementReconciliationDue(ctx, id, cutoff)
+	require.NoError(t, err)
+	require.False(t, due)
+
+	var status entities.ProcurementStatus
+	err = db.db.GetContext(ctx, &status, "SELECT status FROM procurement WHERE source = $1 AND external_id = $2",
+		key.Source, key.ExternalID)
+	require.NoError(t, err)
+	require.Equal(t, entities.ProcurementStatusOpen, status)
+
+	_, err = db.db.ExecContext(ctx, "DELETE FROM procurement_work WHERE source = $1", id)
+	require.NoError(t, err)
+}

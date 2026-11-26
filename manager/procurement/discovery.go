@@ -16,8 +16,9 @@ func (m *Manager) Poll(ctx context.Context, id string, mode entities.Procurement
 	if !exists {
 		return fmt.Errorf("unknown procurement source %q", id)
 	}
-	poll, err := m.store.BeginProcurementPoll(ctx, id, mode)
-	if errors.Is(err, storage.ErrPollActive) {
+	poll, err := m.beginPoll(ctx, id, mode, settings.ReconcileInterval)
+	if errors.Is(err, storage.ErrPollActive) ||
+		(err == nil && poll.Token == "" && mode == entities.ProcurementPollReconcile) {
 		return nil
 	}
 	if err != nil {
@@ -30,11 +31,36 @@ func (m *Manager) Poll(ctx context.Context, id string, mode entities.Procurement
 	defer cancel()
 
 	finishErr := m.store.FinishProcurementPoll(closeCtx, poll, complete && err == nil)
-	if err = errors.Join(err, finishErr); err != nil {
+	err = errors.Join(err, finishErr)
+	m.observePoll(poll, err)
+	if err != nil {
 		return fmt.Errorf("polling %s: %w", id, err)
 	}
 
 	return nil
+}
+
+func (m *Manager) beginPoll(
+	ctx context.Context, id string, mode entities.ProcurementPollMode, reconcileInterval time.Duration,
+) (entities.ProcurementPoll, error) {
+
+	if mode != entities.ProcurementPollReconcile {
+		return m.store.BeginProcurementPoll(ctx, id, mode)
+	}
+
+	var poll entities.ProcurementPoll
+	err := m.store.RunInTx(ctx, func(ctx context.Context) error {
+		poll = entities.ProcurementPoll{}
+		due, err := m.store.ProcurementReconciliationDue(ctx, id, time.Now().UTC().Add(-reconcileInterval))
+		if err != nil || !due {
+			return err
+		}
+		poll, err = m.store.BeginProcurementPoll(ctx, id, mode)
+
+		return err
+	})
+
+	return poll, err
 }
 
 func (m *Manager) readPages(
@@ -55,14 +81,7 @@ func (m *Manager) readPages(
 		if err := m.store.RenewProcurementPoll(ctx, poll); err != nil {
 			return false, err
 		}
-		page, pageErr := settings.Connector.List(ctx, query)
-		if pageErr == nil && !page.End && (page.NextCursor == "" || page.NextCursor == query.Cursor) {
-			pageErr = errors.New("source returned an invalid next cursor")
-		}
-
-		if err := m.savePage(ctx, poll, query.Cursor, page, pageErr); err != nil {
-			return false, err
-		}
+		page, pageErr := m.readPage(ctx, settings.Connector, poll, query)
 		if pageErr != nil || page.End {
 			return page.End && pageErr == nil, pageErr
 		}
@@ -72,6 +91,24 @@ func (m *Manager) readPages(
 
 		query.Cursor = page.NextCursor
 	}
+}
+
+func (m *Manager) readPage(
+	ctx context.Context, connector source.Connector, poll entities.ProcurementPoll, query source.ListQuery,
+) (source.ListPage, error) {
+
+	page, pageErr := connector.List(ctx, query)
+	if pageErr == nil && !page.End && (page.NextCursor == "" || page.NextCursor == query.Cursor) {
+		pageErr = errors.New("source returned an invalid next cursor")
+	}
+	if err := m.savePage(ctx, poll, query.Cursor, page, pageErr); err != nil {
+		return page, err
+	}
+	if pageErr == nil {
+		m.observeDiscovery(poll, page.Observations)
+	}
+
+	return page, pageErr
 }
 
 func (m *Manager) savePage(

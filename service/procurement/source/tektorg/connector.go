@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
@@ -49,12 +48,13 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	}
 
 	filter := request{Section: sectionMarket, Page: page, Limit: pageSize}
+	const soapDate = "2006-01-02T15:04:05-07:00"
+	if !query.To.IsZero() {
+		filter.EndUpdate = query.To.UTC().Format(soapDate)
+	}
 	if query.Mode == entities.ProcurementPollIncremental {
 		if !query.From.IsZero() {
-			filter.StartUpdate = query.From.UTC().Format(time.RFC3339)
-		}
-		if !query.To.IsZero() {
-			filter.EndUpdate = query.To.UTC().Format(time.RFC3339)
+			filter.StartUpdate = query.From.UTC().Format(soapDate)
 		}
 	}
 

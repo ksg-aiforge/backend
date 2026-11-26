@@ -7,11 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"time"
 )
 
 // NewPublicClient checks the resolved destination on every dial, including redirects.
-func NewPublicClient(timeout time.Duration) *http.Client {
+func NewPublicClient(timeout, spacing time.Duration) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -22,7 +23,12 @@ func NewPublicClient(timeout time.Duration) *http.Client {
 		TLSHandshakeTimeout: 10 * time.Second,
 		MaxIdleConnsPerHost: 4,
 	}
-	return &http.Client{Transport: transport, Timeout: timeout}
+	client := &http.Client{Transport: transport, Timeout: timeout}
+	if spacing > 0 {
+		client.Transport = &limitedTransport{base: transport, interval: spacing}
+	}
+
+	return client
 }
 
 func dialPublic(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
@@ -57,4 +63,58 @@ func dialPublic(ctx context.Context, dialer *net.Dialer, network, addr string) (
 	}
 
 	return nil, errors.New("source address has no public IP")
+}
+
+type limitedTransport struct {
+	base     http.RoundTripper
+	interval time.Duration
+	mu       sync.Mutex
+	next     time.Time
+}
+
+func (t *limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := t.wait(req.Context()); err != nil {
+		return nil, err
+	}
+
+	response, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, fmt.Errorf("calling marketplace: %w", err)
+	}
+	if response.StatusCode == http.StatusTooManyRequests {
+		t.deferUntil(time.Now().Add(retryDelay(response)))
+	}
+
+	return response, nil
+}
+
+func (t *limitedTransport) wait(ctx context.Context) error {
+	for {
+		t.mu.Lock()
+		wait := time.Until(t.next)
+		if wait <= 0 {
+			t.next = time.Now().Add(t.interval)
+			t.mu.Unlock()
+
+			return nil
+		}
+		t.mu.Unlock()
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (t *limitedTransport) deferUntil(next time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if next.After(t.next) {
+		t.next = next
+	}
 }

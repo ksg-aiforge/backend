@@ -1,0 +1,27 @@
+cockroach:
+  host: 127.0.0.1
+  port: 26257
+  user: root
+  database: ai_forge_local
+  sslMode: disable
+
+s3:
+  endpoint: 127.0.0.1:9000
+  bucket: ai-forge-local
+
+health:
+  address: :8081
+
+metrics:
+  address: :9090
+
+procurement:
+  sources:
+    - id: tektorg
+    - id: mosreg
+    - id: clickmarket
+    - id: sberb2b
+    - id: bidzaar
+    - id: roseltorg
+    - id: fabrikant
+    - id: rts

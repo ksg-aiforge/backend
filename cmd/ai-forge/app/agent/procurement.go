@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -8,13 +9,18 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/manager/procurement"
 	"git.limits.run/ksg/ai_forge/backend/pkg/runtime"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/bidzaar"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/clickmarket"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/fabrikant"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/mosreg"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/roseltorg"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/rts"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/sberb2b"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/tektorg"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/worker"
@@ -22,7 +28,11 @@ import (
 )
 
 func procurementServices(
-	config ProcurementConfig, log *slog.Logger, db storage.Procurement, objects procurement.ObjectStorage,
+	config ProcurementConfig,
+	log *slog.Logger,
+	db storage.Procurement,
+	objects procurement.ObjectStorage,
+	registry *prometheus.Registry,
 ) ([]runtime.Service, error) {
 
 	settings := make(map[string]procurement.Settings, len(config.Sources))
@@ -32,7 +42,8 @@ func procurementServices(
 			return nil, err
 		}
 		settings[item.ID] = procurement.Settings{
-			Connector: connector, Overlap: item.Overlap, RefreshInterval: item.RefreshInterval,
+			Connector: connector, Overlap: item.Overlap,
+			RefreshInterval: item.RefreshInterval, ReconcileInterval: item.ReconcileInterval,
 		}
 	}
 	if len(settings) == 0 {
@@ -40,17 +51,24 @@ func procurementServices(
 	}
 
 	manager := procurement.New(db, objects, settings)
+	manager.SetMetrics(procurement.NewMetrics(registry))
 	services := []runtime.Service{
 		worker.New(manager, log, entities.ProcurementStageCard),
 		worker.New(manager, log, entities.ProcurementStageAttachment),
+		worker.NewScheduler(log, "collecting procurement metrics", manager.CollectMetrics, 30*time.Second),
 	}
 	for _, item := range config.Sources {
+		schedule := func(ctx context.Context) error { return manager.ScheduleDue(ctx, item.ID) }
+		services = append(
+			services,
+			worker.NewScheduler(log, "scheduling procurement card refresh", schedule, time.Minute),
+		)
 		services = append(services, worker.NewPoller(
 			manager, log, item.ID, entities.ProcurementPollIncremental, item.DiscoveryInterval,
 		))
 		if !settings[item.ID].Connector.Capabilities().UpdatesKnownRecords {
 			services = append(services, worker.NewPoller(
-				manager, log, item.ID, entities.ProcurementPollReconcile, item.ReconcileInterval,
+				manager, log, item.ID, entities.ProcurementPollReconcile, min(item.ReconcileInterval, 15*time.Minute),
 			))
 		}
 	}
@@ -78,6 +96,9 @@ func newSource(cfg SourceConfig) (source.Connector, error) {
 		clickmarket.ID: connector(clickmarket.DefaultURL, clickmarket.New),
 		mosreg.ID:      connector(mosreg.DefaultURL, mosreg.New),
 		sberb2b.ID:     connector(sberb2b.DefaultURL, sberb2b.New),
+		fabrikant.ID:   connector(fabrikant.DefaultURL, fabrikant.New),
+		roseltorg.ID:   connector(roseltorg.DefaultURL, roseltorg.New),
+		rts.ID:         connector(rts.DefaultURL, rts.New),
 		tektorg.ID:     connector(tektorg.DefaultURL, tektorg.New),
 	}
 	definition, ok := registry[cfg.ID]
@@ -93,7 +114,7 @@ func newSource(cfg SourceConfig) (source.Connector, error) {
 	if err != nil {
 		return nil, fmt.Errorf("configuring source %s: %w", cfg.ID, err)
 	}
-	return definition.build(source.NewPublicClient(35*time.Second), parsed), nil
+	return definition.build(source.NewPublicClient(35*time.Second, cfg.RequestSpacing), parsed), nil
 }
 
 func parseSourceURL(raw string) (*url.URL, error) {

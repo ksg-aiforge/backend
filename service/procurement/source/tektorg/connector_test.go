@@ -44,7 +44,7 @@ func TestProceduresMarket(t *testing.T) {
 	require.Equal(t, "956493", got.Observations[0].Key.ExternalID)
 	require.Equal(t, "956493", got.Observations[0].Number)
 	require.Equal(t, fixture, got.Raw)
-	require.Contains(t, <-requests, "<startUpdateAt>2026-11-02T10:00:00Z</startUpdateAt>")
+	require.Contains(t, <-requests, "<startUpdateAt>2026-11-02T10:00:00+00:00</startUpdateAt>")
 
 	card, err := connector.Card(t.Context(), source.CardQuery{Key: got.Observations[0].Key})
 	require.NoError(t, err)

@@ -27,6 +27,10 @@ func (e *HTTPError) Error() string {
 }
 
 func ResponseError(response *http.Response) error {
+	return &HTTPError{Status: response.StatusCode, RetryAfter: retryDelay(response)}
+}
+
+func retryDelay(response *http.Response) time.Duration {
 	wait := response.Header.Get("Retry-After")
 	delay := time.Duration(0)
 	if seconds, err := strconv.Atoi(wait); err == nil && seconds > 0 {
@@ -35,7 +39,7 @@ func ResponseError(response *http.Response) error {
 		delay = max(0, time.Until(at))
 	}
 
-	return &HTTPError{Status: response.StatusCode, RetryAfter: delay}
+	return delay
 }
 
 func ReadBody(reader io.Reader, limit int64) ([]byte, error) {

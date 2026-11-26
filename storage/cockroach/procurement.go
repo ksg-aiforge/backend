@@ -120,6 +120,8 @@ func (s *Storage) FinishProcurementPoll(ctx context.Context, poll entities.Procu
 				THEN GREATEST(completed_through, poll_started) ELSE completed_through END,
 			poll_started = CASE WHEN $3 THEN NULL ELSE poll_started END,
 			next_cursor = CASE WHEN $3 THEN NULL ELSE next_cursor END,
+			last_reconciled_at = CASE WHEN $3 AND poll_mode = 'reconcile'
+				THEN now() ELSE last_reconciled_at END,
 			lease_token = NULL, lease_until = NULL
 		WHERE source = $1 AND lease_token = $2 AND lease_until > now()
 	`, poll.Source, poll.Token, complete)
@@ -200,4 +202,19 @@ func (s *Storage) saveRaw(
 func fingerprint(data []byte) string {
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
+}
+
+func (s *Storage) ProcurementReconciliationDue(ctx context.Context, source string, cutoff time.Time) (bool, error) {
+	var due bool
+	err := s.connection(ctx).GetContext(ctx, &due, `
+		SELECT EXISTS (
+			SELECT 1 FROM procurement_source_state
+			WHERE source = $1 AND first_completed AND (last_reconciled_at IS NULL OR last_reconciled_at <= $2)
+		)
+	`, source, cutoff)
+	if err != nil {
+		return false, fmt.Errorf("checking when procurement reconciliation is due: %w", err)
+	}
+
+	return due, nil
 }

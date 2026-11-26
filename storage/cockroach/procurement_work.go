@@ -194,3 +194,17 @@ func (s *Storage) FailProcurementWork(
 		return nil
 	})
 }
+
+func (s *Storage) ProcurementBacklog(ctx context.Context) ([]entities.ProcurementBacklog, error) {
+	var rows []entities.ProcurementBacklog
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT source, stage, count(*) AS pending
+		FROM procurement_work WHERE retry_at IS NOT NULL
+		GROUP BY source, stage
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("reading procurement backlog: %w", err)
+	}
+
+	return rows, nil
+}

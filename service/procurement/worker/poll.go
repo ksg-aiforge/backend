@@ -12,7 +12,6 @@ import (
 
 type PollManager interface {
 	Poll(context.Context, string, entities.ProcurementPollMode) error
-	ScheduleDue(context.Context, string) error
 }
 
 type Poller struct {
@@ -31,11 +30,7 @@ func NewPoller(
 }
 
 func (p *Poller) Run(ctx context.Context) error {
-	delay := time.Duration(0)
-	if p.mode == entities.ProcurementPollReconcile {
-		delay = p.interval
-	}
-	timer := time.NewTimer(delay)
+	timer := time.NewTimer(0)
 	defer timer.Stop()
 
 	for {
@@ -56,13 +51,6 @@ func (p *Poller) poll(ctx context.Context) time.Duration {
 		var peer *source.HTTPError
 		if errors.As(err, &peer) {
 			delay = max(delay, peer.RetryAfter)
-		}
-	}
-
-	if p.mode == entities.ProcurementPollIncremental {
-		if err := p.manager.ScheduleDue(ctx, p.source); err != nil && ctx.Err() == nil {
-			p.log.WarnContext(ctx, "scheduling procurement refresh failed",
-				slog.String("source", p.source), slog.Any("error", err))
 		}
 	}
 

@@ -65,8 +65,9 @@ type ProcurementConfig struct {
 type SourceConfig struct {
 	Schedule `yaml:",inline"`
 
-	ID       string `yaml:"id"`
-	Endpoint string `yaml:"endpoint"`
+	ID             string        `yaml:"id"`
+	Endpoint       string        `yaml:"endpoint"`
+	RequestSpacing time.Duration `yaml:"requestSpacing"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -152,11 +153,14 @@ func (c *ProcurementConfig) applyDefaults() error {
 		if _, exists := ids[source.ID]; exists {
 			return fmt.Errorf("duplicate procurement source %q", source.ID)
 		}
-		if source.Schedule.hasNegativeDuration() {
+		if source.Schedule.hasNegativeDuration() || source.RequestSpacing < 0 {
 			return fmt.Errorf("procurement source %q has a negative interval", source.ID)
 		}
 		ids[source.ID] = struct{}{}
 		source.Schedule.setDefaults(c.Schedule)
+		if source.RequestSpacing == 0 {
+			source.RequestSpacing = 500 * time.Millisecond
+		}
 	}
 
 	return nil

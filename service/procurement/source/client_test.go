@@ -17,7 +17,7 @@ func TestPublicClientRejectsLoopbackAttachment(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client := NewPublicClient(time.Second)
+	client := NewPublicClient(time.Second, 0)
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
 	require.NoError(t, err)
 	_, err = client.Do(request)

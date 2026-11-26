@@ -12,9 +12,10 @@ import (
 )
 
 type Settings struct {
-	Connector       source.Connector
-	Overlap         time.Duration
-	RefreshInterval time.Duration
+	Connector         source.Connector
+	Overlap           time.Duration
+	RefreshInterval   time.Duration
+	ReconcileInterval time.Duration
 }
 
 type ObjectStorage interface {
@@ -25,6 +26,7 @@ type Manager struct {
 	store   storage.Procurement
 	objects ObjectStorage
 	sources map[string]Settings
+	metrics *Metrics
 }
 
 func New(store storage.Procurement, objects ObjectStorage, sources map[string]Settings) *Manager {
@@ -50,6 +52,7 @@ func (m *Manager) ProcessNext(ctx context.Context, stage entities.ProcurementSta
 		return true, m.fail(ctx, claim, errors.New("source is disabled"), nil)
 	}
 
+	started := time.Now()
 	switch stage {
 	case entities.ProcurementStageCard:
 		err = m.processCard(ctx, claim, settings)
@@ -61,6 +64,7 @@ func (m *Manager) ProcessNext(ctx context.Context, stage entities.ProcurementSta
 	if errors.Is(err, storage.ErrStaleLease) {
 		return true, nil
 	}
+	m.observeWork(claim, started, err)
 	if err != nil {
 		return true, fmt.Errorf("processing %s for %s/%s: %w", stage, claim.Key.Source, claim.Key.ExternalID, err)
 	}
