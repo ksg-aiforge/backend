@@ -484,7 +484,8 @@ func TestFeedMatchesCategoriesWithIrregularSpaces(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 
-	if body := feedBody(objects); result.Report.SkippedNoCategory != 0 || !strings.Contains(body, "<categoryId>10</categoryId>") {
+	body := feedBody(objects)
+	if result.Report.SkippedNoCategory != 0 || !strings.Contains(body, "<categoryId>10</categoryId>") {
 		t.Errorf("offer lost its second-level category: %+v\n%s", result.Report, body)
 	}
 }

@@ -202,7 +202,9 @@ func TestSeederLimitsURLsPerFile(t *testing.T) {
 func TestSeederReportsFailedFileAndContinues(t *testing.T) {
 	server, _ := newSitemapServer(t)
 	store := &seedStore{}
-	failing := &http.Client{Transport: failPath{base: server.Client().Transport, path: "/sitemap/softwareProducts-2.xml"}}
+	failing := &http.Client{
+		Transport: failPath{base: server.Client().Transport, path: "/sitemap/softwareProducts-2.xml"},
+	}
 
 	report, err := catalog.NewSeeder(failing, store, catalog.SeederSettings{BaseURL: server.URL}).
 		Run(context.Background())
@@ -233,7 +235,9 @@ func (f failPath) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestSeederSkipsAddressesOnOtherHosts(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/https-sitemap.xml", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`<sitemapindex><sitemap><loc>/sitemap/softwareProducts-1.xml</loc></sitemap></sitemapindex>`))
+		_, _ = w.Write(
+			[]byte(`<sitemapindex><sitemap><loc>/sitemap/softwareProducts-1.xml</loc></sitemap></sitemapindex>`),
+		)
 	})
 
 	server := httptest.NewServer(mux)
