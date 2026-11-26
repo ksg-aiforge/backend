@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -58,4 +59,38 @@ func TestReviewIsClosedForSubmissions(t *testing.T) {
 	record := New(http.DefaultClient, endpoint).summary(requestRecord{Status: "review"})
 	require.Equal(t, entities.ProcurementStatusClosed, record.Status)
 	require.Equal(t, "review", record.OriginalStatus)
+}
+
+func TestCheckoutStatusUsesSubmissionDeadline(t *testing.T) {
+	endpoint, err := url.Parse(DefaultURL)
+	require.NoError(t, err)
+	connector := New(http.DefaultClient, endpoint)
+	now := time.Now().UTC()
+	tests := []struct {
+		name     string
+		deadline string
+		want     entities.ProcurementStatus
+	}{
+		{
+			name:     "expired",
+			deadline: now.Add(-24 * time.Hour).Format(time.RFC3339),
+			want:     entities.ProcurementStatusClosed,
+		},
+		{
+			name:     "future",
+			deadline: now.Add(24 * time.Hour).Format(time.RFC3339),
+			want:     entities.ProcurementStatusUnknown,
+		},
+		{
+			name: "missing",
+			want: entities.ProcurementStatusUnknown,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			record := connector.summary(requestRecord{Status: "checkout", Deadline: tt.deadline})
+			require.Equal(t, tt.want, record.Status)
+			require.Equal(t, "checkout", record.OriginalStatus)
+		})
+	}
 }

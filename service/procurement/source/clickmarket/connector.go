@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
@@ -128,12 +129,17 @@ func (c *Connector) Attachment(ctx context.Context, request source.AttachmentReq
 
 func (c *Connector) summary(record requestRecord) entities.ProcurementSummary {
 	publicURL := &url.URL{Scheme: c.endpoint.Scheme, Host: c.endpoint.Host}
+	deadline := source.ParseDate(record.Deadline)
 	status := entities.ProcurementStatusUnknown
 	switch strings.ToLower(record.Status) {
 	case "open", "pending", "published":
 		status = entities.ProcurementStatusOpen
 	case "review", "closed", "cancelled", "canceled", "completed", "archived":
 		status = entities.ProcurementStatusClosed
+	case "checkout":
+		if deadline != nil && !deadline.After(time.Now()) {
+			status = entities.ProcurementStatusClosed
+		}
 	}
 
 	return entities.ProcurementSummary{
@@ -141,7 +147,7 @@ func (c *Connector) summary(record requestRecord) entities.ProcurementSummary {
 		Title: record.Name, URL: publicURL.JoinPath("public/quote-request", record.ID).String(),
 		Status: status, OriginalStatus: record.Status,
 		PublishedAt: source.ParseDate(record.Published), UpdatedAt: source.ParseDate(record.Updated),
-		Deadline: source.ParseDate(record.Deadline),
+		Deadline: deadline,
 	}
 }
 
