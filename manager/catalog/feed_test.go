@@ -294,7 +294,7 @@ func TestFeedLimitAndPaging(t *testing.T) {
 }
 
 func TestFeedPublishesFourKeysInOrder(t *testing.T) {
-	result, objects := buildFeed(t, []entities.CatalogProduct{goodProduct(1, "A")}, FeedOptions{})
+	result, objects := buildFeed(t, []entities.CatalogProduct{goodProduct(1, "A")}, FeedOptions{PublishLatest: true})
 
 	wantKeys := []string{
 		"catalog/feed/20261126T213005Z.xml", "catalog/feed/latest.xml", "catalog/feed/latest.sha256",
@@ -428,5 +428,42 @@ func TestFeedVATShare(t *testing.T) {
 		result.Report.VATFalseShare > 0.34 {
 
 		t.Errorf("vat accounting: %+v", result.Report)
+	}
+}
+
+func TestFeedLatestPublishing(t *testing.T) {
+	products := []entities.CatalogProduct{goodProduct(1, "A"), goodProduct(2, "B")}
+	cases := []struct {
+		name string
+		opts FeedOptions
+		want bool
+	}{
+		{"default", FeedOptions{}, false},
+		{"explicit", FeedOptions{PublishLatest: true}, true},
+		{"limit", FeedOptions{PublishLatest: true, Limit: 1}, false},
+		{"unpriced", FeedOptions{PublishLatest: true, IncludeUnpriced: true}, false},
+	}
+
+	for _, tc := range cases {
+		result, objects := buildFeed(t, products, tc.opts)
+
+		var got []string
+		for _, call := range objects.calls {
+			got = append(got, call.key)
+		}
+
+		hasLatest := strings.Contains(strings.Join(got, " "), "latest.")
+		if hasLatest != tc.want || result.Report.PublishedLatest != tc.want || (result.LatestKey != "") != tc.want {
+			t.Errorf("%s: keys %v, report %+v", tc.name, got, result.Report)
+		}
+
+		wantPuts := 2
+		if tc.want {
+			wantPuts = 4
+		}
+
+		if len(got) != wantPuts {
+			t.Errorf("%s: %d puts, want %d: %v", tc.name, len(got), wantPuts, got)
+		}
 	}
 }

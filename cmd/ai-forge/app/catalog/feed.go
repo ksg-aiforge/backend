@@ -65,6 +65,8 @@ func newFeedCommand(flags *agent.Flags) *cobra.Command {
 		},
 	}
 	command.Flags().BoolVar(&options.IncludeUnpriced, "include-unpriced", false, "include products without a price")
+	command.Flags().BoolVar(&options.PublishLatest, "publish-latest", false,
+		"also overwrite latest.xml and latest.sha256 (ignored with --limit or --include-unpriced)")
 	command.Flags().IntVar(&options.Limit, "limit", 0, "read at most this many products (0 means all)")
 
 	return command

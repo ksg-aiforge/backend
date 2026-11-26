@@ -167,7 +167,12 @@ catalog_feed:
   when: manual
   allow_failure: true
   script:
-    - kubectl -n "$NAMESPACE" exec deploy/ai-forge-catalog -- ai-forge catalog feed --config /opt/ai-forge/agent.yaml
+    # latest.xml is overwritten only when CATALOG_FEED_PUBLISH_LATEST=true is set for the run (production run).
+    - |
+      set -eu
+      publish=""
+      if [ "${CATALOG_FEED_PUBLISH_LATEST:-false}" = "true" ]; then publish="--publish-latest"; fi
+      kubectl -n "$NAMESPACE" exec deploy/ai-forge-catalog -- ai-forge catalog feed --config /opt/ai-forge/agent.yaml $publish
 
 catalog_logs:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1

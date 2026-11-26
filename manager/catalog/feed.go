@@ -52,6 +52,14 @@ type FeedOptions struct {
 	Limit int
 	// PageSize is the number of products per storage page; zero means 2000.
 	PageSize int
+	// PublishLatest also overwrites latest.xml and latest.sha256. It is ignored (latest stays untouched) for a
+	// trial build: when Limit is set or IncludeUnpriced is on.
+	PublishLatest bool
+}
+
+// publishesLatest reports whether the build may overwrite the latest feed.
+func (o FeedOptions) publishesLatest() bool {
+	return o.PublishLatest && o.Limit <= 0 && !o.IncludeUnpriced
 }
 
 // FeedReport is the account of one build; it is published as JSON next to the feed.
@@ -62,6 +70,7 @@ type FeedReport struct {
 	SHA256          string `json:"sha256"`
 	Bytes           int64  `json:"bytes"`
 	IncludeUnpriced bool   `json:"include_unpriced"`
+	PublishedLatest bool   `json:"published_latest"`
 
 	ProductsRead int `json:"products_read"`
 	Offers       int `json:"offers"`
@@ -113,7 +122,7 @@ type FeedChecks struct {
 // FeedResult is what a successful Build returns.
 type FeedResult struct {
 	Key       string   // Versioned key of the feed, e.g. catalog/feed/20261126T120000Z.xml.
-	LatestKey string   // catalog/feed/latest.xml.
+	LatestKey string   // catalog/feed/latest.xml; empty when latest was not published.
 	Keys      []string // Every published key in the order of publication.
 	SHA256    string
 	Size      int64
@@ -165,6 +174,7 @@ func (b *FeedBuilder) Build(ctx context.Context, opts FeedOptions) (FeedResult, 
 		FeedDate:        started.In(time.FixedZone("MSK", feedUTCOffset)).Format(feedDateLayout),
 		Key:             feedKeyPrefix + started.Format(feedKeyTimeLayout) + ".xml",
 		IncludeUnpriced: opts.IncludeUnpriced,
+		PublishedLatest: opts.publishesLatest(),
 	}
 
 	sum, size, err := b.writeFeed(ctx, file, categories, opts, &report)
@@ -276,11 +286,17 @@ func (b *FeedBuilder) writeOffers(
 func (b *FeedBuilder) publish(ctx context.Context, file *os.File, report FeedReport, at time.Time) (FeedResult, error) {
 	stamp := at.Format(feedKeyTimeLayout)
 	result := FeedResult{
-		Key: report.Key, LatestKey: feedKeyPrefix + "latest.xml", SHA256: report.SHA256, Size: report.Bytes,
+		Key: report.Key, SHA256: report.SHA256, Size: report.Bytes,
 		Report: report,
 	}
 
-	for _, key := range []string{result.Key, result.LatestKey} {
+	keys := []string{result.Key}
+	if report.PublishedLatest {
+		result.LatestKey = feedKeyPrefix + "latest.xml"
+		keys = append(keys, result.LatestKey)
+	}
+
+	for _, key := range keys {
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return result, fmt.Errorf("rewinding feed: %w", err)
 		}
@@ -297,13 +313,17 @@ func (b *FeedBuilder) publish(ctx context.Context, file *os.File, report FeedRep
 		return result, fmt.Errorf("encoding report: %w", err)
 	}
 
-	shaKey, reportKey := feedKeyPrefix+"latest.sha256", feedKeyPrefix+stamp+".report.json"
+	reportKey := feedKeyPrefix + stamp + ".report.json"
 	small := []struct {
 		key, contentType string
 		body             []byte
-	}{
-		{shaKey, "text/plain", []byte(report.SHA256 + "\n")},
-		{reportKey, "application/json", append(reportJSON, '\n')},
+	}{{reportKey, "application/json", append(reportJSON, '\n')}}
+
+	if report.PublishedLatest {
+		small = append([]struct {
+			key, contentType string
+			body             []byte
+		}{{feedKeyPrefix + "latest.sha256", "text/plain", []byte(report.SHA256 + "\n")}}, small...)
 	}
 
 	for _, item := range small {
