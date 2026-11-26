@@ -25,7 +25,7 @@ func CheckCard(card entities.ProcurementCard, at time.Time) entities.Qualificati
 		facts.StatusConflict = true
 	}
 
-	facts.Conditions[softwareIndex] = subjectCheck(card)
+	facts.Conditions[softwareIndex], facts.MixedSubject = subjectCheck(card)
 	facts.Conditions[nmcIndex], facts.PriceAbsent = priceCheck(card)
 	facts.Conditions[submissionIndex] = submissionCheck(card)
 	facts.Conditions[smbIndex] = smbCheck(card)
@@ -36,7 +36,7 @@ func CheckCard(card entities.ProcurementCard, at time.Time) entities.Qualificati
 	return facts
 }
 
-func subjectCheck(card entities.ProcurementCard) entities.QualificationCheck {
+func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, bool) {
 	var software, other, uncertain bool
 	for _, lot := range card.Lots {
 		for _, item := range lot.Items {
@@ -53,24 +53,24 @@ func subjectCheck(card entities.ProcurementCard) entities.QualificationCheck {
 	switch {
 	case software && (other || uncertain):
 		return check(entities.QualificationSoftware, entities.QualificationUnknown,
-			"В составе заявки разные позиции. Возможность отдельной поставки ПО требует проверки.", "", "")
+			"В составе заявки разные позиции. Возможность отдельной поставки ПО требует проверки.", "", ""), true
 	case software:
 		return check(entities.QualificationSoftware, entities.QualificationYes,
-			"Позиции закупки содержат лицензии или программное обеспечение.", "card.lots.items", "")
+			"Позиции закупки содержат лицензии или программное обеспечение.", "card.lots.items", ""), false
 	case other && !uncertain && !softwareSubject(card.Title):
 		return check(entities.QualificationSoftware, entities.QualificationNo,
-			"Позиции закупки относятся к товарам вне категории ПО.", "card.lots.items", "")
+			"Позиции закупки относятся к товарам вне категории ПО.", "card.lots.items", ""), false
 	case !other && !uncertain && softwareSubject(card.Title):
 		return check(entities.QualificationSoftware, entities.QualificationYes,
-			"В названии прямо указана закупка ПО или права его использования.", "card.title", card.Title)
+			"В названии прямо указана закупка ПО или права его использования.", "card.title", card.Title), false
 	default:
 		return check(entities.QualificationSoftware, entities.QualificationUnknown,
-			"Предмет закупки ПО требует подтверждения по позициям или документам.", "", "")
+			"Предмет закупки ПО требует подтверждения по позициям или документам.", "", ""), false
 	}
 }
 
 func softwareSubject(value string) bool {
-	text := normalized(value)
+	text := strings.ReplaceAll(normalized(value), " (лицензий)", "")
 	return strings.HasPrefix(text, "поставка программного обеспечения") ||
 		strings.HasPrefix(text, "закупка лицензий") ||
 		strings.Contains(text, "прав на использование программного обеспечения") ||

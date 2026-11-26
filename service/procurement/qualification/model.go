@@ -40,7 +40,9 @@ type ModelUsage struct {
 	Provider         string   `json:"-"`
 }
 
-var amountText = regexp.MustCompile(`[0-9][0-9 \x{00a0}\x{202f}]*(?:[.,][0-9]{1,2})?`)
+var nmcField = regexp.MustCompile(`(?:^|[[:space:][:punct:]])(?:нмцк?|начальная(?: \(максимальная\))? цена)[: \t–—-]*`)
+var ruble = regexp.MustCompile(`(?:₽|руб|\brub\b|\brur\b)`)
+var amountText = regexp.MustCompile(`[0-9][0-9 \x{00a0}\x{202f}]*(?:[.,][0-9]+)?`)
 
 func ApplyFindings(
 	facts entities.QualificationFacts, evidence EvidenceSet, findings []ModelFinding,
@@ -72,6 +74,9 @@ func ApplyFindings(
 			continue
 		}
 		if finding.Verdict != entities.QualificationYes && finding.Verdict != entities.QualificationNo {
+			continue
+		}
+		if index == softwareIndex && facts.MixedSubject {
 			continue
 		}
 		if finding.Verdict == entities.QualificationYes && !evidence.Complete &&
@@ -142,20 +147,18 @@ func findingNote(index int, f ModelFinding, proofs []entities.QualificationEvide
 }
 
 func nmcQuoteContains(text, value string) bool {
-	if !strings.Contains(text, "нмц") && !strings.Contains(text, "начальная") {
+	location := nmcField.FindStringIndex(text)
+	if location == nil {
+		return false
+	}
+	tail := text[location[1]:]
+	match := amountText.FindStringIndex(tail)
+	if match == nil || match[0] != 0 || !ruble.MatchString(tail[match[1]:]) {
 		return false
 	}
 	want, ok := new(big.Rat).SetString(cleanNumber(value))
-	if !ok {
-		return false
-	}
-	for _, amount := range amountText.FindAllString(text, -1) {
-		got, valid := new(big.Rat).SetString(cleanNumber(amount))
-		if valid && want.Cmp(got) == 0 {
-			return true
-		}
-	}
-	return false
+	got, valid := new(big.Rat).SetString(cleanNumber(tail[:match[1]]))
+	return ok && valid && want.Cmp(got) == 0
 }
 
 func cleanNumber(value string) string {
@@ -187,7 +190,7 @@ func submissionNote(verdict entities.QualificationVerdict, proofs []entities.Qua
 	}
 	if verdict == entities.QualificationYes && !extra && anyProof(proofs, func(text string) bool {
 		return strings.Contains(text, "для участия достаточно коммерческого предложения") ||
-			strings.Contains(text, "только коммерческое предложение")
+			strings.Contains(text, "при подаче требуется только коммерческое предложение")
 	}) {
 		return "Документ подтверждает, что для подачи достаточно КП."
 	}

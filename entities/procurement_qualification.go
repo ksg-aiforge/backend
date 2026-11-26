@@ -45,6 +45,7 @@ type QualificationFacts struct {
 	LotID            string
 	Status           ProcurementStatus
 	StatusConflict   bool
+	MixedSubject     bool
 	PriceAbsent      bool
 	EvidenceComplete bool
 	Conditions       [4]QualificationCheck

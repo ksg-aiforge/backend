@@ -1,0 +1,315 @@
+package cockroach
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/storage"
+)
+
+type qualificationKey struct {
+	Source     string `db:"source"`
+	ExternalID string `db:"external_id"`
+}
+
+func (k qualificationKey) domain() entities.ProcurementKey {
+	return entities.ProcurementKey{Source: k.Source, ExternalID: k.ExternalID}
+}
+
+func (s *Storage) ScheduleQualification(ctx context.Context, version string, limit int) error {
+	if limit <= 0 {
+		return errors.New("qualification page size must be positive")
+	}
+	return s.RunInTx(ctx, func(ctx context.Context) error {
+		db := s.connection(ctx)
+		var cursor qualificationKey
+		if err := db.GetContext(ctx, &cursor, `
+			SELECT source, external_id FROM procurement_qualification_cursor WHERE singleton FOR UPDATE
+		`); err != nil {
+			return fmt.Errorf("reading qualification cursor: %w", err)
+		}
+		var keys []qualificationKey
+		if err := db.SelectContext(ctx, &keys, `
+			SELECT source, external_id FROM procurement
+			WHERE (source, external_id) > ($1, $2)
+			ORDER BY source, external_id LIMIT $3
+		`, cursor.Source, cursor.ExternalID, limit); err != nil {
+			return fmt.Errorf("listing qualification candidates: %w", err)
+		}
+		for _, key := range keys {
+			input, err := s.qualificationInput(ctx, key.domain(), version)
+			if err != nil {
+				return err
+			}
+			if err = s.scheduleQualificationInput(ctx, input); err != nil {
+				return err
+			}
+		}
+		cursor = qualificationKey{}
+		if len(keys) == limit {
+			cursor = keys[len(keys)-1]
+		}
+		if _, err := db.ExecContext(ctx, `
+			UPDATE procurement_qualification_cursor SET source = $1, external_id = $2 WHERE singleton
+		`, cursor.Source, cursor.ExternalID); err != nil {
+			return fmt.Errorf("advancing qualification cursor: %w", err)
+		}
+		return nil
+	})
+}
+
+func (s *Storage) scheduleQualificationInput(ctx context.Context, input entities.QualificationInput) error {
+	_, err := s.connection(ctx).ExecContext(ctx, `
+		INSERT INTO procurement_qualification (source, external_id, input_version, pipeline_version, retry_at)
+		VALUES ($1, $2, $3, $4, now())
+		ON CONFLICT (source, external_id) DO UPDATE SET
+			input_version = excluded.input_version, pipeline_version = excluded.pipeline_version,
+			retry_at = now(), attempts = 0, lease_token = NULL, lease_until = NULL, admission = NULL
+		WHERE procurement_qualification.input_version <> excluded.input_version
+		   OR procurement_qualification.pipeline_version <> excluded.pipeline_version
+	`, input.Key.Source, input.Key.ExternalID, input.Version, input.PipelineVersion)
+	if err != nil {
+		return fmt.Errorf("scheduling procurement qualification: %w", err)
+	}
+	return nil
+}
+
+func (s *Storage) ClaimQualification(ctx context.Context, version string) (*entities.QualificationInput, error) {
+	token := rand.Text()
+	var input *entities.QualificationInput
+	err := s.RunInTx(ctx, func(ctx context.Context) error {
+		input = nil
+		var row struct {
+			qualificationKey
+			InputVersion string    `db:"input_version"`
+			LeaseUntil   time.Time `db:"lease_until"`
+			Attempts     int       `db:"attempts"`
+		}
+		err := s.connection(ctx).GetContext(ctx, &row, `
+			WITH due AS (
+				SELECT source, external_id FROM procurement_qualification
+				WHERE pipeline_version = $1 AND retry_at <= now() AND attempts < 3
+				  AND (lease_until IS NULL OR lease_until <= now())
+				ORDER BY retry_at, source, external_id LIMIT 1
+			)
+			UPDATE procurement_qualification q SET
+				lease_token = $2, lease_until = now() + INTERVAL '4 minutes', attempts = q.attempts + 1
+			FROM due WHERE (q.source, q.external_id) = (due.source, due.external_id)
+			RETURNING q.source, q.external_id, q.input_version, q.lease_until, q.attempts
+		`, version, token)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("claiming procurement qualification: %w", err)
+		}
+		current, err := s.qualificationInput(ctx, row.domain(), version)
+		if err != nil {
+			return err
+		}
+		if current.Version != row.InputVersion {
+			return s.scheduleQualificationInput(ctx, current)
+		}
+		current.LeaseToken, current.LeaseUntil, current.Attempts = token, row.LeaseUntil, row.Attempts
+		input = &current
+		return nil
+	})
+	return input, err
+}
+
+func (s *Storage) SaveQualification(
+	ctx context.Context, input entities.QualificationInput, decisions []entities.QualificationAdmission, retryAt *time.Time,
+) error {
+	data, err := json.Marshal(decisions)
+	if err != nil {
+		return fmt.Errorf("encoding qualification admission: %w", err)
+	}
+	return s.RunInTx(ctx, func(ctx context.Context) error {
+		current, err := s.qualificationInput(ctx, input.Key, input.PipelineVersion)
+		if err != nil {
+			return err
+		}
+		if current.Version != input.Version || permitsExpired(current.Card.Deadline, decisions, time.Now()) {
+			return storage.ErrStaleQualification
+		}
+		result, err := s.connection(ctx).ExecContext(ctx, `
+			UPDATE procurement_qualification SET admission = $6::JSONB, retry_at = $7, lease_token = NULL, lease_until = NULL
+			WHERE (source, external_id) = ($1, $2) AND input_version = $3 AND pipeline_version = $4
+				AND lease_token = $5 AND lease_until > now()
+		`, input.Key.Source, input.Key.ExternalID, input.Version, input.PipelineVersion, input.LeaseToken,
+			string(data), retryAt)
+		if err != nil {
+			return fmt.Errorf("saving procurement qualification: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("checking qualification write: %w", err)
+		}
+		if changed != 1 {
+			return storage.ErrStaleQualification
+		}
+		return nil
+	})
+}
+
+func permitsExpired(deadline *time.Time, decisions []entities.QualificationAdmission, now time.Time) bool {
+	if deadline == nil || deadline.After(now) {
+		return false
+	}
+	for _, decision := range decisions {
+		if decision.Selection != entities.QualificationNone {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Storage) ReadQualification(
+	ctx context.Context, key entities.ProcurementKey, version string,
+) (entities.QualificationInput, []entities.QualificationAdmission, error) {
+	var current entities.QualificationInput
+	var decisions []entities.QualificationAdmission
+	err := s.RunInReadTx(ctx, func(ctx context.Context) error {
+		decisions = nil
+		var err error
+		current, err = s.qualificationInput(ctx, key, version)
+		if err != nil {
+			return err
+		}
+		if current.Card.Status == entities.ProcurementStatusOpen && current.Card.Deadline != nil &&
+			!current.Card.Deadline.After(time.Now()) {
+			return nil
+		}
+		var data []byte
+		err = s.connection(ctx).GetContext(ctx, &data, `
+			SELECT admission FROM procurement_qualification
+			WHERE (source, external_id) = ($1, $2) AND input_version = $3 AND pipeline_version = $4
+			  AND admission IS NOT NULL
+		`, key.Source, key.ExternalID, current.Version, version)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("reading procurement qualification: %w", err)
+		}
+		if err = json.Unmarshal(data, &decisions); err != nil {
+			return fmt.Errorf("decoding procurement qualification: %w", err)
+		}
+		return nil
+	})
+	return current, decisions, err
+}
+
+func (s *Storage) qualificationInput(
+	ctx context.Context, key entities.ProcurementKey, pipeline string,
+) (entities.QualificationInput, error) {
+	var row struct {
+		Status      entities.ProcurementStatus `db:"status"`
+		CardVersion string                     `db:"card_version"`
+		Card        []byte                     `db:"card"`
+	}
+	err := s.connection(ctx).GetContext(ctx, &row, `
+		SELECT p.status, coalesce(v.hash, '') AS card_version, coalesce(v.card, p.summary) AS card
+		FROM procurement p LEFT JOIN procurement_card_version v
+		  ON (v.source, v.external_id, v.hash) = (p.source, p.external_id, p.card_hash)
+		WHERE (p.source, p.external_id) = ($1, $2)
+	`, key.Source, key.ExternalID)
+	if err != nil {
+		return entities.QualificationInput{}, fmt.Errorf("reading qualification card: %w", err)
+	}
+	input := entities.QualificationInput{Key: key, CardVersion: row.CardVersion, PipelineVersion: pipeline}
+	if err = json.Unmarshal(row.Card, &input.Card); err != nil {
+		return input, fmt.Errorf("decoding qualification card: %w", err)
+	}
+	input.Card.Status, input.Card.Key = row.Status, key
+	if len(input.Card.Files) > 0 {
+		input.Documents, err = s.qualificationDocuments(ctx, input)
+		if err != nil {
+			return input, err
+		}
+	}
+	stable := input
+	stable.Card.Files = append([]entities.ProcurementFile(nil), input.Card.Files...)
+	for i := range stable.Card.Files {
+		stable.Card.Files[i].URL = unsignedURL(stable.Card.Files[i].URL)
+	}
+	stable.Documents = append([]entities.QualificationDocument(nil), input.Documents...)
+	for i := range stable.Documents {
+		stable.Documents[i].File.URL = unsignedURL(stable.Documents[i].File.URL)
+	}
+	payload, err := json.Marshal(stable)
+	if err != nil {
+		return input, fmt.Errorf("encoding qualification snapshot: %w", err)
+	}
+	input.Version = fingerprint(payload)
+	return input, nil
+}
+
+func (s *Storage) qualificationDocuments(
+	ctx context.Context, input entities.QualificationInput,
+) ([]entities.QualificationDocument, error) {
+	var rows []struct {
+		File   []byte `db:"file"`
+		Object []byte `db:"object"`
+		State  string `db:"state"`
+	}
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT f.file, coalesce(v.object, '{}'::JSONB) AS object,
+			CASE
+				WHEN w.file_key IS NOT NULL AND w.retry_at IS NOT NULL THEN 'pending'
+				WHEN w.file_key IS NOT NULL THEN 'unavailable'
+				WHEN v.hash IS NULL THEN 'missing'
+				ELSE 'ready'
+			END AS state
+		FROM procurement_file f
+		LEFT JOIN procurement_file_version v
+		  ON (v.source,v.external_id,v.file_key,v.hash) = (f.source,f.external_id,f.file_key,f.content_hash)
+		LEFT JOIN procurement_work w
+		  ON (w.source,w.external_id,w.stage,w.file_key) = (f.source,f.external_id,'attachment',f.file_key)
+		WHERE (f.source,f.external_id) = ($1,$2) AND f.active ORDER BY f.file_key
+	`, input.Key.Source, input.Key.ExternalID)
+	if err != nil {
+		return nil, fmt.Errorf("reading qualification attachments: %w", err)
+	}
+	byID := make(map[string]entities.QualificationDocument, len(rows))
+	for _, row := range rows {
+		doc := entities.QualificationDocument{State: row.State}
+		if err = json.Unmarshal(row.File, &doc.File); err != nil {
+			return nil, fmt.Errorf("decoding attachment metadata: %w", err)
+		}
+		if row.State == "ready" {
+			doc.Object = new(entities.ProcurementObject)
+			if err = json.Unmarshal(row.Object, doc.Object); err != nil {
+				return nil, fmt.Errorf("decoding attachment version: %w", err)
+			}
+		}
+		byID[qualificationFileID(doc.File)] = doc
+	}
+	docs := make([]entities.QualificationDocument, 0, len(input.Card.Files)+1)
+	for _, file := range input.Card.Files {
+		id := qualificationFileID(file)
+		doc, present := byID[id]
+		if !present {
+			doc = entities.QualificationDocument{File: file, State: "missing"}
+		}
+		delete(byID, id)
+		docs = append(docs, doc)
+	}
+	if len(byID) > 0 {
+		docs = append(docs, entities.QualificationDocument{State: "unexpected"})
+	}
+	return docs, nil
+}
+
+func qualificationFileID(file entities.ProcurementFile) string {
+	if file.ID != "" {
+		return file.LotID + "\x00" + file.ID
+	}
+	return file.LotID + "\x00" + unsignedURL(file.URL)
+}

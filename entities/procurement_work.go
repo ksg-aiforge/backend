@@ -5,8 +5,9 @@ import "time"
 type ProcurementStage string
 
 const (
-	ProcurementStageCard       ProcurementStage = "card"
-	ProcurementStageAttachment ProcurementStage = "attachment"
+	ProcurementStageCard          ProcurementStage = "card"
+	ProcurementStageAttachment    ProcurementStage = "attachment"
+	ProcurementStageQualification ProcurementStage = "qualification"
 )
 
 type ProcurementPoll struct {

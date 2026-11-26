@@ -27,6 +27,12 @@ metrics:
   idleTimeout: 30s
 
 procurement:
+  qualificationWorkers: 0
+  # qualification:
+  #   converterUrl: http://converter.example.invalid
+  #   documentOrigin: https://documents.example.invalid/ai-forge
+  #   openRouterTokenFile: /var/run/ai-forge/openrouter/token
+  # documentOrigin serves immutable sha256/<digest>.<ext> with HEAD and GET.
   discoveryInterval: 15m
   refreshInterval: 1h
   reconcileInterval: 24h

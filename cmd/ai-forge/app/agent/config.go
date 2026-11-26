@@ -59,10 +59,12 @@ type Schedule struct {
 type ProcurementConfig struct {
 	Schedule `yaml:",inline"`
 
-	Sources             []SourceConfig `yaml:"sources"`
-	AllowPartialSources bool           `yaml:"allowPartialSources"`
-	CardWorkers         int            `yaml:"cardWorkers"`
-	AttachmentWorkers   int            `yaml:"attachmentWorkers"`
+	Sources              []SourceConfig       `yaml:"sources"`
+	AllowPartialSources  bool                 `yaml:"allowPartialSources"`
+	CardWorkers          int                  `yaml:"cardWorkers"`
+	AttachmentWorkers    int                  `yaml:"attachmentWorkers"`
+	QualificationWorkers int                  `yaml:"qualificationWorkers"`
+	Qualification        *QualificationConfig `yaml:"qualification"`
 }
 
 type SourceConfig struct {

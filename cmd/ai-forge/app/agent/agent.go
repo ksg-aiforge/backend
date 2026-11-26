@@ -62,16 +62,22 @@ func run(ctx context.Context, config *Config, log *slog.Logger) error {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 
+	store := cockroachStorage.New(log, db)
 	services, err := procurementServices(
 		config.Procurement,
 		log,
-		cockroachStorage.New(log, db),
+		store,
 		s3Storage.New(client),
 		registry,
 	)
 	if err != nil {
 		return fmt.Errorf("assembling procurement services: %w", err)
 	}
+	qualification, err := qualificationServices(config.Procurement, log, store)
+	if err != nil {
+		return fmt.Errorf("assembling procurement qualification services: %w", err)
+	}
+	services = append(services, qualification...)
 	services = append(services,
 		health.NewServer(config.Health, log, db.DB),
 		metricserver.NewServer(config.Metrics, log, registry),
