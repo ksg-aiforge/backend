@@ -34,6 +34,9 @@ args:
   - 10m
   - --priority-vendors
   - astralinux,contentai,kripto-pro,cyberprotect,drweb,kaspersky,pro32,yandex,basealt,positive-technologies,redsoft,usergate
+  # Smoke run: remove these two lines for the full crawl.
+  - --seed-limit
+  - "50"
 
 podSecurityContext:
   fsGroup: 1000
