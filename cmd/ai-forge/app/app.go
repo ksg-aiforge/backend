@@ -4,6 +4,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/agent"
+	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/catalog"
 	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/initial"
 )
 
@@ -15,7 +16,7 @@ func NewCommand(version string) *cobra.Command {
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 	}
-	command.AddCommand(agent.NewCommand(version), initial.NewCommand(version))
+	command.AddCommand(agent.NewCommand(version), initial.NewCommand(version), catalog.NewCommand(version))
 
 	return command
 }

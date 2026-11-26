@@ -12,7 +12,6 @@
 /.vscode
 /.claude
 .worktrees/
-/docs
 
 /.omc
 .omc/

@@ -105,3 +105,86 @@ deploy_selectel:
         --set-string "image.tag=$DOCKER_TAG" \
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
+
+# The catalog release has no migration hook: deploy_selectel (agent init) applies the schema first, which is
+# why this job waits for it (no artifacts are needed from it).
+deploy_catalog:
+  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
+  stage: deploy
+  tags:
+    - selectel
+  needs:
+    - build_selectel
+    - job: config_selectel
+      artifacts: true
+    - job: deploy_selectel
+      artifacts: false
+  variables:
+    PROJECT_NAME: ai-forge-catalog
+    VALUES_FILE: .helm/values.ai-forge.catalog.yaml
+  resource_group: ai-forge-catalog
+  environment:
+    name: ai-forge-catalog
+  when: manual
+  allow_failure: true
+  script:
+    - |
+      set -eu
+      : "${PLATFORM_CONFIG_NAME:?Missing ConfigMap name from config_selectel}"
+      live_ref="$(git ls-remote --exit-code origin "refs/heads/$CI_DEFAULT_BRANCH" 2>/dev/null)" || {
+        echo "Cannot verify the current default-branch revision" >&2
+        exit 1
+      }
+      live_sha="$(printf '%s' "$live_ref" | cut -f1)"
+      if [ "$live_sha" != "$CI_COMMIT_SHA" ]; then
+        echo "This pipeline has been superseded by a newer default-branch revision" >&2
+        exit 1
+      fi
+      printf '%s' "$SCR_PASS" | helm registry login cr.selcloud.ru --username "$SCR_USER" --password-stdin
+      helm upgrade --install "$PROJECT_NAME" oci://cr.selcloud.ru/helm-chart/limits-chart \
+        --namespace "$NAMESPACE" \
+        --version "$CHART_VERSION_SELECTEL" \
+        --values "$VALUES_FILE" \
+        --atomic --timeout "$HELM_TIMEOUT" --history-max 3 \
+        --set-string "image.repository=$SCR_URL/limits-registry/$IMAGE_NAME" \
+        --set-string "image.tag=$DOCKER_TAG" \
+        --set-string "imagePullSecrets[0].name=craas-auth" \
+        --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
+
+catalog_status:
+  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
+  stage: deploy
+  tags:
+    - selectel
+  needs: []
+  when: manual
+  allow_failure: true
+  script:
+    - kubectl -n "$NAMESPACE" exec deploy/ai-forge-catalog -- ai-forge catalog status --config /opt/ai-forge/agent.yaml
+
+catalog_feed:
+  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
+  stage: deploy
+  tags:
+    - selectel
+  needs: []
+  when: manual
+  allow_failure: true
+  script:
+    # latest.xml is overwritten only when CATALOG_FEED_PUBLISH_LATEST=true is set for the run (production run).
+    - |
+      set -eu
+      publish=""
+      if [ "${CATALOG_FEED_PUBLISH_LATEST:-false}" = "true" ]; then publish="--publish-latest"; fi
+      kubectl -n "$NAMESPACE" exec deploy/ai-forge-catalog -- ai-forge catalog feed --config /opt/ai-forge/agent.yaml $publish
+
+catalog_logs:
+  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
+  stage: deploy
+  tags:
+    - selectel
+  needs: []
+  when: manual
+  allow_failure: true
+  script:
+    - kubectl -n "$NAMESPACE" logs deploy/ai-forge-catalog --tail=200
