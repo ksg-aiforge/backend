@@ -42,6 +42,12 @@ CREATE TABLE IF NOT EXISTS catalog_products (
 
 CREATE INDEX IF NOT EXISTS catalog_products_url_idx ON catalog_products (url);
 
+-- Procurement search reads live products by vendor and by category.
+CREATE INDEX IF NOT EXISTS catalog_products_vendor_idx ON catalog_products (vendor_slug) WHERE removed_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS catalog_products_category_idx ON catalog_products (category1, category2)
+    WHERE removed_at IS NULL;
+
 CREATE SEQUENCE IF NOT EXISTS catalog_category_id_seq;
 
 CREATE TABLE IF NOT EXISTS catalog_categories (
