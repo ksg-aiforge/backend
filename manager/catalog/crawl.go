@@ -12,8 +12,10 @@ import (
 
 const (
 	defaultWorkers      = 16
-	defaultBatch        = 4
-	defaultLease        = 2 * time.Minute
+	defaultBatch        = 2
+	defaultLease        = 5 * time.Minute
+	defaultPageTimeout  = 60 * time.Second
+	leaseReserve        = time.Minute
 	defaultIdleWait     = 30 * time.Second
 	defaultWindow       = 200
 	defaultFailureRatio = 0.5
@@ -33,10 +35,14 @@ type CrawlSettings struct {
 	Parse func(page []byte, pageURL string) (entities.CatalogProduct, error)
 	// Workers is the number of concurrent workers (16).
 	Workers int
-	// Batch is the number of work items a worker claims at once (4).
+	// Batch is the number of work items a worker claims at once (2).
 	Batch int
-	// Lease is how long a claimed item belongs to a worker (2 minutes).
+	// Lease is how long a claimed item belongs to a worker (5 minutes). It is raised to at least
+	// Batch*PageTimeout plus a minute, so that an item cannot expire while the worker is still on the batch.
 	Lease time.Duration
+	// PageTimeout is the longest one page request may take, the timeout of the HTTP client behind Fetcher
+	// (60 seconds). It only feeds the lease check.
+	PageTimeout time.Duration
 	// IdleWait is the pause of a worker that found no work or could not reach the store (30 seconds).
 	IdleWait time.Duration
 	// FailureWindow is the number of recent requests that are judged together (200).
@@ -60,7 +66,8 @@ func (s CrawlSettings) withDefaults() CrawlSettings {
 	s.Workers = positiveOr(s.Workers, defaultWorkers)
 	s.Batch = positiveOr(s.Batch, defaultBatch)
 	s.FailureWindow = positiveOr(s.FailureWindow, defaultWindow)
-	s.Lease = durationOr(s.Lease, defaultLease)
+	s.PageTimeout = durationOr(s.PageTimeout, defaultPageTimeout)
+	s.Lease = max(durationOr(s.Lease, defaultLease), time.Duration(s.Batch)*s.PageTimeout+leaseReserve)
 	s.IdleWait = durationOr(s.IdleWait, defaultIdleWait)
 	s.Pause = durationOr(s.Pause, defaultPause)
 	if s.MaxFailureRatio <= 0 {

@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	pageTimeout    = 35 * time.Second
+	pageTimeout    = 60 * time.Second
 	sitemapTimeout = 3 * time.Minute
 	metricsPeriod  = 30 * time.Second
 )
@@ -108,6 +108,7 @@ func run(ctx context.Context, config *config, options Options, spacing time.Dura
 
 		return crawler.Crawl(ctx, manager.CrawlSettings{
 			Fetcher:         fetcher,
+			PageTimeout:     pageTimeout,
 			Workers:         options.Workers,
 			MaxFailureRatio: options.MaxFailureRatio,
 			Pause:           options.FailurePause,
