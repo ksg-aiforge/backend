@@ -57,29 +57,20 @@ config_selectel:
   script:
     - |
       set -eu
-      agent_config="${AI_FORGE_AGENT_CONFIG_FILE:-${HELM_VALUES_FILE:-}}"
-      if [ ! -s "$agent_config" ]; then
-        echo "Set AI_FORGE_AGENT_CONFIG_FILE to a non-empty GitLab file variable" >&2
+      if [ ! -s "${HELM_VALUES_FILE:-}" ]; then
+        echo "Set HELM_VALUES_FILE to a non-empty GitLab file variable" >&2
         exit 1
       fi
-      config_digest="$(sha256sum "$agent_config")"
+      config_digest="$(sha256sum "$HELM_VALUES_FILE")"
       config_digest="${config_digest%% *}"
       config_name="ai-forge-agent-config-$(printf '%s' "$config_digest" | cut -c1-24)"
-      umask 077
-      manifest="$(mktemp)"
-      trap 'rm -f -- "$manifest"' EXIT
-      if ! kubectl --namespace "$NAMESPACE" \
-        create secret generic "$config_name" --from-file="agent.yaml=$agent_config" \
-        --dry-run=client -o yaml > "$manifest" 2>/dev/null; then
-        echo "Cannot prepare the agent configuration Secret" >&2
-        exit 1
-      fi
-      printf '\nimmutable: true\n' >> "$manifest"
-      if ! kubectl --namespace "$NAMESPACE" \
-        apply --server-side --field-manager=ai-forge-config -f "$manifest" >/dev/null 2>&1; then
-        echo "Cannot publish the agent configuration Secret" >&2
-        exit 1
-      fi
+      kubectl --namespace "$NAMESPACE" \
+        create configmap "$config_name" --from-file="agent.yaml=$HELM_VALUES_FILE" \
+        --dry-run=client -o yaml > configmap.yaml
+      printf '\nimmutable: true\n' >> configmap.yaml
+      kubectl --namespace "$NAMESPACE" \
+        apply -f configmap.yaml
+      rm -f configmap.yaml
       printf 'PLATFORM_CONFIG_NAME=%s\n' "$config_name" > config.env
   artifacts:
     reports:
@@ -101,7 +92,7 @@ deploy_selectel:
   script:
     - |
       set -eu
-      : "${PLATFORM_CONFIG_NAME:?Missing Secret name from config_selectel}"
+      : "${PLATFORM_CONFIG_NAME:?Missing ConfigMap name from config_selectel}"
       live_ref="$(git ls-remote --exit-code origin "refs/heads/$CI_DEFAULT_BRANCH" 2>/dev/null)" || {
         echo "Cannot verify the current default-branch revision" >&2
         exit 1
@@ -120,7 +111,7 @@ deploy_selectel:
         --set-string "image.repository=$SCR_URL/limits-registry/$IMAGE_NAME" \
         --set-string "image.tag=$DOCKER_TAG" \
         --set-string "imagePullSecrets[0].name=craas-auth" \
-        --set-string "volumes[0].secret.secretName=$PLATFORM_CONFIG_NAME"
+        --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
 
 # The agent deployment applies migrations before any catalog command opens the database.
 .catalog_job:

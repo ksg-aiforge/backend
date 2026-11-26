@@ -46,7 +46,7 @@ render_job() (
   shift 4
   local repository digest
   [[ ${CI_COMMIT_SHA:-} =~ ^[0-9a-f]{40}$ && ${CI_PIPELINE_ID:-} =~ ^[0-9]+$ ]] || die 'Missing pipeline identity'
-  [[ ${PLATFORM_CONFIG_NAME:-} =~ ^ai-forge-agent-config-[0-9a-f]{24}$ ]] || die 'Missing versioned configuration Secret'
+  [[ ${PLATFORM_CONFIG_NAME:-} =~ ^ai-forge-agent-config-[0-9a-f]{24}$ ]] || die 'Missing versioned ConfigMap artifact'
   [[ -s catalog-image-repository.txt && -s catalog-image.json ]] || die 'Missing image build artifacts'
   repository=$(<catalog-image-repository.txt)
   digest=$(jq -er '."containerimage.digest" | strings' catalog-image.json)

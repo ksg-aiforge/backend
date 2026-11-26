@@ -28,8 +28,8 @@ podSecurityContext:
 
 volumes:
   - name: config
-    secret:
-      secretName: ai-forge-agent-config
+    configMap:
+      name: ai-forge-agent-config
       items:
         - key: agent.yaml
           path: agent.yaml

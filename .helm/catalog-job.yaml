@@ -47,8 +47,8 @@ spec:
               readOnly: true
       volumes:
         - name: config
-          secret:
-            secretName: ${PLATFORM_CONFIG_NAME}
+          configMap:
+            name: ${PLATFORM_CONFIG_NAME}
             items:
               - key: agent.yaml
                 path: agent.yaml
