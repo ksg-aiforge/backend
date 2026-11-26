@@ -134,13 +134,28 @@ func (s *Seeder) productFiles(ctx context.Context) ([]string, error) {
 func (s *Seeder) seedFile(ctx context.Context, filePath, name string) (int, bool, error) {
 	var urls []entities.CatalogSeedURL
 
+	foreign := 0
+	baseHost := hostOf(s.settings.BaseURL)
+
 	err := s.stream(ctx, s.settings.BaseURL+"/"+strings.TrimPrefix(filePath, "/"), func(location string) bool {
+		// Only the configured site is crawled: an address on another host is skipped.
+		if !strings.EqualFold(hostOf(location), baseHost) {
+			foreign++
+
+			return true
+		}
+
 		urls = append(urls, entities.CatalogSeedURL{URL: location, Priority: s.priorityOf(location)})
 
 		return s.settings.SeedLimit <= 0 || len(urls) < s.settings.SeedLimit
 	})
 	if err != nil {
 		return 0, false, err
+	}
+
+	if foreign > 0 {
+		s.settings.Logger.WarnContext(ctx, "catalog sitemap addresses on another host skipped",
+			slog.String("file", name), slog.Int("skipped", foreign), slog.String("base_host", baseHost))
 	}
 
 	// A trial run (SeedLimit) marks the file under its own key, so that the full run does not skip the file.
@@ -166,6 +181,16 @@ func (s *Seeder) priorityOf(location string) int {
 	}
 
 	return seedLowPriority
+}
+
+// hostOf returns the host (with the port) of an address, or "" when it cannot be parsed.
+func hostOf(address string) string {
+	parsed, err := url.Parse(strings.TrimSpace(address))
+	if err != nil {
+		return ""
+	}
+
+	return parsed.Host
 }
 
 // locationPath returns the path of a sitemap address; the host is ignored so that files are always read

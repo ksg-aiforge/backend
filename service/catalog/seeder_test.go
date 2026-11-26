@@ -55,6 +55,7 @@ func newSitemapServer(t *testing.T) (*httptest.Server, *[]string) {
 	var (
 		mu       sync.Mutex
 		requests []string
+		base     string // The test server address, set once the server is up.
 	)
 	mux := http.NewServeMux()
 	serve := func(path, body string) {
@@ -62,7 +63,7 @@ func newSitemapServer(t *testing.T) (*httptest.Server, *[]string) {
 			mu.Lock()
 			requests = append(requests, path)
 			mu.Unlock()
-			_, _ = w.Write([]byte(body))
+			_, _ = w.Write([]byte(strings.ReplaceAll(body, "https://store.softline.ru", base)))
 		})
 	}
 
@@ -82,6 +83,7 @@ func newSitemapServer(t *testing.T) (*httptest.Server, *[]string) {
 	serve("/sitemap/categories.xml", urlset("https://store.softline.ru/category/"))
 
 	server := httptest.NewServer(mux)
+	base = server.URL
 	t.Cleanup(server.Close)
 
 	return server, &requests
@@ -121,12 +123,12 @@ func TestSeederQueuesProductFilesWithPriorities(t *testing.T) {
 	}
 
 	want := map[string]int{
-		"https://store.softline.ru/kaspersky/kis-1/": 0,
-		"https://store.softline.ru/zoho/zp-2/":       1,
-		"https://store.softline.ru/Astralinux/al-3/": 0,
-		"https://store.softline.ru/misc/m-4/":        1,
-		"https://store.softline.ru/kaspersky/kes-5/": 0,
-		"https://store.softline.ru/canon/c-6/&x":     1,
+		server.URL + "/kaspersky/kis-1/": 0,
+		server.URL + "/zoho/zp-2/":       1,
+		server.URL + "/Astralinux/al-3/": 0,
+		server.URL + "/misc/m-4/":        1,
+		server.URL + "/kaspersky/kes-5/": 0,
+		server.URL + "/canon/c-6/&x":     1,
 	}
 	got := map[string]int{}
 	for _, urls := range store.files {
@@ -226,4 +228,35 @@ func (f failPath) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 
 	return f.base.RoundTrip(r)
+}
+
+func TestSeederSkipsAddressesOnOtherHosts(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/https-sitemap.xml", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<sitemapindex><sitemap><loc>/sitemap/softwareProducts-1.xml</loc></sitemap></sitemapindex>`))
+	})
+
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	mux.HandleFunc("/sitemap/softwareProducts-1.xml", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(urlset(
+			server.URL+"/kaspersky/ok-1/", "https://evil.example.com/kaspersky/bad-2/", server.URL+"/zoho/ok-3/",
+		)))
+	})
+
+	store := &seedStore{}
+
+	report, err := runSeeder(t, server, store, catalog.SeederSettings{SeedLimit: 2})
+	if err != nil || report.Inserted != 2 {
+		t.Fatalf("foreign hosts must be skipped and not count to the limit: %+v, %v", report, err)
+	}
+
+	for _, urls := range store.files {
+		for _, u := range urls {
+			if !strings.HasPrefix(u.URL, server.URL) {
+				t.Errorf("queued a foreign address %s", u.URL)
+			}
+		}
+	}
 }
