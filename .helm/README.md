@@ -12,7 +12,7 @@
    `VALUES_FILE` в пайплайне указывает на Helm values из репозитория.
 2. Задания используют подключение Kubernetes раннера `selectel`,
    а реестр настраивается переменными `SCR_URL`, `SCR_USER` и `SCR_PASS`.
-   Образ публикуется в `$SCR_URL/limits-registry/$CI_PROJECT_NAME` и скачивается
+   Образ публикуется в `$SCR_URL/limits-registry/ai-forge-backend` и скачивается
    с помощью `craas-auth` в namespace `ai-forge`. Для CockroachDB используются
    готовые `ai-forge-cockroachdb-client` и `cockroachdb-node-secret`.
    Job и агент монтируют ConfigMap и проекции CockroachDB.

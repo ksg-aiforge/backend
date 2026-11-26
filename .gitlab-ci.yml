@@ -10,6 +10,7 @@ workflow:
 variables:
   NAMESPACE: ai-forge
   PROJECT_NAME: ai-forge-agent
+  IMAGE_NAME: ai-forge-backend
   CHART_VERSION_SELECTEL: "0.1.7"
   HELM_TIMEOUT: 5m
   DOCKER_TAG: $CI_COMMIT_SHORT_SHA
@@ -22,7 +23,7 @@ build_selectel:
     entrypoint: [""]
   stage: build
   variables:
-    DESTINATION: '$SCR_URL/limits-registry/$CI_PROJECT_NAME:$DOCKER_TAG'
+    DESTINATION: '$SCR_URL/limits-registry/$IMAGE_NAME:$DOCKER_TAG'
   tags:
     - selectel
   script:
@@ -100,7 +101,7 @@ deploy_selectel:
         --version "$CHART_VERSION_SELECTEL" \
         --values "$VALUES_FILE" \
         --atomic --timeout "$HELM_TIMEOUT" --history-max 3 \
-        --set-string "image.repository=$SCR_URL/limits-registry/$CI_PROJECT_NAME" \
+        --set-string "image.repository=$SCR_URL/limits-registry/$IMAGE_NAME" \
         --set-string "image.tag=$DOCKER_TAG" \
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
