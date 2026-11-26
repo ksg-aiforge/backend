@@ -64,9 +64,9 @@ func Parse(page []byte, pageURL string) (entities.CatalogProduct, error) {
 		return entities.CatalogProduct{}, ErrNotProduct
 	}
 
-	data, ok := findProductJSON(page)
-	if !ok {
-		return entities.CatalogProduct{}, fmt.Errorf("product data not found on %s", pageURL)
+	data, err := findProductJSON(page, urlID)
+	if err != nil {
+		return entities.CatalogProduct{}, fmt.Errorf("reading product data on %s: %w", pageURL, err)
 	}
 
 	price, err := parsePrice(data.Price)
@@ -138,19 +138,39 @@ func findHeading(root *html.Node) *html.Node {
 	return nil
 }
 
-// findProductJSON decodes the flat `"product": {...}` object of the page state; other objects named
-// "product" (without an id) are skipped.
-func findProductJSON(page []byte) (productJSON, bool) {
+// ErrProductDataAmbiguous means the page holds several product objects and none of them is the card of the
+// address, so taking any of them could store another product's data under this card.
+var ErrProductDataAmbiguous = errors.New("several product objects, none matches the page address")
+
+// findProductJSON decodes the flat `"product": {...}` objects of the page state (other objects named "product"
+// without an id are skipped) and picks the one whose id is the id from the address. A lone object is taken
+// as it is; several objects without a match are an error.
+func findProductJSON(page []byte, urlID int64) (productJSON, error) {
+	var found []productJSON
+
 	for _, loc := range productKeyPattern.FindAllIndex(page, -1) {
 		var data productJSON
 
 		decoder := json.NewDecoder(bytes.NewReader(page[loc[1]-1:]))
-		if decoder.Decode(&data) == nil && data.ID != 0 {
-			return data, true
+		if decoder.Decode(&data) != nil || data.ID == 0 {
+			continue
 		}
+
+		if urlID != 0 && data.ID == urlID {
+			return data, nil
+		}
+
+		found = append(found, data)
 	}
 
-	return productJSON{}, false
+	switch len(found) {
+	case 0:
+		return productJSON{}, errors.New("product data not found")
+	case 1:
+		return found[0], nil
+	default:
+		return productJSON{}, ErrProductDataAmbiguous
+	}
 }
 
 func findEcommerce(page []byte) ecommerceJSON {

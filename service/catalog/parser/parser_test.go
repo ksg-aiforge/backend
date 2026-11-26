@@ -230,3 +230,48 @@ func gotParams(params []entities.CatalogParam) []expectedParam {
 
 	return result
 }
+
+func syntheticPage(products ...string) []byte {
+	var out strings.Builder
+
+	out.WriteString(`<html><body><h1 class="b-product-head__name">Card</h1><script>`)
+
+	for _, product := range products {
+		out.WriteString(`window.state = {"product": ` + product + `};`)
+	}
+
+	out.WriteString(`</script></body></html>`)
+
+	return []byte(out.String())
+}
+
+func TestParsePicksProductBlockMatchingTheAddress(t *testing.T) {
+	t.Parallel()
+
+	const (
+		pageURL     = "https://store.softline.ru/zoho/card-200"
+		recommended = `{"id": 100, "minQuantity": 1, "price": "1.00"}`
+		wanted      = `{"id": 200, "minQuantity": 1, "price": "2.00"}`
+	)
+
+	got, err := parser.Parse(syntheticPage(recommended, wanted), pageURL)
+	if err != nil || got.ProductID != 200 || got.Price == nil || *got.Price != "2.00" {
+		t.Fatalf("the second block must win: %+v, %v", got, err)
+	}
+
+	got, err = parser.Parse(syntheticPage(wanted), pageURL)
+	if err != nil || got.ProductID != 200 {
+		t.Fatalf("a lone block is taken: %+v, %v", got, err)
+	}
+
+	// A lone block with another id keeps the old behaviour (the log reports the difference).
+	got, err = parser.Parse(syntheticPage(recommended), pageURL)
+	if err != nil || got.ProductID != 100 {
+		t.Fatalf("a lone block is taken as it is: %+v, %v", got, err)
+	}
+
+	_, err = parser.Parse(syntheticPage(recommended, `{"id": 300, "price": "3.00"}`), pageURL)
+	if !errors.Is(err, parser.ErrProductDataAmbiguous) {
+		t.Fatalf("several blocks without a match must not be guessed: %v", err)
+	}
+}
