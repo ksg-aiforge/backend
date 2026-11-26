@@ -55,6 +55,9 @@ store.softline.ru. Для (1) нужен весь каталог (имена, в
 
 ## Архитектура
 
+> Выпуск каталога через Helm Deployment описывает первоначальную реализацию.
+> Актуальные запуск и сопровождение описаны в [инструкции для Kubernetes Job](../../../.helm/README.md#ручной-импорт-каталога-softline).
+
 Слои и имена файлов повторяют существующие (`entities/catalog*.go`, `storage/catalog.go`, `storage/cockroach/catalog*.go`, `manager/catalog/`, `service/catalog/`,
 `cmd/ai-forge/app/catalog/`, миграции `000005_catalog_*`; номер перед пушем сверить с `origin/main`).
 

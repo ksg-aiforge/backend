@@ -30,13 +30,12 @@ const forbiddenAttempts = 4
 var slugProductID = regexp.MustCompile(`-(\d+)$`)
 
 // process handles one claimed card and reports whether the request counts towards the failure window.
-func (c *crawler) process(ctx context.Context, claim entities.CatalogClaim) bool {
+func (c *crawler) process(ctx context.Context, claim entities.CatalogClaim) (bool, error) {
 	page, err := c.settings.Fetcher.Fetch(ctx, claim.URL)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, ctxErr
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return false
-		}
-
 		return c.handleFetchError(ctx, claim, err)
 	}
 
@@ -48,9 +47,7 @@ func (c *crawler) process(ctx context.Context, claim entities.CatalogClaim) bool
 		}
 		c.settings.Logger.WarnContext(ctx, "catalog page not parsed",
 			slog.String("url", claim.URL), slog.String("reason", reason), slog.Any("error", err))
-		c.fail(ctx, claim, entities.CatalogFailure{Reason: reason})
-
-		return false
+		return false, c.fail(ctx, claim, entities.CatalogFailure{Reason: reason})
 	}
 
 	if id, ok := urlProductID(claim.URL); ok && id != product.ProductID {
@@ -66,19 +63,18 @@ func (c *crawler) process(ctx context.Context, claim entities.CatalogClaim) bool
 			if ctx.Err() == nil {
 				c.settings.Logger.WarnContext(ctx, "storing raw catalog page", slog.String("url", claim.URL),
 					slog.Any("error", rawErr))
-				c.fail(ctx, claim, c.retry(claim, "storage_error", 0))
+
+				return false, c.fail(ctx, claim, c.retry(claim, "storage_error", 0))
 			}
 
-			return false
+			return false, nil
 		}
 		product.RawKey = raw.Key
 	}
 
 	product.FetchedAt = c.settings.Now().UTC()
 	product.RemovedAt = nil
-	c.complete(ctx, claim, product)
-
-	return false
+	return false, c.complete(ctx, claim, product)
 }
 
 func (c *crawler) storeRaw(ctx context.Context, page []byte) (entities.ProcurementObject, error) {
@@ -99,29 +95,24 @@ func (c *crawler) storeRaw(ctx context.Context, page []byte) (entities.Procureme
 	return object, nil
 }
 
-func (c *crawler) handleFetchError(ctx context.Context, claim entities.CatalogClaim, cause error) bool {
+func (c *crawler) handleFetchError(ctx context.Context, claim entities.CatalogClaim, cause error) (bool, error) {
 	var httpErr *source.HTTPError
 	if errors.As(cause, &httpErr) && (httpErr.Status == http.StatusNotFound || httpErr.Status == http.StatusGone) {
-		c.remove(ctx, claim)
-
-		return false
+		return false, c.remove(ctx, claim)
 	}
 
 	var redirect *catalogsvc.RedirectError
 	if errors.As(cause, &redirect) {
 		c.settings.Logger.InfoContext(ctx, "catalog page redirected to another page",
 			slog.String("url", claim.URL), slog.String("final_url", redirect.FinalURL))
-		c.fail(ctx, claim, entities.CatalogFailure{Reason: "redirected"})
 
-		return false
+		return false, c.fail(ctx, claim, entities.CatalogFailure{Reason: "redirected"})
 	}
 
 	failure, counts := c.classify(claim, cause)
 	c.settings.Logger.DebugContext(ctx, "catalog page not fetched",
 		slog.String("url", claim.URL), slog.String("reason", failure.Reason), slog.Any("error", cause))
-	c.fail(ctx, claim, failure)
-
-	return counts
+	return counts, c.fail(ctx, claim, failure)
 }
 
 // classify chooses the retry policy for a failed download, following manager/procurement/card.go: an
@@ -175,37 +166,39 @@ func backoff(attempt int) time.Duration {
 }
 
 // remove marks a card that the site no longer serves; its product id is the number at the end of the address.
-func (c *crawler) remove(ctx context.Context, claim entities.CatalogClaim) {
+func (c *crawler) remove(ctx context.Context, claim entities.CatalogClaim) error {
 	id, ok := urlProductID(claim.URL)
 	if !ok {
-		c.fail(ctx, claim, entities.CatalogFailure{Reason: "bad_url"})
-
-		return
+		return c.fail(ctx, claim, entities.CatalogFailure{Reason: "bad_url"})
 	}
 
 	now := c.settings.Now().UTC()
 	product := entities.CatalogProduct{
 		ProductID: id, URL: claim.URL, ParserVersion: parser.Version, FetchedAt: now, RemovedAt: &now,
 	}
-	c.complete(ctx, claim, product)
+	return c.complete(ctx, claim, product)
 }
 
-func (c *crawler) complete(ctx context.Context, claim entities.CatalogClaim, product entities.CatalogProduct) {
-	err := c.store.Complete(ctx, claim, product)
-	c.logStoreError(ctx, claim, "completing catalog work", err)
+func (c *crawler) complete(ctx context.Context, claim entities.CatalogClaim, product entities.CatalogProduct) error {
+	return c.storeError(ctx, "completing catalog work", claim.URL, c.store.Complete(ctx, claim, product))
 }
 
-func (c *crawler) fail(ctx context.Context, claim entities.CatalogClaim, failure entities.CatalogFailure) {
-	err := c.store.Fail(ctx, claim, failure)
-	c.logStoreError(ctx, claim, "recording catalog failure", err)
+func (c *crawler) fail(ctx context.Context, claim entities.CatalogClaim, failure entities.CatalogFailure) error {
+	return c.storeError(ctx, "recording catalog failure", claim.URL, c.store.Fail(ctx, claim, failure))
 }
 
-func (c *crawler) logStoreError(ctx context.Context, claim entities.CatalogClaim, message string, err error) {
-	if err == nil || errors.Is(err, storage.ErrStaleLease) || ctx.Err() != nil {
-		return
+func (c *crawler) storeError(ctx context.Context, operation, url string, err error) error {
+	if err == nil || errors.Is(err, storage.ErrStaleLease) {
+		return nil
+	}
+	if c.stopOnDrain != nil {
+		return fmt.Errorf("%s: %w", operation, err)
+	}
+	if ctx.Err() == nil {
+		c.settings.Logger.WarnContext(ctx, operation, slog.String("url", url), slog.Any("error", err))
 	}
 
-	c.settings.Logger.WarnContext(ctx, message, slog.String("url", claim.URL), slog.Any("error", err))
+	return nil
 }
 
 func urlProductID(pageURL string) (int64, bool) {

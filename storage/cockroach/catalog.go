@@ -149,6 +149,17 @@ func (s *Storage) Claim(ctx context.Context, limit int, lease time.Duration) ([]
 	return claims, nil
 }
 
+func (s *Storage) HasPending(ctx context.Context) (bool, error) {
+	var pending bool
+	err := s.connection(ctx).GetContext(ctx, &pending,
+		"SELECT EXISTS (SELECT 1 FROM catalog_work WHERE retry_at IS NOT NULL)")
+	if err != nil {
+		return false, fmt.Errorf("checking pending catalog work: %w", err)
+	}
+
+	return pending, nil
+}
+
 func (s *Storage) Fail(ctx context.Context, claim entities.CatalogClaim, failure entities.CatalogFailure) error {
 	result, err := s.connection(ctx).ExecContext(ctx, `
 		UPDATE catalog_work SET lease_token = NULL, lease_until = NULL, retry_at = $3, last_error = $4

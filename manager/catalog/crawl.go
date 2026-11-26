@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -102,15 +103,27 @@ func durationOr(value, fallback time.Duration) time.Duration {
 type crawler struct {
 	*Manager
 
-	settings CrawlSettings
-	window   *failureWindow
-	gate     *gate
+	settings    CrawlSettings
+	window      *failureWindow
+	gate        *gate
+	stopOnDrain context.CancelFunc
 }
 
 // Crawl downloads, parses and stores the queued cards until ctx ends; it returns nil then. Cards that fail
 // are retried or given up on according to the failure policy, and when too many requests fail the crawler
 // pauses inside the process instead of returning.
 func (m *Manager) Crawl(ctx context.Context, settings CrawlSettings) error {
+	return m.crawl(ctx, settings, false)
+}
+
+// CrawlOnce finishes after all nonterminal queue entries have been processed.
+func (m *Manager) CrawlOnce(ctx context.Context, settings CrawlSettings) error {
+	return m.crawl(ctx, settings, true)
+}
+
+func (m *Manager) crawl(ctx context.Context, settings CrawlSettings, once bool) error {
+	workerCtx, stop := context.WithCancel(ctx)
+	defer stop()
 	settings = settings.withDefaults()
 	c := &crawler{
 		Manager:  m,
@@ -118,30 +131,36 @@ func (m *Manager) Crawl(ctx context.Context, settings CrawlSettings) error {
 		window:   newFailureWindow(settings.FailureWindow),
 		gate:     &gate{now: time.Now},
 	}
+	if once {
+		c.stopOnDrain = stop
+	}
 
+	var firstErr error
+	var failed sync.Once
 	var wg sync.WaitGroup
 	for range settings.Workers {
-		wg.Go(func() { c.work(ctx) })
+		wg.Go(func() {
+			if err := c.work(workerCtx); err != nil && !errors.Is(err, workerCtx.Err()) {
+				failed.Do(func() {
+					firstErr = err
+					stop()
+				})
+			}
+		})
 	}
 	wg.Wait()
+	if once && firstErr == nil {
+		return ctx.Err()
+	}
 
-	return nil
+	return firstErr
 }
 
-func (c *crawler) work(ctx context.Context) {
-	for c.gate.wait(ctx) {
-		claims, err := c.store.Claim(ctx, c.settings.Batch, c.settings.Lease)
-		if err != nil {
-			if ctx.Err() == nil {
-				c.settings.Logger.WarnContext(ctx, "claiming catalog work", slog.Any("error", err))
-			}
-		}
+func (c *crawler) work(ctx context.Context) error {
+	for {
+		claims, err := c.waitForClaims(ctx)
 		if err != nil || len(claims) == 0 {
-			if !sleep(ctx, c.settings.IdleWait) {
-				return
-			}
-
-			continue
+			return err
 		}
 
 		for _, claim := range claims {
@@ -150,9 +169,51 @@ func (c *crawler) work(ctx context.Context) {
 				break
 			}
 
-			c.observe(ctx, c.process(ctx, claim))
+			failure, processErr := c.process(ctx, claim)
+			if processErr != nil {
+				return processErr
+			}
+			c.observe(ctx, failure)
 		}
 	}
+}
+
+func (c *crawler) waitForClaims(ctx context.Context) ([]entities.CatalogClaim, error) {
+	for c.gate.wait(ctx) {
+		claims, err := c.store.Claim(ctx, c.settings.Batch, c.settings.Lease)
+		if err != nil {
+			if claimErr := c.storeError(ctx, "claiming catalog work", "", err); claimErr != nil {
+				return nil, claimErr
+			}
+		} else {
+			if len(claims) > 0 {
+				return claims, nil
+			}
+			if done, drainErr := c.checkDrain(ctx); done || drainErr != nil {
+				return nil, drainErr
+			}
+		}
+		if !sleep(ctx, c.settings.IdleWait) {
+			break
+		}
+	}
+
+	return nil, nil
+}
+
+func (c *crawler) checkDrain(ctx context.Context) (bool, error) {
+	if c.stopOnDrain == nil {
+		return false, nil
+	}
+	pending, err := c.store.HasPending(ctx)
+	if err != nil {
+		return false, c.storeError(ctx, "checking catalog drain", "", err)
+	}
+	if !pending {
+		c.stopOnDrain()
+	}
+
+	return !pending, nil
 }
 
 // observe feeds the failure window and starts the pause when it trips.

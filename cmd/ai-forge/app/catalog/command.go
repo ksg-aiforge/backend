@@ -32,8 +32,7 @@ const (
 	metricsPeriod  = 30 * time.Second
 )
 
-// NewCommand builds `ai-forge catalog` and its `status` and `feed` subcommands. The config and debug flags are
-// shared by all three; the crawl parameters belong to the service itself.
+// NewCommand builds the catalog commands with shared config and debug flags.
 func NewCommand(version string) *cobra.Command {
 	flags := agent.NewFlags()
 	options := newOptions()
@@ -59,7 +58,7 @@ func NewCommand(version string) *cobra.Command {
 	}
 	flags.Register(command.PersistentFlags())
 	options.register(command.Flags())
-	command.AddCommand(newStatusCommand(&flags), newFeedCommand(&flags))
+	command.AddCommand(newImportCommand(&flags, version), newStatusCommand(&flags), newFeedCommand(&flags))
 
 	return command
 }
@@ -135,18 +134,8 @@ func run(ctx context.Context, config *config, options Options, spacing time.Dura
 	metrics := newMetrics(registry)
 
 	crawler := manager.New(store, s3Storage.New(client))
-	fetcher := catalogsvc.NewFetcher(
-		source.NewPublicClientWithConns(pageTimeout, spacing, options.Workers), options.UserAgent,
-	)
-	sitemapClient := source.NewPublicClientWithConns(sitemapTimeout, 0, 1)
-	seeder := catalogsvc.NewSeeder(sitemapClient, store, catalogsvc.SeederSettings{
-		BaseURL:         options.BaseURL,
-		UserAgent:       options.UserAgent,
-		PriorityVendors: options.vendors(),
-		SeedLimit:       options.SeedLimit,
-		Force:           options.Reseed,
-		Logger:          log,
-	})
+	settings := options.crawlSettings(spacing, log)
+	seeder := newSeeder(store, options, log)
 
 	// Seeding and crawling share one service: the group stops everything when any service returns, and Crawl
 	// only returns once the context ends, including while it is paused after a burst of failures.
@@ -161,15 +150,7 @@ func run(ctx context.Context, config *config, options Options, spacing time.Dura
 			return errSeedDone
 		}
 
-		return crawler.Crawl(ctx, manager.CrawlSettings{
-			Fetcher:         fetcher,
-			PageTimeout:     pageTimeout,
-			Workers:         options.Workers,
-			MaxFailureRatio: options.MaxFailureRatio,
-			Pause:           options.FailurePause,
-			SkipRaw:         !options.StoreRaw,
-			Logger:          log,
-		})
+		return crawler.Crawl(ctx, settings)
 	})
 
 	services := []runtime.Service{
@@ -192,4 +173,29 @@ func run(ctx context.Context, config *config, options Options, spacing time.Dura
 	}
 
 	return nil
+}
+
+func newSeeder(store catalogsvc.SeedStore, options Options, log *slog.Logger) *catalogsvc.Seeder {
+	client := source.NewPublicClientWithConns(sitemapTimeout, 0, 1)
+	return catalogsvc.NewSeeder(client, store, catalogsvc.SeederSettings{
+		BaseURL:         options.BaseURL,
+		UserAgent:       options.UserAgent,
+		PriorityVendors: options.vendors(),
+		SeedLimit:       options.SeedLimit,
+		Force:           options.Reseed,
+		Logger:          log,
+	})
+}
+
+func (o *Options) crawlSettings(spacing time.Duration, log *slog.Logger) manager.CrawlSettings {
+	client := source.NewPublicClientWithConns(pageTimeout, spacing, o.Workers)
+	return manager.CrawlSettings{
+		Fetcher:         catalogsvc.NewFetcher(client, o.UserAgent),
+		PageTimeout:     pageTimeout,
+		Workers:         o.Workers,
+		MaxFailureRatio: o.MaxFailureRatio,
+		Pause:           o.FailurePause,
+		SkipRaw:         !o.StoreRaw,
+		Logger:          log,
+	}
 }

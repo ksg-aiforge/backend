@@ -17,6 +17,8 @@ type Catalog interface {
 	// restart can tell which sitemap files need no download.
 	SeededFiles(ctx context.Context) (map[string]struct{}, error)
 	Claim(ctx context.Context, limit int, lease time.Duration) ([]entities.CatalogClaim, error)
+	// HasPending includes leased and delayed work. Final refusals do not keep the queue open.
+	HasPending(ctx context.Context) (bool, error)
 	// Complete stores the product and removes the work item; ErrStaleLease means the lease was lost.
 	Complete(ctx context.Context, claim entities.CatalogClaim, product entities.CatalogProduct) error
 	Fail(ctx context.Context, claim entities.CatalogClaim, failure entities.CatalogFailure) error
