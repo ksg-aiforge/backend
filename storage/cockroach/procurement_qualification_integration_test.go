@@ -83,7 +83,7 @@ func TestQualificationInvalidatedWhileCardRefreshes(t *testing.T) {
 			Key: key, Number: "1", Status: entities.ProcurementStatusOpen,
 		},
 	}
-	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary))
+	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary, time.Time{}))
 	t.Cleanup(func() {
 		_, _ = db.db.ExecContext(context.Background(), "DELETE FROM procurement WHERE source=$1 AND external_id=$2",
 			key.Source, key.ExternalID)
@@ -123,7 +123,7 @@ func TestQualificationInvalidatedWhileCardRefreshes(t *testing.T) {
 	require.Nil(t, unchecked)
 
 	card.Title = "Изменённая закупка"
-	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary))
+	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary, time.Time{}))
 	pending, admissions, err := db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
 	require.Empty(t, admissions)
