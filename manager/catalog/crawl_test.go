@@ -448,7 +448,8 @@ func TestCrawlPausesWhenTooManyRequestsFail(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 
-			return len(times) >= 40
+			// The fake store never expires claims left behind by a paused worker.
+			return len(times) >= 20
 		})
 
 	if !strings.Contains(h.log.String(), "crawler paused") {
