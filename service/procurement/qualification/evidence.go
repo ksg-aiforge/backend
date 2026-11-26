@@ -28,6 +28,7 @@ type EvidenceFragment struct {
 	Version string `json:"version,omitempty"`
 	LotID   string `json:"lot_id,omitempty"`
 	Text    string `json:"text"`
+	FileID  string `json:"-"`
 
 	ambiguousLot  bool
 	startsMidLine bool
@@ -35,8 +36,9 @@ type EvidenceFragment struct {
 }
 
 type EvidenceSet struct {
-	Fragments []EvidenceFragment `json:"fragments"`
-	Complete  bool               `json:"complete"`
+	Fragments []EvidenceFragment               `json:"fragments"`
+	Complete  bool                             `json:"complete"`
+	Issue     entities.QualificationReasonCode `json:"-"`
 }
 
 func BuildEvidence(input entities.QualificationInput, texts []DocumentText) EvidenceSet {
@@ -61,14 +63,18 @@ func BuildEvidence(input entities.QualificationInput, texts []DocumentText) Evid
 	}
 	for _, doc := range texts {
 		if doc.File.Object == nil || doc.Limited || strings.TrimSpace(doc.Text) == "" {
-			builder.result.Complete = false
+			builder.incomplete(entities.QualificationIncompleteSource)
 		}
 		if doc.File.Object != nil {
+			from := len(builder.result.Fragments)
 			builder.add(doc.File.File.Name, doc.File.Object.SHA256, doc.File.File.LotID, doc.Text)
+			for i := from; i < len(builder.result.Fragments); i++ {
+				builder.result.Fragments[i].FileID = doc.File.File.ID
+			}
 		}
 	}
 	if len(texts) != len(input.Documents) {
-		builder.result.Complete = false
+		builder.incomplete(entities.QualificationIncompleteSource)
 	}
 	return builder.result
 }
@@ -82,7 +88,7 @@ func (b *evidenceBuilder) add(source, version, lot, text string) {
 	text = strings.TrimSpace(strings.ToValidUTF8(text, " "))
 	ambiguousLot := lot == "" && namedLot.MatchString(text)
 	if ambiguousLot {
-		b.result.Complete = false
+		b.incomplete(entities.QualificationIncompleteSource)
 	}
 	startsMidLine := false
 	for len(text) > 0 {
@@ -91,7 +97,7 @@ func (b *evidenceBuilder) add(source, version, lot, text string) {
 			size--
 		}
 		if size == 0 {
-			b.result.Complete = false
+			b.incomplete(entities.QualificationTruncatedEvidence)
 			return
 		}
 		if size < len(text) {
@@ -109,6 +115,13 @@ func (b *evidenceBuilder) add(source, version, lot, text string) {
 		startsMidLine = endsMidLine
 		b.budget -= size
 		text = strings.TrimSpace(text[size:])
+	}
+}
+
+func (b *evidenceBuilder) incomplete(reason entities.QualificationReasonCode) {
+	b.result.Complete = false
+	if b.result.Issue == "" || reason == entities.QualificationTruncatedEvidence {
+		b.result.Issue = reason
 	}
 }
 

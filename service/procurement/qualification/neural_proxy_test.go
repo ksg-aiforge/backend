@@ -316,3 +316,14 @@ func validChatResponse() *proxyv1.ChatResponse {
 func testNeuralSettings() NeuralSettings {
 	return NeuralSettings{Provider: openRouterProvider, Model: testModel, Reasoning: reasoningLow, MaxTokens: 2800}
 }
+
+func TestNeuralProxyNormalizesRPCDeadline(t *testing.T) {
+	client := testChatClient(t, func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+		return nil, status.Error(codes.DeadlineExceeded, "upstream deadline")
+	})
+	model, err := NewNeuralProxy(client, testKey, testNeuralSettings())
+	require.NoError(t, err)
+	_, _, err = model.Assess(t.Context(), ModelRequest{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, t.Context().Err())
+}

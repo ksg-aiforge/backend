@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -97,7 +98,7 @@ func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings Ne
 	if err != nil {
 		return nil, err
 	}
-	identity := fmt.Sprintf("rules-v3\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
+	identity := fmt.Sprintf("rules-v4\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
 		documentSourceVersion, settings.Provider, model, effort, settings.MaxTokens, prompt, findingsSchema)
 	version := fingerprintNeuralSettings(identity)
 
@@ -215,7 +216,11 @@ func (c *NeuralProxy) assess(ctx context.Context, input ModelRequest) ([]ModelFi
 		if ctx.Err() != nil {
 			return nil, usage, ctx.Err()
 		}
-		return nil, usage, fmt.Errorf("calling qualification chat through NeuralProxy: %s", status.Code(err))
+		code := status.Code(err)
+		if code == codes.DeadlineExceeded {
+			return nil, usage, context.DeadlineExceeded
+		}
+		return nil, usage, fmt.Errorf("calling qualification chat through NeuralProxy: %s", code)
 	}
 	if response.GetModel() != c.model {
 		return nil, usage, errors.New("NeuralProxy returned a different qualification model")

@@ -51,6 +51,7 @@ func ApplyFindings(
 
 	facts.EvidenceComplete = evidence.Complete
 	checkDocumentRules(&facts, evidence, findings)
+	checkPublishedRuleConflicts(&facts, evidence)
 	byCode := make(map[string][]ModelFinding, len(findings))
 	for _, finding := range findings {
 		byCode[finding.Code] = append(byCode[finding.Code], finding)
@@ -65,25 +66,36 @@ func ApplyFindings(
 }
 
 func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, index int, finding ModelFinding) {
-	if index == nmcIndex || finding.LotID != facts.LotID || (index == softwareIndex && facts.MixedSubject) {
-		return
-	}
-	proofs := verifiedCitations(finding, evidence)
-	if len(proofs) == 0 || contradictingEvidence(index, finding, evidence) {
-		return
-	}
 	if finding.Verdict != entities.QualificationYes && finding.Verdict != entities.QualificationNo {
 		return
 	}
 	if finding.Verdict == entities.QualificationYes && !evidence.Complete {
 		return
 	}
-	note := findingNote(index, finding, proofs)
-	if note == "" {
+	check := &facts.Conditions[index]
+	if index == nmcIndex || finding.LotID != facts.LotID || (index == softwareIndex && facts.MixedSubject) {
+		markUnverifiedFinding(check)
 		return
 	}
-	facts.Conditions[index] = entities.QualificationCheck{
-		Code: facts.Conditions[index].Code, Verdict: finding.Verdict, Note: note, Evidence: proofs,
+	proofs := verifiedCitations(finding, evidence)
+	if len(proofs) == 0 || contradictingEvidence(index, finding, evidence) {
+		markUnverifiedFinding(check)
+		return
+	}
+	note := findingNote(index, finding, proofs)
+	if note == "" {
+		markUnverifiedFinding(check)
+		return
+	}
+	*check = entities.QualificationCheck{
+		Code: check.Code, Verdict: finding.Verdict, Note: note, Evidence: proofs,
+	}
+}
+
+func markUnverifiedFinding(check *entities.QualificationCheck) {
+	if check.ReasonCode == "" || check.ReasonCode == entities.QualificationMissingEvidence {
+		check.ReasonCode = entities.QualificationUnverifiedFinding
+		check.Note += " Основание ответа модели не прошло проверку."
 	}
 }
 
@@ -104,7 +116,8 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 				continue
 			}
 			result = append(result, entities.QualificationEvidence{
-				Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID, Quote: quote,
+				Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID,
+				FileID: fragment.FileID, Quote: quote,
 			})
 			matched = true
 			break
@@ -222,14 +235,15 @@ func submissionNote(verdict entities.QualificationVerdict, proofs []entities.Qua
 	if verdict == entities.QualificationNo && extra {
 		return "В требованиях к подаче указаны дополнительные документы или обеспечение заявки."
 	}
-	if verdict == entities.QualificationYes && !extra && anyProof(proofs, func(text string) bool {
-		return asserted(text, "для участия достаточно коммерческого предложения") ||
-			asserted(text, "при подаче требуется только коммерческое предложение")
-	}) {
-
+	if verdict == entities.QualificationYes && !extra && anyProof(proofs, sufficientOffer) {
 		return "Документ подтверждает, что для подачи достаточно КП."
 	}
 	return ""
+}
+
+func sufficientOffer(text string) bool {
+	return asserted(text, "для участия достаточно коммерческого предложения") ||
+		asserted(text, "при подаче требуется только коммерческое предложение")
 }
 
 func smbNote(verdict entities.QualificationVerdict, proofs []entities.QualificationEvidence) string {

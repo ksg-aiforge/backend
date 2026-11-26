@@ -43,7 +43,7 @@ func checkDocumentRules(facts *entities.QualificationFacts, set EvidenceSet, fin
 		}
 	}
 	var nmc documentNMC
-	var extra *entities.QualificationEvidence
+	var submission submissionDocuments
 	for _, fragment := range set.Fragments {
 		if !applicableFragment(fragment, facts.LotID) {
 			continue
@@ -55,34 +55,89 @@ func checkDocumentRules(facts *entities.QualificationFacts, set EvidenceSet, fin
 				Source:  fragment.Source,
 				Version: fragment.Version,
 				LotID:   fragment.LotID,
+				FileID:  fragment.FileID,
 				Quote:   strings.TrimSpace(line),
 			}
 			nmc.observe(text, proof, priceCitations)
-			if extra == nil {
-				if quote := additionalDocumentQuote(lines[i:], text); quote != "" {
-					proof.Quote = quote
-					extra = &proof
-				}
-			}
+			submission.observe(lines[i:], text, proof)
 		}
 	}
 	nmc.apply(facts, set.Complete)
-	applyAdditionalDocument(&facts.Conditions[submissionIndex], extra)
+	submission.apply(&facts.Conditions[submissionIndex])
 }
 
-func applyAdditionalDocument(submission *entities.QualificationCheck, extra *entities.QualificationEvidence) {
-	if extra == nil || submission.Conflict || submission.Verdict == entities.QualificationNo {
+type submissionDocuments struct {
+	extra     *entities.QualificationEvidence
+	onlyOffer *entities.QualificationEvidence
+}
+
+func (s *submissionDocuments) observe(lines []string, text string, proof entities.QualificationEvidence) {
+	if s.onlyOffer == nil && sufficientOffer(text) {
+		citation := proof
+		s.onlyOffer = &citation
+	}
+	if s.extra == nil {
+		if quote := additionalDocumentQuote(lines, text); quote != "" {
+			proof.Quote = quote
+			s.extra = &proof
+		}
+	}
+}
+
+func (s *submissionDocuments) apply(check *entities.QualificationCheck) {
+	if check.Conflict {
 		return
 	}
-	if submission.Verdict == entities.QualificationYes {
-		submission.Verdict, submission.Conflict = entities.QualificationUnknown, true
-		submission.Note = "Карточка и приложение расходятся в требованиях к составу заявки."
-		submission.Evidence = append(slices.Clone(submission.Evidence), *extra)
+	const conflictNote = "Сведения о составе заявки расходятся."
+	switch {
+	case s.extra != nil && s.onlyOffer != nil:
+		markEvidenceConflict(check, conflictNote, *s.onlyOffer, *s.extra)
+	case s.onlyOffer != nil && check.Verdict == entities.QualificationNo:
+		markEvidenceConflict(check, conflictNote, *s.onlyOffer)
+	case s.extra != nil && check.Verdict == entities.QualificationYes:
+		markEvidenceConflict(check, conflictNote, *s.extra)
+	case s.extra != nil && check.Verdict == entities.QualificationUnknown:
+		check.Verdict, check.ReasonCode = entities.QualificationNo, ""
+		check.Note = "Документ требует приложить дополнительные документы при подаче заявки."
+		check.Evidence = []entities.QualificationEvidence{*s.extra}
+	}
+}
+
+func checkPublishedRuleConflicts(facts *entities.QualificationFacts, set EvidenceSet) {
+	check := &facts.Conditions[smbIndex]
+	if check.Verdict == entities.QualificationUnknown {
 		return
 	}
-	submission.Verdict = entities.QualificationNo
-	submission.Note = "Документ требует приложить дополнительные документы при подаче заявки."
-	submission.Evidence = []entities.QualificationEvidence{*extra}
+	for _, fragment := range set.Fragments {
+		if !applicableFragment(fragment, facts.LotID) {
+			continue
+		}
+		for _, line := range fragment.intactLines() {
+			text := strings.TrimRight(normalized(line), ".")
+			if !explicitSMBStatement(text) || !smbEvidenceConflicts(check.Verdict, text) {
+				continue
+			}
+			proof := entities.QualificationEvidence{
+				Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID,
+				FileID: fragment.FileID, Quote: strings.TrimSpace(line),
+			}
+			markEvidenceConflict(check, "Сведения об ограничении по МСП расходятся.", proof)
+			return
+		}
+	}
+}
+
+func explicitSMBStatement(text string) bool {
+	switch strings.TrimSuffix(text, " (мсп)") {
+	case "участие открыто для всех поставщиков", "ограничение по мсп не установлено",
+		"только для субъектов мсп", "закупка только для субъектов мсп", "участие только для субъектов мсп",
+		"только для субъектов малого и среднего предпринимательства",
+		"закупка только для субъектов малого и среднего предпринимательства",
+		"участие только для субъектов малого и среднего предпринимательства":
+		return true
+	default:
+		return false
+	}
 }
 
 func (fragment EvidenceFragment) intactLines() []string {
@@ -192,11 +247,13 @@ func (n *documentNMC) apply(facts *entities.QualificationFacts, complete bool) {
 		verdict := CheckAmount(n.value, "RUB")
 		if complete || verdict == entities.QualificationNo {
 			check.Verdict, check.Note = verdict, priceNote(verdict, n.value)
+			check.ReasonCode = ""
 			check.Evidence = []entities.QualificationEvidence{*n.published}
 		}
 	case n.unpublished != nil && complete:
 		facts.PriceAbsent = true
-		check.Note = "В документах прямо указано отсутствие НМЦ."
+		check.ReasonCode = entities.QualificationPriceAbsent
+		check.Note = unpublishedDocumentPriceNote
 		check.Evidence = []entities.QualificationEvidence{*n.unpublished}
 	}
 }
@@ -213,8 +270,9 @@ func (n *documentNMC) applyPossiblePrice(
 	case n.published != nil && !equalAmount(n.value, n.possibleValue):
 		unsetConflictingNMC(facts, *n.published, *n.possible)
 	case check.Verdict == entities.QualificationYes:
-		check.Verdict = entities.QualificationUnknown
+		check.Verdict, check.ReasonCode = entities.QualificationUnknown, entities.QualificationMissingEvidence
 		check.Note = "НМЦ требует проверки по полному условию в документе."
+		check.Evidence = append(slices.Clone(check.Evidence), *n.possible)
 	}
 }
 
@@ -232,11 +290,17 @@ func matchesKnownNMC(check entities.QualificationCheck, value string) bool {
 }
 
 func unsetConflictingNMC(facts *entities.QualificationFacts, proofs ...entities.QualificationEvidence) {
-	check := &facts.Conditions[nmcIndex]
-	check.Verdict, check.Conflict = entities.QualificationUnknown, true
-	check.Note = "Опубликованные сведения о НМЦ расходятся."
-	check.Evidence = append(slices.Clone(check.Evidence), proofs...)
+	markEvidenceConflict(&facts.Conditions[nmcIndex], "Опубликованные сведения о НМЦ расходятся.", proofs...)
 	facts.PriceAbsent = false
+}
+
+func markEvidenceConflict(
+	check *entities.QualificationCheck, note string, proofs ...entities.QualificationEvidence,
+) {
+
+	check.Verdict, check.Conflict = entities.QualificationUnknown, true
+	check.ReasonCode, check.Note = entities.QualificationConflictingEvidence, note
+	check.Evidence = append(slices.Clone(check.Evidence), proofs...)
 }
 
 func submissionListHeading(text string) bool {

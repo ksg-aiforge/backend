@@ -4,6 +4,7 @@ import (
 	"math/big"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -93,7 +94,7 @@ func priceCheck(card entities.ProcurementCard) (entities.QualificationCheck, boo
 			result := check(entities.QualificationNMC, entities.QualificationUnknown,
 				"Опубликованные сведения о НМЦ расходятся.", initialField, *initial)
 			result.Evidence = append(result.Evidence, entities.QualificationEvidence{Source: field, Quote: value})
-			result.Conflict = true
+			result.Conflict, result.ReasonCode = true, entities.QualificationConflictingEvidence
 			return result, false
 		}
 		if verdict := CheckAmount(*initial, card.Currency); verdict != entities.QualificationUnknown {
@@ -106,8 +107,10 @@ func priceCheck(card entities.ProcurementCard) (entities.QualificationCheck, boo
 	if field != "" {
 		switch normalized(value) {
 		case "без нмц", "не указана", "не указано", "не установлена":
-			return check(entities.QualificationNMC, entities.QualificationUnknown,
-				"Площадка прямо указывает, что НМЦ отсутствует.", field, value), true
+			result := check(entities.QualificationNMC, entities.QualificationUnknown,
+				unpublishedCardPriceNote, field, value)
+			result.ReasonCode = entities.QualificationPriceAbsent
+			return result, true
 		default:
 			verdict := CheckAmount(value, card.Currency)
 			if verdict != entities.QualificationUnknown {
@@ -204,7 +207,11 @@ func smbCheck(card entities.ProcurementCard) entities.QualificationCheck {
 	if summary != nil && details != nil && *summary != *details {
 		result := check(entities.QualificationSMB, entities.QualificationUnknown,
 			"Отметки об ограничении МСП в списке и карточке расходятся.", "", "")
-		result.Conflict = true
+		result.Conflict, result.ReasonCode = true, entities.QualificationConflictingEvidence
+		result.Evidence = []entities.QualificationEvidence{
+			{Source: "card.smallBusinessesOnly", Quote: strconv.FormatBool(*summary)},
+			{Source: "card.smallFirms", Quote: strconv.FormatBool(*details)},
+		}
 		return result
 	}
 	field := "card.smallFirms"
@@ -225,6 +232,9 @@ func smbCheck(card entities.ProcurementCard) entities.QualificationCheck {
 
 func check(code string, verdict entities.QualificationVerdict, note, field, quote string) entities.QualificationCheck {
 	result := entities.QualificationCheck{Code: code, Verdict: verdict, Note: note}
+	if verdict == entities.QualificationUnknown {
+		result.ReasonCode = entities.QualificationMissingEvidence
+	}
 	if field != "" {
 		result.Evidence = []entities.QualificationEvidence{{Source: field, Quote: quote}}
 	}

@@ -55,7 +55,34 @@ func TestQualificationLeaseAndStaleResult(t *testing.T) {
 	require.Equal(t, key, input.Key)
 
 	saved := []entities.QualificationAdmission{
-		{State: entities.QualificationAdmitted, Selection: entities.QualificationFull},
+		{LotID: "lot-1", State: entities.QualificationAdmitted, Selection: entities.QualificationFull},
+		{
+			LotID: "lot-2", State: entities.QualificationReview, Selection: entities.QualificationNone,
+			EvaluationState: entities.QualificationEvaluationCurrent,
+			Reason:          "Опубликованные сведения о НМЦ расходятся.",
+			Conditions: []entities.QualificationCheck{
+				{
+					Code: entities.QualificationSoftware, Verdict: entities.QualificationYes,
+					Note: "В извещении указана лицензия.",
+				},
+				{
+					Code: entities.QualificationNMC, Verdict: entities.QualificationUnknown,
+					ReasonCode: entities.QualificationConflictingEvidence,
+					Note:       "Опубликованные сведения о НМЦ расходятся.",
+					Evidence: []entities.QualificationEvidence{
+						{
+							Source:  "notice.docx",
+							FileID:  "file-2",
+							Version: "version-2",
+							LotID:   "lot-2",
+							Quote:   "НМЦ: 900 000 руб.",
+						},
+					},
+				},
+				{Code: entities.QualificationSubmission, Verdict: entities.QualificationYes, Note: "Достаточно КП."},
+				{Code: entities.QualificationSMB, Verdict: entities.QualificationYes, Note: "Участие открыто."},
+			},
+		},
 	}
 	require.NoError(t, db.SaveQualification(ctx, *input, saved, nil))
 	_, current, err := db.ReadQualification(ctx, key, version)

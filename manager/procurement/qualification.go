@@ -12,6 +12,8 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
+const qualificationDocumentReady = "ready"
+
 type DocumentExtractor interface {
 	Extract(context.Context, entities.QualificationDocument) (qualification.DocumentText, error)
 }
@@ -84,19 +86,27 @@ func (m *QualificationManager) qualifyUnit(
 	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
 ) (entities.QualificationAdmission, bool) {
 
-	facts := qualification.CheckCard(unit.Card, time.Now())
+	facts := qualificationCardFacts(unit)
 	initial := qualification.Decide(facts)
-	if unit.CardVersion == "" || unit.Card.Status != entities.ProcurementStatusOpen || facts.StatusConflict ||
-		initial.State == entities.QualificationExcluded ||
-		(initial.State == entities.QualificationAdmitted && len(unit.Documents) == 0) {
+	if unit.CardVersion == "" {
+		return pendingQualification(unit, initial), false
+	}
+	if unit.Card.Status != entities.ProcurementStatusOpen || facts.StatusConflict ||
+		(len(unit.Documents) == 0 && initial.State != entities.QualificationReview) {
 
-		return withPendingCard(unit, initial), false
+		describeUnknown(&facts, entities.QualificationNotEvaluated, " Разбор остальных источников не выполнялся.")
+		return qualification.Decide(facts), false
 	}
 	docs, ok := m.extractDocuments(ctx, unit, texts)
 	evidence := qualification.BuildEvidence(unit, docs)
 	modelOK := m.assessEvidence(ctx, &facts, evidence)
 	if !evidence.Complete {
-		appendUnresolvedNote(&facts, " Часть источников недоступна или прочитана не полностью.")
+		if evidence.Issue == entities.QualificationTruncatedEvidence {
+			describeUnknown(&facts, evidence.Issue, " Часть текста не вошла в объём проверки.")
+		} else {
+			describeUnknown(&facts, entities.QualificationIncompleteSource,
+				" Часть источников недоступна или прочитана не полностью.")
+		}
 	}
 	result := qualification.Decide(facts)
 	if !evidence.Complete && result.State == entities.QualificationAdmitted {
@@ -112,6 +122,11 @@ func (m *QualificationManager) assessEvidence(
 
 	*facts = qualification.ApplyFindings(*facts, evidence, nil)
 	if qualification.Decide(*facts).State == entities.QualificationExcluded {
+		describeUnknown(
+			facts,
+			entities.QualificationNotEvaluated,
+			" Дополнительная проверка пропущена после подтверждённого отказа.",
+		)
 		return true
 	}
 	var criteria []string
@@ -131,19 +146,32 @@ func (m *QualificationManager) assessEvidence(
 	})
 	m.logUsage(ctx, "qualification model usage", time.Since(start), usage)
 	if err != nil {
-		appendUnresolvedNote(facts, " Модель не смогла проверить условие.")
+		describeUnknown(facts, entities.QualificationModelError, " Модель не смогла проверить условие.")
 		return false
 	}
 	*facts = qualification.ApplyFindings(*facts, evidence, findings)
 	return true
 }
 
-func appendUnresolvedNote(facts *entities.QualificationFacts, note string) {
-	for i, check := range facts.Conditions {
-		if check.Verdict == entities.QualificationUnknown {
-			facts.Conditions[i].Note += note
+func describeUnknown(facts *entities.QualificationFacts, reason entities.QualificationReasonCode, note string) {
+	for i := range facts.Conditions {
+		check := &facts.Conditions[i]
+		if check.Verdict == entities.QualificationUnknown && check.ReasonCode == entities.QualificationMissingEvidence {
+			check.ReasonCode = reason
+			check.Note += note
 		}
 	}
+}
+
+func qualificationCardFacts(input entities.QualificationInput) entities.QualificationFacts {
+	facts := qualification.CheckCard(input.Card, time.Now())
+	for _, check := range facts.Conditions {
+		for i := range check.Evidence {
+			check.Evidence[i].Version = input.CardVersion
+			check.Evidence[i].LotID = facts.LotID
+		}
+	}
+	return facts
 }
 
 func (m *QualificationManager) extractDocuments(
@@ -153,7 +181,7 @@ func (m *QualificationManager) extractDocuments(
 	texts := make([]qualification.DocumentText, 0, len(input.Documents))
 	ok := true
 	for _, file := range input.Documents {
-		if file.State != "ready" || file.Object == nil {
+		if file.State != qualificationDocumentReady || file.Object == nil {
 			texts = append(texts, qualification.DocumentText{File: file, Limited: true})
 			continue
 		}
@@ -207,32 +235,52 @@ func (m *QualificationManager) GetQualification(
 ) ([]entities.QualificationAdmission, error) {
 
 	input, saved, err := m.store.ReadQualification(ctx, key, m.version)
-	if err != nil || len(saved) > 0 {
-		return saved, err
+	if err != nil {
+		return nil, err
+	}
+	if len(saved) != 0 {
+		results := make([]entities.QualificationAdmission, len(saved))
+		for i, result := range saved {
+			restored := qualification.CompleteAdmission(result)
+			if input.CardVersion == "" || restored.EvaluationState == entities.QualificationEvaluationPending {
+				restored = pendingQualification(input, restored)
+			} else if restored.EvaluationState == "" {
+				restored.EvaluationState = entities.QualificationEvaluationCurrent
+			}
+			results[i] = restored
+		}
+		return results, nil
 	}
 	units := qualificationInputs(input)
 	results := make([]entities.QualificationAdmission, 0, len(units))
 	for _, unit := range units {
-		result := qualification.Decide(qualification.CheckCard(unit.Card, time.Now()))
-		if result.State == entities.QualificationAdmitted {
-			result.State, result.Selection = entities.QualificationReview, entities.QualificationNone
-			result.Reason = "Текущая версия закупки ещё не проверена."
-		}
-		results = append(results, withPendingCard(unit, result))
+		results = append(results, pendingQualification(unit, qualification.Decide(qualificationCardFacts(unit))))
 	}
 	return results, nil
 }
 
-func withPendingCard(
-	input entities.QualificationInput,
-	result entities.QualificationAdmission,
+func pendingQualification(
+	input entities.QualificationInput, result entities.QualificationAdmission,
 ) entities.QualificationAdmission {
 
-	if input.CardVersion == "" && input.Card.Status == entities.ProcurementStatusOpen &&
-		result.State != entities.QualificationExcluded {
-
-		result.State, result.Selection = entities.QualificationReview, entities.QualificationNone
-		result.Reason = "Полная карточка закупки ещё не загружена. " + result.Reason
+	if input.Card.Status == entities.ProcurementStatusClosed {
+		result.State, result.Selection = entities.QualificationExcluded, entities.QualificationNone
+		result.EvaluationState = entities.QualificationEvaluationCurrent
+		result.Reason = "Приём предложений закрыт."
+		return result
+	}
+	result.EvaluationState = entities.QualificationEvaluationPending
+	result.State, result.Selection = entities.QualificationReview, entities.QualificationNone
+	result.Reason = "Текущая версия закупки ещё не проверена."
+	if input.CardVersion == "" {
+		result.Reason = "Полная карточка закупки ещё не загружена."
+	}
+	for i := range result.Conditions {
+		check := &result.Conditions[i]
+		if check.Verdict == entities.QualificationUnknown && check.ReasonCode == entities.QualificationMissingEvidence {
+			check.ReasonCode = entities.QualificationPendingCard
+			check.Note += " " + result.Reason
+		}
 	}
 	return result
 }

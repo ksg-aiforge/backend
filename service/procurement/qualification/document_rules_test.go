@@ -145,3 +145,31 @@ func TestEvidenceDoesNotTreatSplitPriceAsCompleteAmount(t *testing.T) {
 	got := ApplyFindings(CheckCard(entities.ProcurementCard{}, time.Time{}), builder.result, nil)
 	require.Equal(t, entities.QualificationUnknown, got.Conditions[nmcIndex].Verdict)
 }
+
+func TestConflictingSubmissionDocumentsKeepBothEvidenceSources(t *testing.T) {
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: "notice.pdf", Text: "Для участия достаточно коммерческого предложения."},
+		{ID: "e2", Source: "requirements.docx", Text: "Заявка должна содержать декларацию."},
+	}}
+	facts := ApplyFindings(CheckCard(entities.ProcurementCard{}, time.Time{}), set, nil)
+	submission := facts.Conditions[submissionIndex]
+	require.Equal(t, entities.QualificationUnknown, submission.Verdict)
+	require.Equal(t, entities.QualificationConflictingEvidence, submission.ReasonCode)
+	require.Len(t, submission.Evidence, 2)
+}
+
+func TestHistoricalPreliminaryRequiresDocumentedAbsence(t *testing.T) {
+	admission := entities.QualificationAdmission{
+		State: entities.QualificationReview, Selection: entities.QualificationPreliminary,
+		Conditions: []entities.QualificationCheck{
+			{Code: entities.QualificationSoftware, Verdict: entities.QualificationYes, Note: "Лицензия."},
+			{Code: entities.QualificationNMC, Verdict: entities.QualificationUnknown, Note: "НМЦ не подтверждена."},
+			{Code: entities.QualificationSubmission, Verdict: entities.QualificationYes, Note: "Достаточно КП."},
+			{Code: entities.QualificationSMB, Verdict: entities.QualificationYes, Note: "Участие открыто."},
+		},
+	}
+	require.Equal(t, entities.QualificationNone, CompleteAdmission(admission).Selection)
+	admission.Conditions[nmcIndex].Note = unpublishedCardPriceNote
+	admission.Conditions[nmcIndex].Evidence = []entities.QualificationEvidence{{Source: "НМЦ", Quote: "Не указана"}}
+	require.Equal(t, entities.QualificationPreliminary, CompleteAdmission(admission).Selection)
+}

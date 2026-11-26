@@ -2,13 +2,16 @@ package procurement
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
+	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
 type qualificationDocumentExtractor func(context.Context, entities.QualificationDocument) (qualification.DocumentText, error)
@@ -25,7 +28,7 @@ func TestQualificationReadsDocumentsBeforeAdmitting(t *testing.T) {
 	smbOnly := false
 	doc := entities.QualificationDocument{
 		File:   entities.ProcurementFile{Name: "notice.docx"},
-		State:  "ready",
+		State:  qualificationDocumentReady,
 		Object: &entities.ProcurementObject{SHA256: "test"},
 	}
 	input := entities.QualificationInput{
@@ -66,4 +69,187 @@ func TestQualificationReadsDocumentsBeforeAdmitting(t *testing.T) {
 			require.Equal(t, tc.want, result.State)
 		})
 	}
+}
+
+type qualificationReadStore struct {
+	storage.ProcurementQualification
+
+	input entities.QualificationInput
+	saved []entities.QualificationAdmission
+}
+
+func (s qualificationReadStore) ReadQualification(
+	context.Context, entities.ProcurementKey, string,
+) (entities.QualificationInput, []entities.QualificationAdmission, error) {
+
+	return s.input, s.saved, nil
+}
+
+func TestQualificationChecksContradictionsBeforeExcluding(t *testing.T) {
+	for _, tc := range []struct {
+		name, price, text string
+		onlySMB           bool
+		index             int
+	}{
+		{"NMC", "1200000", "НМЦ: 900 000 руб.", false, 1},
+		{"SMB", "900000", "Участие открыто для всех поставщиков.", true, 3},
+		{"opposite SMB", "900000", "Участие только для субъектов малого и среднего предпринимательства.", false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := entities.QualificationInput{
+				CardVersion: "card-v1",
+				Card: entities.ProcurementCard{
+					ProcurementSummary: entities.ProcurementSummary{
+						Title: "Поставка программного обеспечения", Status: entities.ProcurementStatusOpen,
+						InitialPrice: &tc.price,
+					},
+					Currency: "RUB", SmallFirms: &tc.onlySMB,
+					Properties: map[string]string{"Состав заявки": "Только коммерческое предложение"},
+				},
+				Documents: []entities.QualificationDocument{
+					{File: entities.ProcurementFile{ID: "document-1", Name: "notice.txt"},
+						State: qualificationDocumentReady, Object: &entities.ProcurementObject{SHA256: "doc-v1"}},
+				},
+			}
+			extractor := qualificationDocumentExtractor(func(
+				_ context.Context, file entities.QualificationDocument,
+			) (qualification.DocumentText, error) {
+
+				return qualification.DocumentText{File: file, Text: tc.text}, nil
+			})
+			m := NewQualificationManager(nil, extractor, nil, "test", slog.New(slog.DiscardHandler))
+			result, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
+			require.False(t, retry)
+			require.Equal(t, entities.QualificationReview, result.State)
+			require.Equal(t, entities.QualificationUnknown, result.Conditions[tc.index].Verdict)
+			require.Len(t, result.Conditions[tc.index].Evidence, 2)
+			check := result.Conditions[tc.index]
+			require.Equal(t, entities.QualificationConflictingEvidence, check.ReasonCode)
+			require.Equal(t, "card-v1", check.Evidence[0].Version)
+			require.Equal(t, "document-1", check.Evidence[1].FileID)
+			require.Equal(t, "doc-v1", check.Evidence[1].Version)
+		})
+	}
+}
+
+func TestUnprocessedCardStaysOnReview(t *testing.T) {
+	for _, version := range []string{"", "card-v2"} {
+		price := "1200000"
+		input := entities.QualificationInput{
+			CardVersion: version,
+			Card: entities.ProcurementCard{
+				ProcurementSummary: entities.ProcurementSummary{
+					Status: entities.ProcurementStatusOpen, InitialPrice: &price,
+				},
+				Currency: "RUB",
+			},
+		}
+		store := qualificationReadStore{input: input}
+		m := NewQualificationManager(store, nil, nil, "test", slog.New(slog.DiscardHandler))
+		got, err := m.GetQualification(t.Context(), input.Key)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, entities.QualificationReview, got[0].State)
+		require.Equal(t, entities.QualificationNone, got[0].Selection)
+		require.Equal(t, entities.QualificationEvaluationPending, got[0].EvaluationState)
+	}
+}
+
+func TestQualificationReadsHistoricalPartialMatrix(t *testing.T) {
+	store := qualificationReadStore{saved: []entities.QualificationAdmission{
+		{State: entities.QualificationAdmitted, Selection: entities.QualificationFull,
+			Conditions: []entities.QualificationCheck{
+				{
+					Code:    entities.QualificationSoftware,
+					Verdict: entities.QualificationYes,
+					Note:    "Подтверждена лицензия.",
+				},
+			}},
+	}}
+	m := NewQualificationManager(store, nil, nil, "test", slog.New(slog.DiscardHandler))
+	got, err := m.GetQualification(t.Context(), entities.ProcurementKey{})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Len(t, got[0].Conditions, 4)
+	require.Equal(t, entities.QualificationReview, got[0].State)
+	require.Equal(t, entities.QualificationNone, got[0].Selection)
+	for _, condition := range got[0].Conditions {
+		require.NotEmpty(t, condition.Note)
+	}
+}
+
+func TestQualificationDistinguishesEvidenceGapsAndModelFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, quote string
+		limited, failed   bool
+		want              entities.QualificationReasonCode
+	}{
+		{
+			name: "model error", text: "Текст приложения", failed: true, want: entities.QualificationModelError,
+		},
+		{
+			name: "unavailable source", limited: true, want: entities.QualificationIncompleteSource,
+		},
+		{
+			name: "truncated evidence", text: strings.Repeat("Вводные сведения. ", 4000),
+			want: entities.QualificationTruncatedEvidence,
+		},
+		{
+			name: "unverified finding", text: "Текст приложения", quote: "Цитата отсутствует в источнике.",
+			want: entities.QualificationUnverifiedFinding,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := entities.QualificationInput{
+				CardVersion: "v1",
+				Card: entities.ProcurementCard{
+					ProcurementSummary: entities.ProcurementSummary{
+						Title: "Поставка программного обеспечения", Status: entities.ProcurementStatusOpen,
+					},
+				},
+				Documents: []entities.QualificationDocument{
+					{File: entities.ProcurementFile{ID: "doc", Name: "notice.txt"},
+						State: qualificationDocumentReady, Object: &entities.ProcurementObject{SHA256: "doc-v1"}},
+				},
+			}
+			extractor := qualificationDocumentExtractor(func(
+				_ context.Context, file entities.QualificationDocument,
+			) (qualification.DocumentText, error) {
+
+				return qualification.DocumentText{File: file, Text: tc.text, Limited: tc.limited}, nil
+			})
+			model := qualificationModelFunc(func(
+				_ context.Context, req qualification.ModelRequest,
+			) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+				if tc.failed {
+					return nil, qualification.ModelUsage{}, errors.New("fake model failure")
+				}
+				if tc.quote == "" {
+					return nil, qualification.ModelUsage{}, nil
+				}
+				return []qualification.ModelFinding{
+					{Code: entities.QualificationSMB, Verdict: entities.QualificationYes, LotID: req.LotID,
+						Evidence: []qualification.ModelCitation{{ID: "e2", Quote: tc.quote}}},
+				}, qualification.ModelUsage{}, nil
+			})
+			m := NewQualificationManager(nil, extractor, model, "test", slog.New(slog.DiscardHandler))
+			got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
+			require.Equal(t, entities.QualificationReview, got.State)
+			require.Equal(t, tc.failed, retry)
+			require.Equal(t, entities.QualificationYes, got.Conditions[0].Verdict)
+			require.Equal(t, tc.want, got.Conditions[3].ReasonCode)
+		})
+	}
+}
+
+type qualificationModelFunc func(context.Context, qualification.ModelRequest) (
+	[]qualification.ModelFinding, qualification.ModelUsage, error,
+)
+
+func (f qualificationModelFunc) Assess(
+	ctx context.Context, req qualification.ModelRequest,
+) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+	return f(ctx, req)
 }

@@ -5,6 +5,8 @@ import "time"
 type QualificationState string
 type QualificationVerdict string
 type QualificationSelection string
+type QualificationReasonCode string
+type QualificationEvaluationState string
 
 const (
 	QualificationAdmitted QualificationState = "admitted"
@@ -27,19 +29,39 @@ const (
 	QualificationSMB        = "smb_open"
 )
 
+const (
+	QualificationEvaluationCurrent QualificationEvaluationState = "current"
+	QualificationEvaluationPending QualificationEvaluationState = "pending"
+)
+
+const (
+	QualificationMissingEvidence     QualificationReasonCode = "missing_evidence"
+	QualificationConflictingEvidence QualificationReasonCode = "conflicting_evidence"
+	QualificationIncompleteSource    QualificationReasonCode = "incomplete_source"
+	QualificationTruncatedEvidence   QualificationReasonCode = "truncated_evidence"
+	QualificationModelError          QualificationReasonCode = "model_error"
+	QualificationUnverifiedFinding   QualificationReasonCode = "unverified_finding"
+	QualificationNotEvaluated        QualificationReasonCode = "not_evaluated"
+	QualificationPendingCard         QualificationReasonCode = "pending_card"
+	QualificationPriceAbsent         QualificationReasonCode = "price_absent"
+	QualificationLegacyReason        QualificationReasonCode = "legacy_unspecified"
+)
+
 type QualificationEvidence struct {
 	Source  string `json:"source"`
 	Version string `json:"version,omitempty"`
 	LotID   string `json:"lotId,omitempty"`
+	FileID  string `json:"fileId,omitempty"`
 	Quote   string `json:"quote,omitempty"`
 }
 
 type QualificationCheck struct {
-	Code     string                  `json:"code"`
-	Verdict  QualificationVerdict    `json:"verdict"`
-	Note     string                  `json:"note"`
-	Evidence []QualificationEvidence `json:"evidence,omitempty"`
-	Conflict bool                    `json:"-"`
+	Code       string                  `json:"code"`
+	Verdict    QualificationVerdict    `json:"verdict"`
+	Note       string                  `json:"note"`
+	ReasonCode QualificationReasonCode `json:"reasonCode,omitempty"`
+	Evidence   []QualificationEvidence `json:"evidence,omitempty"`
+	Conflict   bool                    `json:"-"`
 }
 
 type QualificationFacts struct {
@@ -53,11 +75,12 @@ type QualificationFacts struct {
 }
 
 type QualificationAdmission struct {
-	LotID      string                 `json:"lotId,omitempty"`
-	State      QualificationState     `json:"state"`
-	Reason     string                 `json:"reason"`
-	Conditions []QualificationCheck   `json:"conditions"`
-	Selection  QualificationSelection `json:"selection"`
+	LotID           string                       `json:"lotId,omitempty"`
+	State           QualificationState           `json:"state"`
+	Reason          string                       `json:"reason"`
+	Conditions      []QualificationCheck         `json:"conditions"`
+	EvaluationState QualificationEvaluationState `json:"evaluationState,omitempty"`
+	Selection       QualificationSelection       `json:"selection"`
 }
 
 type QualificationDocument struct {
