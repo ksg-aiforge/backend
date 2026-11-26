@@ -18,7 +18,18 @@ import (
 func TestBidzaarProcedureIdentity(t *testing.T) {
 	const id = "01a2123d-88b1-70d8-8177-b0c11b426397"
 	handler := http.NewServeMux()
-	handler.HandleFunc("GET /api/process/light/procedures/available", func(w http.ResponseWriter, _ *http.Request) {
+	handler.HandleFunc("GET /api/process/light/procedures/available", func(w http.ResponseWriter, r *http.Request) {
+		values := r.URL.Query()
+		for key, want := range map[string]string{
+			"paging.page": "1", "logic": "and", "sorting.key": "publishDate", "sorting.direction": "desc",
+			"filters[0].field": "status", "filters[0].operator": "eq", "filters[0].value": "1",
+			"filters[1].field": "publishDate", "filters[1].operator": "gte", "filters[1].value": "2026-10-26T00:00:00Z",
+		} {
+			if values.Get(key) != want {
+				http.Error(w, "invalid parameter "+key, http.StatusBadRequest)
+				return
+			}
+		}
 		_, _ = w.Write([]byte(`{"items":[{"id":"` + id + `","number":"401-604","name":"Software","status":1}],
 			"totalCount":1}`))
 	})
@@ -34,7 +45,9 @@ func TestBidzaarProcedureIdentity(t *testing.T) {
 	require.NoError(t, err)
 
 	connector := New(server.Client(), endpoint)
-	list, err := connector.List(t.Context(), source.ListQuery{})
+	list, err := connector.List(t.Context(), source.ListQuery{
+		PublishedSince: time.Date(2026, 10, 26, 0, 0, 0, 0, time.UTC),
+	})
 	require.NoError(t, err)
 	require.Len(t, list.Observations, 1)
 	require.Equal(t, id, list.Observations[0].Key.ExternalID)

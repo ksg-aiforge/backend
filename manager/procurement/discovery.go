@@ -70,19 +70,27 @@ func (m *Manager) readPages(
 
 	capabilities := settings.Connector.Capabilities()
 	quick := capabilities.UnorderedPublication && poll.Mode == entities.ProcurementPollIncremental
-	query := source.ListQuery{Mode: poll.Mode, To: poll.StartedAt}
+	query := source.ListQuery{
+		Mode:           poll.Mode,
+		To:             poll.StartedAt,
+		PublishedSince: publicationCutoff(time.Now()),
+	}
 	if poll.Mode == entities.ProcurementPollIncremental && poll.CompletedThrough != nil {
 		query.From = poll.CompletedThrough.Add(-settings.Overlap)
 	}
 	if capabilities.StableCursor {
 		query.Cursor = poll.Cursor
 	}
+	order := publicationOrder{
+		newestFirst: capabilities.PublishedNewestFirst &&
+			(!capabilities.UpdatesKnownRecords || poll.Mode != entities.ProcurementPollIncremental),
+	}
 
 	for pages := 1; ; pages++ {
 		if err := m.store.RenewProcurementPoll(ctx, poll); err != nil {
 			return false, err
 		}
-		page, pageErr := m.readPage(ctx, settings.Connector, poll, query)
+		page, pageErr := m.readPage(ctx, settings.Connector, poll, query, &order)
 		if pageErr != nil || page.End {
 			return page.End && pageErr == nil, pageErr
 		}
@@ -95,31 +103,49 @@ func (m *Manager) readPages(
 }
 
 func (m *Manager) readPage(
-	ctx context.Context, connector source.Connector, poll entities.ProcurementPoll, query source.ListQuery,
+	ctx context.Context,
+	connector source.Connector,
+	poll entities.ProcurementPoll,
+	query source.ListQuery,
+	order *publicationOrder,
 ) (source.ListPage, error) {
 
 	page, pageErr := connector.List(ctx, query)
 	if pageErr == nil && !page.End && (page.NextCursor == "" || page.NextCursor == query.Cursor) {
 		pageErr = errors.New("source returned an invalid next cursor")
 	}
-	if err := m.savePage(ctx, poll, query.Cursor, page, pageErr); err != nil {
+	if pageErr == nil {
+		cutoff := query.PublishedSince
+		if query.From.After(cutoff) {
+			cutoff = query.From
+		}
+		if order.reached(page.Observations, cutoff) {
+			page.End, page.NextCursor = true, ""
+		}
+	}
+	if err := m.savePage(ctx, poll, query, page, pageErr); err != nil {
 		return page, err
 	}
 	if pageErr == nil {
 		m.observeDiscovery(poll, page.Observations)
+		if page.End && order.undated {
+			return page, errors.New("source returned procurements without publication dates")
+		}
 	}
 
 	return page, pageErr
 }
 
 func (m *Manager) savePage(
-	ctx context.Context, poll entities.ProcurementPoll, cursor string, page source.ListPage, pageErr error,
+	ctx context.Context, poll entities.ProcurementPoll, query source.ListQuery, page source.ListPage, pageErr error,
 ) error {
 
-	observation := entities.ProcurementListObservation{Records: page.Observations, NextCursor: page.NextCursor}
+	observation := entities.ProcurementListObservation{
+		Records: page.Observations, NextCursor: page.NextCursor, PublishedSince: query.PublishedSince,
+	}
 	if pageErr != nil {
 		observation.Records = nil
-		observation.NextCursor = cursor
+		observation.NextCursor = query.Cursor
 	}
 	if len(page.Raw) > 0 {
 		object, err := m.saveObject(ctx, page.Raw, page.MediaType)
@@ -136,4 +162,32 @@ func (m *Manager) savePage(
 	}
 
 	return nil
+}
+
+func publicationCutoff(now time.Time) time.Time {
+	local := now.In(time.FixedZone("MSK", 3*60*60))
+	previous := time.Date(local.Year(), local.Month(), 0, 0, 0, 0, 0, local.Location())
+	return time.Date(previous.Year(), previous.Month(), min(local.Day(), previous.Day()),
+		local.Hour(), local.Minute(), local.Second(), local.Nanosecond(), local.Location()).UTC()
+}
+
+type publicationOrder struct {
+	newestFirst bool
+	undated     bool
+	previous    *time.Time
+}
+
+func (o *publicationOrder) reached(records []entities.ProcurementSummary, cutoff time.Time) bool {
+	for _, record := range records {
+		published := record.PublishedAt
+		if published == nil {
+			o.newestFirst, o.undated = false, true
+			continue
+		}
+		if o.previous != nil && published.After(*o.previous) {
+			o.newestFirst = false
+		}
+		o.previous = published
+	}
+	return o.newestFirst && len(records) > 0 && o.previous.Before(cutoff)
 }

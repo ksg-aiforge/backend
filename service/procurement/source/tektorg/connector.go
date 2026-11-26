@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
@@ -34,7 +35,7 @@ func New(client *http.Client, endpoint *url.URL) *Connector {
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
-	return source.Capabilities{UpdatesKnownRecords: true}
+	return source.Capabilities{UpdatesKnownRecords: true, PublishedNewestFirst: true}
 }
 
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
@@ -49,6 +50,10 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 
 	filter := request{Section: sectionMarket, Page: page, Limit: pageSize}
 	const soapDate = "2006-01-02T15:04:05-07:00"
+	if query.Mode != entities.ProcurementPollIncremental && !query.PublishedSince.IsZero() {
+		filter.StartDate = query.PublishedSince.In(time.FixedZone("MSK", 3*60*60)).Format(soapDate)
+	}
+	filter.Sort = &procedureSort{Field: "datePublished", Operator: "desc"}
 	if !query.To.IsZero() {
 		filter.EndUpdate = query.To.UTC().Format(soapDate)
 	}
@@ -114,12 +119,19 @@ func (c *Connector) Attachment(
 }
 
 type request struct {
-	StartUpdate string `xml:"startUpdateAt,omitempty"`
-	EndUpdate   string `xml:"endUpdateAt,omitempty"`
-	Section     string `xml:"sectionCode"`
-	Number      string `xml:"registryNumber,omitempty"`
-	Limit       int    `xml:"limitPage"`
-	Page        int    `xml:"page"`
+	StartDate   string         `xml:"startDate,omitempty"`
+	Sort        *procedureSort `xml:"sort,omitempty"`
+	StartUpdate string         `xml:"startUpdateAt,omitempty"`
+	EndUpdate   string         `xml:"endUpdateAt,omitempty"`
+	Section     string         `xml:"sectionCode"`
+	Number      string         `xml:"registryNumber,omitempty"`
+	Limit       int            `xml:"limitPage"`
+	Page        int            `xml:"page"`
+}
+
+type procedureSort struct {
+	Field    string `xml:"field"`
+	Operator string `xml:"operator"`
 }
 
 func (c *Connector) procedures(ctx context.Context, filter request) (response, []byte, error) {

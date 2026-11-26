@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -24,10 +25,11 @@ func TestMosregActivePage(t *testing.T) {
 			Page    int             `json:"page"`
 			State   string          `json:"tradeState"`
 			Sorting json.RawMessage `json:"sortingParams"`
+			From    string          `json:"filterDateFrom"`
 		}
 		if err := json.NewDecoder(r.Body).
 			Decode(&body); err != nil || body.State != "15" ||
-			string(body.Sorting) != "[]" {
+			string(body.Sorting) != "[]" || body.From != "2026-10-26T00:00:00.000Z" {
 
 			http.Error(w, "invalid active query", http.StatusBadRequest)
 			return
@@ -44,7 +46,8 @@ func TestMosregActivePage(t *testing.T) {
 	require.NoError(t, err)
 	connector := New(server.Client(), endpoint)
 
-	first, err := connector.List(t.Context(), source.ListQuery{})
+	query := source.ListQuery{PublishedSince: time.Date(2026, 10, 26, 0, 0, 0, 0, time.UTC)}
+	first, err := connector.List(t.Context(), query)
 	require.NoError(t, err)
 	require.False(t, first.End)
 	require.Len(t, first.Observations, 1)
@@ -53,7 +56,8 @@ func TestMosregActivePage(t *testing.T) {
 	require.True(t, *first.Observations[0].SmallBusinessesOnly)
 	require.Nil(t, first.Observations[0].InitialPrice)
 
-	second, err := connector.List(t.Context(), source.ListQuery{Cursor: first.NextCursor})
+	query.Cursor = first.NextCursor
+	second, err := connector.List(t.Context(), query)
 	require.NoError(t, err)
 	require.True(t, second.End)
 	require.Equal(t, "3804242", second.Observations[0].Key.ExternalID)

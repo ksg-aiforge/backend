@@ -20,7 +20,7 @@ func TestProceduresMarket(t *testing.T) {
 	fixture, err := os.ReadFile("testdata/market.xml")
 	require.NoError(t, err)
 
-	requests := make(chan string, 2)
+	requests := make(chan string, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, readErr := io.ReadAll(r.Body)
 		if readErr != nil {
@@ -35,8 +35,20 @@ func TestProceduresMarket(t *testing.T) {
 	require.NoError(t, err)
 
 	connector := New(server.Client(), endpoint)
+	cutoff := time.Date(2026, 10, 26, 0, 0, 0, 0, time.FixedZone("MSK", 3*60*60))
+	_, err = connector.List(
+		t.Context(),
+		source.ListQuery{Mode: entities.ProcurementPollBootstrap, PublishedSince: cutoff},
+	)
+	require.NoError(t, err)
+	bootstrap := <-requests
+	require.Contains(t, bootstrap, "<startDate>2026-10-26T00:00:00+03:00</startDate>")
+	require.Contains(t, bootstrap, "<sort><field>datePublished</field><operator>desc</operator></sort>")
+
 	from := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
-	got, err := connector.List(t.Context(), source.ListQuery{Mode: entities.ProcurementPollIncremental, From: from})
+	got, err := connector.List(t.Context(), source.ListQuery{
+		Mode: entities.ProcurementPollIncremental, From: from, PublishedSince: cutoff,
+	})
 	require.NoError(t, err)
 	require.Equal(t, "2", got.NextCursor)
 	require.False(t, got.End)
@@ -44,7 +56,9 @@ func TestProceduresMarket(t *testing.T) {
 	require.Equal(t, "956493", got.Observations[0].Key.ExternalID)
 	require.Equal(t, "956493", got.Observations[0].Number)
 	require.Equal(t, fixture, got.Raw)
-	require.Contains(t, <-requests, "<startUpdateAt>2026-11-02T10:00:00+00:00</startUpdateAt>")
+	incremental := <-requests
+	require.Contains(t, incremental, "<startUpdateAt>2026-11-02T10:00:00+00:00</startUpdateAt>")
+	require.NotContains(t, incremental, "<startDate>")
 
 	card, err := connector.Card(t.Context(), source.CardQuery{Key: got.Observations[0].Key})
 	require.NoError(t, err)

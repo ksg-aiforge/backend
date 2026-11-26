@@ -26,9 +26,10 @@ type ProcurementObject struct {
 }
 
 type ProcurementListObservation struct {
-	Records    []ProcurementSummary
-	Raw        *ProcurementObject
-	NextCursor string
+	PublishedSince time.Time
+	Records        []ProcurementSummary
+	Raw            *ProcurementObject
+	NextCursor     string
 }
 
 type ProcurementClaim struct {

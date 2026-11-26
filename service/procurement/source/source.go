@@ -19,13 +19,15 @@ type Capabilities struct {
 	UpdatesKnownRecords  bool
 	StableCursor         bool
 	UnorderedPublication bool
+	PublishedNewestFirst bool
 }
 
 type ListQuery struct {
-	Mode   entities.ProcurementPollMode
-	From   time.Time
-	To     time.Time
-	Cursor string
+	Mode           entities.ProcurementPollMode
+	From           time.Time
+	To             time.Time
+	PublishedSince time.Time
+	Cursor         string
 }
 
 type ListPage struct {

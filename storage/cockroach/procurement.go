@@ -97,7 +97,7 @@ func (s *Storage) SaveProcurementListPage(
 		}
 
 		for _, summary := range page.Records {
-			if err = s.saveSummary(ctx, summary); err != nil {
+			if err = s.saveSummary(ctx, summary, page.PublishedSince); err != nil {
 				return err
 			}
 		}
@@ -144,7 +144,12 @@ func requireLease(result sql.Result, err error, operation string) error {
 	return nil
 }
 
-func (s *Storage) saveSummary(ctx context.Context, summary entities.ProcurementSummary) error {
+func (s *Storage) saveSummary(
+	ctx context.Context,
+	summary entities.ProcurementSummary,
+	publishedSince time.Time,
+) error {
+
 	data, err := json.Marshal(summary)
 	if err != nil {
 		return fmt.Errorf("encoding procurement summary: %w", err)
@@ -152,14 +157,20 @@ func (s *Storage) saveSummary(ctx context.Context, summary entities.ProcurementS
 
 	db := s.connection(ctx)
 	dbKey := summary.Key
+	allowNew := summary.Status != entities.ProcurementStatusClosed &&
+		(publishedSince.IsZero() || summary.PublishedAt != nil && !summary.PublishedAt.Before(publishedSince))
 	result, err := db.ExecContext(ctx, `
 		INSERT INTO procurement (source, external_id, number, summary, status)
-		SELECT $1, $2, $3, $4::JSONB, $5
-		WHERE $5 != 'closed' OR EXISTS (SELECT 1 FROM procurement WHERE source = $1 AND external_id = $2)
+		SELECT $1, $2, $3, COALESCE((
+			SELECT jsonb_build_object('publishedAt', summary->'publishedAt')
+			FROM procurement WHERE source = $1 AND external_id = $2
+			AND summary ? 'publishedAt' AND NOT ($4::JSONB ? 'publishedAt')
+		), '{}'::JSONB) || $4::JSONB, $5
+		WHERE $6 OR EXISTS (SELECT 1 FROM procurement WHERE source = $1 AND external_id = $2)
 		ON CONFLICT (source, external_id) DO UPDATE SET
 			summary = excluded.summary, number = excluded.number, last_seen = now()
 		WHERE procurement.summary IS DISTINCT FROM excluded.summary
-	`, dbKey.Source, dbKey.ExternalID, summary.Number, string(data), string(summary.Status))
+	`, dbKey.Source, dbKey.ExternalID, summary.Number, string(data), string(summary.Status), allowNew)
 	if err != nil {
 		return fmt.Errorf("saving discovered procurement: %w", err)
 	}

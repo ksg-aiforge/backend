@@ -1,10 +1,12 @@
 package sberb2b
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -13,7 +15,19 @@ import (
 
 func TestSberMissingPrice(t *testing.T) {
 	handler := http.NewServeMux()
-	handler.HandleFunc("POST /request/get-public-requests", func(w http.ResponseWriter, _ *http.Request) {
+	handler.HandleFunc("POST /request/get-public-requests", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			OrderBy  map[string]string            `json:"orderBy"`
+			SelectBy map[string]map[string]string `json:"selectBy"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+			r.URL.Query().Get("r_published_at") != "desc" || body.OrderBy["r_published_at"] != "desc" ||
+			body.SelectBy["where"]["r_public_request_status"] != "receiving_kp" ||
+			body.SelectBy["where"]["published_at"] != "2026-10-26T03:00:00+03:00" {
+
+			http.Error(w, "invalid publication and status filters", http.StatusBadRequest)
+			return
+		}
 		_, _ = w.Write([]byte(`{"success":true,"data":{"list":[{"number":56351262,
 			"name":"Test license","public_request_status":"receiving_kp","without_start_price":true}],"total":1}}`))
 	})
@@ -28,7 +42,9 @@ func TestSberMissingPrice(t *testing.T) {
 	require.NoError(t, err)
 
 	connector := New(server.Client(), endpoint)
-	list, err := connector.List(t.Context(), source.ListQuery{})
+	list, err := connector.List(t.Context(), source.ListQuery{
+		PublishedSince: time.Date(2026, 10, 26, 0, 0, 0, 0, time.UTC),
+	})
 	require.NoError(t, err)
 	require.Len(t, list.Observations, 1)
 	require.Equal(t, "56351262", list.Observations[0].Number)
