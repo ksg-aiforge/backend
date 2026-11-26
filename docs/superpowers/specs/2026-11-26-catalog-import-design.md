@@ -43,46 +43,69 @@ store.softline.ru. Для (1) нужен весь каталог (имена, в
 ## Ограничения
 
 - Срок: окончание хакатона 28.11 ≈ 10:00 МСК; полный обход 13–20 ч → сервис должен стартовать в кластере сегодня вечером.
-- Деплой: только пуш в `main` → GitLab CI → Helm (`limits-chart 0.1.7`, один Deployment `replicaCount: 1`, лимит памяти 512 Мi, ресурсов CPU без лимита).
-  Локального доступа к кластеру, Cockroach и S3 нет (kubectl без контекстов); Docker и cockroach локально не установлены.
-- Чарт: поддержка CronJob/второго Deployment неизвестна → сервисы каталога работают **внутри существующего агента**, включаются секцией конфига.
-- Стиль и линт: как в репозитории (golangci-lint v2, funlen 100, `gochecknoglobals`, `sloglint` и т. д.).
-- Уважительная нагрузка: общий лимит запросов (по умолчанию 3 стр/с), автоматический откат при росте 429/5xx/403, остановка при > 5 % отказов за окно.
+- Деплой: только пуш в `main` → GitLab CI → Helm (`limits-chart 0.1.7`). Локального доступа к кластеру, Cockroach и S3 нет (kubectl без контекстов, Docker нет),
+  но есть доступ к GitLab API (группа, уровень owner): статус пайплайнов, переменные CI. Раннер `selectel` имеет доступ к Kubernetes → наблюдаем кластер через CI-задачи.
+- `agent.yaml` лежит в файловой переменной GitLab `HELM_VALUES_FILE` (не в репозитории) → параметры каталога задаём **аргументами команды в values-файле репозитория**, а
+  подключение к Cockroach/S3 читаем из того же `agent.yaml` (только существующие секции, новых секций не добавляем).
+- Миграции применяет pre-upgrade Job `ai-forge init` у агента; ошибка SQL оставит схему `dirty` и сломает деплои всех → миграции минимальные, идемпотентные
+  (`IF NOT EXISTS`), проверенные на локальном Cockroach до пуша.
+- Ресурсы по образцу агента: память 512 Mi, поэтому потоковый разбор (одна страница ≤ 2 МБ в памяти на воркер, не накапливаем).
+- Стиль и линт: как в репозитории (golangci-lint v2, funlen 100, `gochecknoglobals`, `sloglint` и т. д.). Тестов в CI нет — гоняем локально (`go test`, `golangci-lint`).
+- Нагрузка на сайт: общий лимит запросов (по умолчанию 4 стр/с — на 24 потоках замерено без отказов), честный User-Agent; при росте отказов — пауза, а не выход из процесса.
 
-## Архитектура (по образцу домена `procurement`)
+## Архитектура
 
-Слои и имена файлов повторяют существующие: `entities/catalog*.go`, `storage/catalog.go` (интерфейс), `storage/cockroach/catalog*.go`,
-`storage/s3` (переиспользуем `Store`), `manager/catalog/`, `service/catalog/{source,worker}`, подключение в `cmd/ai-forge/app/agent/catalog.go`,
-миграции `000005_catalog_*`. Подкоманда `ai-forge catalog-feed` — одноразовая сборка фида (запуск при необходимости вручную в кластере или флагом агента, см. ниже).
+Слои и имена файлов повторяют существующие (`entities/catalog*.go`, `storage/catalog.go`, `storage/cockroach/catalog*.go`, `manager/catalog/`, `service/catalog/`,
+`cmd/ai-forge/app/catalog/`, миграции `000005_catalog_*`; номер перед пушем сверить с `origin/main`).
 
-### Данные (Cockroach, миграции 000005+)
+**Отдельная подкоманда `ai-forge catalog` и отдельный Helm-релиз `ai-forge-catalog`** (тот же образ, чарт и ConfigMap), по образцу `cmd/ai-forge/app/initial`.
+В коде Саши меняется одна строка в `app.go` (`AddCommand`); `agent.go`/`config.go` не трогаем. Причины: у `runtime.Group` выход любого сервиса гасит остальные
+(`pkg/runtime/group.go`), а каждый пуш в main перезапускает агент и прерывал бы 15-часовой обход; отдельный релиз имеет свой лимит памяти.
+В CI добавляются: задача `deploy_catalog` (копия `deploy_selectel`, `PROJECT_NAME=ai-forge-catalog`, `VALUES_FILE=.helm/values.ai-forge.catalog.yaml`,
+`resource_group`, `needs: deploy_selectel` — миграции уже применены) и ручная задача `catalog_status` (kubectl logs/exec в namespace — наблюдаемость без прямого доступа).
+Каталог в агенте Саши не запускается.
 
-- `catalog_work` — очередь, по образцу `procurement_work`: PK `(stage, key)`; `stage ∈ {sitemap, card}`; `key` = URL; колонки `priority INT`, `retry_at`,
-  `attempts`, `lease_token`, `lease_until`, `last_error`. Захват: `UPDATE … FROM (CTE) ORDER BY priority, key` с lease 2 мин; успех удаляет строку
-  (как в procurement), история — в `catalog_products.fetched_at` и счётчиках. Окончательный отказ — `retry_at = NULL`.
-- `catalog_products` — PK `product_id BIGINT` (id товара сайта, он же в URL): `url`, `vendor_slug`, `vendor`, `sku`, `name`, `type` (`software|hardware`),
-  `category1`, `category2`, `price NUMERIC NULL`, `has_vat BOOL NULL`, `vat_percent INT NULL`, `min_quantity INT`, `description TEXT`,
-  `params JSONB`, `images JSONB`, `raw_key TEXT` (ключ в S3), `parser_version INT`, `fetched_at`, `first_seen_at`.
-- `catalog_categories` — стабильные числовые id для YML: `(category1, category2) → id`, выдаются последовательностью, не пересоздаются.
+### Что переиспользуем
+
+`source.NewPublicClient` (защита от SSRF, общий `limitedTransport` как лимитер), `source.Fetch`, `HTTPError.RetryAfter`, `ParseHTML/Elements/Attr/Text`
+(`service/procurement/source`); политика отказов из `manager/procurement/card.go` (экспонента, `Retry-After`, `retry_at=NULL`); `s3Storage.Store` (ключ `sha256/…`,
+порядок «сначала S3, потом БД», как в `storeRaw`); `storage.Transactional`; `worker.NewScheduler` для периодических задач. Таблицу `procurement_work` не переиспользуем (FK на procurement) —
+копируем приём. Цикл воркера пишем свой (~30 строк): `worker.Worker` привязан к `ProcurementStage`.
+
+### Данные (Cockroach)
+
+- `catalog_work` — очередь: PK `url`; `priority INT`, `retry_at`, `attempts`, `lease_token`, `lease_until`, `last_error`. Индекс `(priority, url) WHERE retry_at IS NULL OR …` под выборку
+  по приоритету (точный вид — при реализации, проверить `EXPLAIN` на локальном Cockroach). Захват: короткая транзакция `UPDATE … FROM (CTE ORDER BY priority, url LIMIT n)`
+  с lease 2 мин; успех удаляет строку; окончательный отказ `retry_at = NULL`.
+- `catalog_seed` — `(file PK, seeded_at, urls)`: seeder обрабатывает каждый файл sitemap один раз; повторный запуск (рестарт пода) ничего не ставит в очередь; пересъёмка — флагом `--reseed`.
+  Пачки вставки ≤ 2 000 строк (лимит 65 535 плейсхолдеров), `ON CONFLICT DO NOTHING`; URL, уже присутствующие в `catalog_products`, пропускаются.
+- `catalog_products` — PK `product_id BIGINT` (число из URL; сверяется с `product.id` из JSON карточки; при расхождении побеждает JSON, запись в лог): `url`, `vendor_slug`, `vendor`, `sku`,
+  `name`, `type`, `category1`, `category2`, `price NUMERIC NULL`, `has_vat BOOL NULL`, `vat_percent INT NULL`, `min_quantity INT`, `description`, `params JSONB`, `images JSONB`,
+  `raw_key`, `parser_version`, `fetched_at`, `removed_at TIMESTAMPTZ NULL`.
+- `catalog_categories` — `(category1, category2) → id` из последовательности; id для YML не меняются между сборками.
 - Миграции обратно совместимы с прошлым агентом (откат Helm схему не откатывает).
 
-### Сервисы (внутри агента, `catalog.enabled: false` по умолчанию)
+### Сервисы (`ai-forge catalog`)
 
-1. **Seeder** — читает sitemap-индекс, подфайлы `softwareProducts-N.xml` и `hardwareProducts.xml`, добавляет строки `catalog_work(card)` пачками
-   `INSERT … ON CONFLICT DO NOTHING`; приоритет по `vendor_slug` из конфигурации (`priorityVendors`): 0 — вендоры кейса, 1 — остальные.
-2. **Crawler** — N воркеров (по умолчанию 8) захватывают задачи, ходят на карточку с `Accept-Encoding: gzip`, общий rate limiter (`rps`), адаптивный бэкофф
-   (`Retry-After`, 5xx, 429), класть сырой gzip в S3 (`sha256/…`, как в procurement) и разобранные поля в `catalog_products` одной транзакцией.
-   Карточка 404/410 → товар помечается снятым, задача закрывается. Нераспознанная вёрстка → `retry_at = NULL`, ошибка пишется в `last_error`, парсер не падает.
-3. **Parser** (чистая функция, без сети): HTML → `entities.CatalogProduct`. Юнит-тесты на сохранённых фикстурах (с ценой; «по запросу»; оборудование; `hasVat=false`; нет категории).
-4. **Feed builder** — читает `catalog_products`, формирует YML по `catalog-requirements.md` Dealmate: `offer id` = `product_id`, `vendor`, `vendorCode` = `sku`, `price`,
-   `categoryId` из `catalog_categories`, `description` (при пустом — склейка «категория, название»), `picture`, `param` с числовыми id из справочника
-   (в MVP — набор фиксированных ключей: Тип лицензии, Срок действия, Платформа, Версия). Пишет в S3 `catalog/feed/<UTC-время>.xml` + `.sha256`, затем `catalog/feed/latest.sha256`.
-   Запуск: периодический (по умолчанию выключен) и флагом `ai-forge catalog-feed` для одного прогона. Защита: отказ сборки, если число офферов меньше предыдущего более чем вдвое.
-5. **Метрики** `ai_forge_catalog_*`: размер очереди по приоритету, обработано, ошибки по классам, текущий rps; логи `slog` с `run_id`.
+1. **Seeder** (запускается при старте, один раз на файл sitemap): индекс `https-sitemap.xml` → `softwareProducts-N.xml` и `hardwareProducts.xml` (блок «Не товары» не трогаем) → очередь.
+   Приоритет: 0 — `vendor_slug` из `--priority-vendors`, 1 — остальное. Сопоставление слугов вендоров кейса проверяется по реальным URL sitemap (UserGate в подстроках не нашёлся — искать иначе).
+2. **Crawler**: N воркеров (по умолчанию 16), общий лимитер (`--rps`, по умолчанию 4); карточка скачивается с `Accept-Encoding: gzip`; порядок записи — S3 (сырой gzip) → БД (товар и удаление работы);
+   404/410 → `removed_at` (строка создаётся при необходимости); 5xx/429/сеть — ретрай по политике procurement. Окно отказов: при доле ошибок > `--max-failure-ratio` за последние 200 запросов
+   краулер **паузится на 10 минут внутри процесса** (процесс не завершается). Нераспознанная вёрстка → `retry_at = NULL`, `last_error`, процесс продолжает.
+3. **Parser**: чистая функция HTML → `entities.CatalogProduct`; фикстуры (с ценой, «по запросу», оборудование, `hasVat=false`, без категории, `minQuantity>1`); `parser_version`.
+   Повторный разбор из S3 в MVP не реализуем (нет `GetObject`); сырьё хранится для ручного разбора; запасной план — повторный обход приоритетных.
+4. **Feed builder** (`worker.Scheduler`, интервал `--feed-interval`, по умолчанию выключен): читает `catalog_products` (price > 0, vendor/категория не пусты, дедуп `vendorCode`), формирует YML по
+   `catalog-requirements.md` Dealmate: `currencies`, `categories` (id первого уровня без `parentId`), `offer id` = `product_id`, `units` = «шт», `price` и `price_1…price_11` одинаково, `vendor`,
+   `vendorCode` = `sku`, `categoryId`, `description` (при пустом — склейка «название, вендор, категория»), `picture`, `param` с числовыми id (фиксированный справочник: Тип лицензии, Срок действия, Платформа, Версия).
+   Цена: берётся как есть (`price`), `hasVat`/`vat_percent` попадают в `vat`; правило для `hasVat=false` описывается в README фида и в вопросах владельцу. Запись — **новый метод S3 «положить по фиксированному ключу»**
+   (`Store` не перезаписывает): `catalog/feed/<UTC>.xml` (неизменяемый) и `catalog/feed/latest.xml` + `latest.sha256`; предыдущее число офферов читается из последнего `catalog_feed_runs`;
+   защита «сжатие вдвое» срабатывает, только если предыдущий снимок есть. Самопроверка (уникальность id, `categoryId/parentId`, числовые поля, UTF-8) пишется в `catalog/feed/<UTC>.report.json`.
+5. **Статус**: подкоманда `ai-forge catalog status` печатает счётчики из БД (очередь по приоритетам, обработано, ошибки по классам, снятые, доля с ценой, последний фид); вызывается из CI-задачи `catalog_status`
+   через `kubectl exec`. Метрики Prometheus — минимальный набор (очередь, обработано, ошибки) с префиксом `ai_forge_catalog_`.
 
-### Конфигурация (секция `catalog` в `agent.yaml`)
+### Параметры (аргументы команды в `.helm/values.ai-forge.catalog.yaml`)
 
-`enabled`, `baseUrl`, `userAgent` (честный, с контактом команды), `rps`, `workers`, `maxFailureRatio`, `priorityVendors` (slug’и), `storeRawHtml`, `feed.enabled`, `feed.interval`.
+`--base-url`, `--user-agent`, `--rps`, `--workers`, `--max-failure-ratio`, `--priority-vendors`, `--seed-limit` (для смоука: сколько URL взять из каждого файла), `--store-raw`, `--feed-interval`, `--reseed`.
 
 ## Журнал и доказательство работы в рамках хакатона
 
@@ -95,22 +118,24 @@ store.softline.ru. Для (1) нужен весь каталог (имена, в
 
 ## Тестирование
 
-- Unit: парсер на фикстурах; rate limiter и классификация ответов; сборка YML и самопроверка (уникальность id, categoryId/parentId, числовые поля, UTF-8, экранирование).
-- Storage: интеграционные тесты через `TEST_CRDB_DSN` (как в репозитории), без него `Skip`; **локальный Cockroach недоступен** — запуск по возможности в CI/кластере после деплоя (риск SQL, см. ниже).
-- Смоук после деплоя: seeder на одном sitemap-файле, затем 50 карточек, сверка с эталоном (10 карточек, найденных вручную), только потом полный запуск.
+- Unit: парсер на фикстурах; классификация ответов и окно отказов; seeder (идемпотентность, пачки); сборка YML и самопроверка (уникальность id, `categoryId/parentId`, числовые поля, UTF-8, экранирование).
+- Storage: интеграционные тесты через `TEST_CRDB_DSN`. **Одноузловой Cockroach ставим локально** (память ограничиваем `--cache`/`--max-sql-memory`) и гоняем миграции up/down и SQL очереди до пуша;
+  если установить не удаётся — SQL сводим к приёмам из существующих запросов и просим ревью по `procurement_work.go`.
+- Смоук после деплоя: `--seed-limit 50`, затем 50 карточек и сверка с эталоном (10 карточек, найденных вручную), и только затем полный запуск без лимита.
 
 ## Риски
 
-1. SQL и миграции без локального Cockroach проверить нельзя → минимальный набор SQL по образцу существующих запросов, тесты в `TEST_CRDB_DSN`, пробный запуск в кластере.
-2. Выходной IP кластера может быть ограничен сайтом (при обходе с другого IP) → смоук до полного запуска; снижение `rps`; сообщение владельцу.
-3. Деплой одним Deployment: перезапуск агента прерывает обход; очередь с lease переживает рестарт; память 512 Mi → потоковый разбор, без накопления страниц.
-4. Объём S3 ≈ 15 ГБ gzip при сохранении всего HTML; `storeRawHtml=false` — запасной вариант.
-5. Смена вёрстки в процессе → `parser_version`, нераспознанные карточки остаются в `catalog_work` для повторного разбора из S3.
-6. Конфликт с агентом Саши в одном процессе → catalog выключен по умолчанию; отдельный `runtime.Group`; общий метрик-сервер.
+1. Миграция падает → `dirty` схема блокирует деплои всех: идемпотентный SQL, локальная проверка, один файл миграции.
+2. Выходной IP кластера ограничен сайтом → смоук до полного запуска; снижение `--rps`; сообщение владельцу.
+3. Перезапуск пода прерывает обход: lease 2 мин; очередь в БД; нет шагов «всё или ничего» в памяти.
+4. Объём S3 ≈ 15 ГБ gzip; запасной режим `--store-raw=false`.
+5. Смена вёрстки в процессе: `parser_version`, нераспознанные остаются в `catalog_work`.
+6. Бюджет времени: при 4 стр/с полный обход ≈ 13 ч, при 2,6 стр/с ≈ 20 ч — приоритетная очередь даёт пригодные данные в первые часы.
+7. Параллельная работа с Сашей в одном `main`: перед пушем `git fetch` и сверка номера миграции; изменение CI — минимальное, отдельными задачами.
 
 ## Вопросы владельцу (по умолчанию)
 
-1. Пускаем ли в фид Dealmate товары без цены? По умолчанию нет (Dealmate требует положительную цену); все товары остаются в БД для задачи поиска закупок.
-2. Excel-прайсы: `robots.txt` запрещает `/pricelists/download/*`. По умолчанию код скачивания в открытый репозиторий не добавляем; уже полученный CSV (AID, 26.11)
-   можно загрузить командой импорта как справочную сверку — по решению владельца.
-3. Слияние в `main`: пуш триггерит деплой общего агента; планируется после ревью и согласования с Сашей.
+1. Товары без цены в фид Dealmate? По умолчанию нет (нужна положительная цена); все товары остаются в БД для поиска закупок.
+2. Excel-прайсы: `robots.txt` запрещает `/pricelists/download/*`; код скачивания в открытый репозиторий не добавляем. Полученный CSV (AID, 26.11) можно загрузить импортом как справочную сверку — по решению владельца.
+3. Слияние в `main` и два новых CI-задания: согласовать с Сашей до пуша.
+4. Нужен публичный URL фида без авторизации (требование Dealmate §12): проверить, что бакет читается публично; иначе нужен адрес выдачи (решает Саша).
