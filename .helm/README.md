@@ -7,10 +7,11 @@
 
 1. Заполнить в копии `agent.config.example.yaml` параметры S3 `endpoint`,
    `bucket`, `accessKeyId` и `secretAccessKey`. Загрузить YAML
-   как файловую переменную GitLab CI/CD `AI_FORGE_AGENT_CONFIG`. Стадия `config`
-   переносит весь YAML, включая ключи S3, в ConfigMap.
-2. Настроить `AI_FORGE_KUBE_CONTEXT`, `AI_FORGE_IMAGE_REPOSITORY`,
-   `AI_FORGE_IMAGE_PULL_SECRET`, `SCR_URL`, `SCR_USER` и `SCR_PASS`.
+   как файловую переменную GitLab CI/CD `HELM_VALUES_FILE`. Стадия `config`
+   передаёт весь YAML, включая ключи S3, в ConfigMap. Переменная
+   `VALUES_FILE` в пайплайне указывает на Helm values из репозитория.
+2. Настроить `KUBE_CONTEXT`, `IMAGE_REPOSITORY`,
+   `IMAGE_PULL_SECRET`, `SCR_URL`, `SCR_USER` и `SCR_PASS`.
    Образ должен быть доступен из `ai-forge`. Для CockroachDB используются
    готовые `ai-forge-cockroachdb-client` и `cockroachdb-node-secret`.
    Job и агент монтируют ConfigMap и проекции CockroachDB.

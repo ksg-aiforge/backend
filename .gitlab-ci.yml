@@ -8,10 +8,12 @@ workflow:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
 
 variables:
-  AI_FORGE_NAMESPACE: ai-forge
-  AI_FORGE_RELEASE: ai-forge-agent
-  AI_FORGE_CHART_VERSION: "0.1.7"
-  AI_FORGE_HELM_TIMEOUT: 5m
+  NAMESPACE: ai-forge
+  PROJECT_NAME: ai-forge-agent
+  CHART_VERSION_SELECTEL: "0.1.7"
+  HELM_TIMEOUT: 5m
+  DOCKER_TAG: $CI_COMMIT_SHORT_SHA
+  VALUES_FILE: .helm/values.ai-forge.agent.yaml
   BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
 
 build_selectel:
@@ -24,7 +26,7 @@ build_selectel:
   script:
     - |
       set -eu
-      : "${AI_FORGE_IMAGE_REPOSITORY:?Set the AI Forge image repository}"
+      : "${IMAGE_REPOSITORY:?Set the AI Forge image repository}"
       : "${SCR_URL:?Set the registry host}"
       : "${SCR_USER:?Set the registry user}"
       : "${SCR_PASS:?Set the registry password}"
@@ -36,8 +38,8 @@ build_selectel:
         --local context="$CI_PROJECT_DIR" \
         --local dockerfile=.docker \
         --opt filename=Dockerfile \
-        --opt build-arg:AI_FORGE_VERSION="$CI_COMMIT_SHORT_SHA" \
-        --output "type=image,name=$AI_FORGE_IMAGE_REPOSITORY:$CI_COMMIT_SHORT_SHA,push=true"
+        --opt build-arg:DOCKER_TAG="$DOCKER_TAG" \
+        --output "type=image,name=$IMAGE_REPOSITORY:$DOCKER_TAG,push=true"
 
 config_selectel:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
@@ -47,22 +49,22 @@ config_selectel:
   script:
     - |
       set -eu
-      : "${AI_FORGE_KUBE_CONTEXT:?Set the Kubernetes context}"
-      if [ ! -s "${AI_FORGE_AGENT_CONFIG:-}" ]; then
-        echo "Set AI_FORGE_AGENT_CONFIG to a non-empty GitLab file variable" >&2
+      : "${KUBE_CONTEXT:?Set the Kubernetes context}"
+      if [ ! -s "${HELM_VALUES_FILE:-}" ]; then
+        echo "Set HELM_VALUES_FILE to a non-empty GitLab file variable" >&2
         exit 1
       fi
-      config_digest="$(sha256sum "$AI_FORGE_AGENT_CONFIG")"
+      config_digest="$(sha256sum "$HELM_VALUES_FILE")"
       config_digest="${config_digest%% *}"
       config_name="ai-forge-agent-config-$(printf '%s' "$config_digest" | cut -c1-24)"
-      kubectl --context "$AI_FORGE_KUBE_CONTEXT" --namespace "$AI_FORGE_NAMESPACE" \
-        create configmap "$config_name" --from-file="agent.yaml=$AI_FORGE_AGENT_CONFIG" \
+      kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+        create configmap "$config_name" --from-file="agent.yaml=$HELM_VALUES_FILE" \
         --dry-run=client -o yaml > configmap.yaml
       printf '\nimmutable: true\n' >> configmap.yaml
-      kubectl --context "$AI_FORGE_KUBE_CONTEXT" --namespace "$AI_FORGE_NAMESPACE" \
+      kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
         apply -f configmap.yaml
       rm -f configmap.yaml
-      printf 'AI_FORGE_CONFIG_MAP=%s\n' "$config_name" > config.env
+      printf 'PLATFORM_CONFIG_NAME=%s\n' "$config_name" > config.env
   artifacts:
     reports:
       dotenv: config.env
@@ -82,10 +84,10 @@ deploy_selectel:
   script:
     - |
       set -eu
-      : "${AI_FORGE_CONFIG_MAP:?Missing ConfigMap name from config_selectel}"
-      : "${AI_FORGE_KUBE_CONTEXT:?Set the Kubernetes context}"
-      : "${AI_FORGE_IMAGE_REPOSITORY:?Set the AI Forge image repository}"
-      : "${AI_FORGE_IMAGE_PULL_SECRET:?Set the image pull Secret name}"
+      : "${PLATFORM_CONFIG_NAME:?Missing ConfigMap name from config_selectel}"
+      : "${KUBE_CONTEXT:?Set the Kubernetes context}"
+      : "${IMAGE_REPOSITORY:?Set the AI Forge image repository}"
+      : "${IMAGE_PULL_SECRET:?Set the image pull Secret name}"
       live_ref="$(git ls-remote --exit-code origin "refs/heads/$CI_DEFAULT_BRANCH" 2>/dev/null)" || {
         echo "Cannot verify the current default-branch revision" >&2
         exit 1
@@ -96,13 +98,13 @@ deploy_selectel:
         exit 1
       fi
       printf '%s' "$SCR_PASS" | helm registry login cr.selcloud.ru --username "$SCR_USER" --password-stdin
-      helm upgrade --install "$AI_FORGE_RELEASE" oci://cr.selcloud.ru/helm-chart/limits-chart \
-        --kube-context "$AI_FORGE_KUBE_CONTEXT" \
-        --namespace "$AI_FORGE_NAMESPACE" \
-        --version "$AI_FORGE_CHART_VERSION" \
-        --values .helm/values.ai-forge.agent.yaml \
-        --atomic --timeout "$AI_FORGE_HELM_TIMEOUT" --history-max 3 \
-        --set-string "image.repository=$AI_FORGE_IMAGE_REPOSITORY" \
-        --set-string "image.tag=$CI_COMMIT_SHORT_SHA" \
-        --set-string "imagePullSecrets[0].name=$AI_FORGE_IMAGE_PULL_SECRET" \
-        --set-string "volumes[0].configMap.name=$AI_FORGE_CONFIG_MAP"
+      helm upgrade --install "$PROJECT_NAME" oci://cr.selcloud.ru/helm-chart/limits-chart \
+        --kube-context "$KUBE_CONTEXT" \
+        --namespace "$NAMESPACE" \
+        --version "$CHART_VERSION_SELECTEL" \
+        --values "$VALUES_FILE" \
+        --atomic --timeout "$HELM_TIMEOUT" --history-max 3 \
+        --set-string "image.repository=$IMAGE_REPOSITORY" \
+        --set-string "image.tag=$DOCKER_TAG" \
+        --set-string "imagePullSecrets[0].name=$IMAGE_PULL_SECRET" \
+        --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"

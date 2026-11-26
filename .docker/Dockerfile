@@ -8,8 +8,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-ARG AI_FORGE_VERSION=unknown
-RUN go build -trimpath -ldflags "-X main.version=${AI_FORGE_VERSION}" \
+ARG DOCKER_TAG=unknown
+RUN go build -trimpath -ldflags "-X main.version=${DOCKER_TAG}" \
     -o /usr/local/bin/ai-forge ./cmd/ai-forge
 
 FROM debian:bookworm-slim AS runtime
