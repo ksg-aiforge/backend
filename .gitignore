@@ -1,0 +1,31 @@
+.DS_Store
+
+/.idea
+
+/.helm/charts
+.codex
+.agents
+/target
+/vendor
+/.run
+/tmp
+/.vscode
+/.claude
+.worktrees/
+/docs
+
+/.omc
+.omc/
+AGENTS.md
+AGENTS.reference.md
+
+# Входные данные утилиты массового подбора по прайсу маркетплейса
+/cmd/internal/bulk_price_selection/data
+/cmd/internal/selection_pool_replay/data
+
+# Собранные бинари внутренних утилит cmd/internal (кладутся в корень репозитория)
+/bulk_price_selection
+/category_reach
+/meili_bootstrap
+/selection_pool_replay
+/cmd/internal/category_reach/data

@@ -1,0 +1,27 @@
+version: v1
+build:
+  excludes:
+    - target
+lint:
+  ignore:
+    - target
+  use:
+    - DEFAULT
+    - COMMENT_ENUM
+    - COMMENT_MESSAGE
+    - COMMENT_RPC
+    - COMMENT_SERVICE
+    - ENUM_FIRST_VALUE_ZERO
+    - PACKAGE_NO_IMPORT_CYCLE
+  except:
+    - ENUM_VALUE_PREFIX
+    - PACKAGE_DIRECTORY_MATCH
+    - RPC_REQUEST_RESPONSE_UNIQUE
+    - RPC_REQUEST_STANDARD_NAME
+    - RPC_RESPONSE_STANDARD_NAME
+  enum_zero_value_suffix: _UNSPECIFIED
+  service_suffix: API
+breaking:
+  use:
+    - FILE
+    - FILE_NO_DELETE
