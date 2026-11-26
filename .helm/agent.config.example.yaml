@@ -1,0 +1,42 @@
+cockroach:
+  host: cockroachdb-public.ai-forge.svc.cluster.local
+  port: 26257
+  database: ai_forge
+  sslMode: verify-full
+  caCert: /var/run/ai-forge/cockroach/ca.crt
+  userFile: /var/run/ai-forge/cockroach/username
+  passwordFile: /var/run/ai-forge/cockroach/password
+
+s3:
+  endpoint: s3.example.invalid
+  bucket: ai-forge
+  useSsl: true
+  accessKeyIdFile: /var/run/ai-forge/s3/accessKeyId
+  secretAccessKeyFile: /var/run/ai-forge/s3/secretAccessKey
+
+health:
+  address: :8081
+  readTimeout: 5s
+  writeTimeout: 10s
+  idleTimeout: 30s
+
+metrics:
+  address: :9090
+  readTimeout: 5s
+  writeTimeout: 10s
+  idleTimeout: 30s
+
+procurement:
+  discoveryInterval: 15m
+  refreshInterval: 1h
+  reconcileInterval: 24h
+  overlap: 1h
+  sources:
+    - id: tektorg
+    - id: mosreg
+    - id: clickmarket
+    - id: sberb2b
+    - id: bidzaar
+    - id: roseltorg
+    - id: fabrikant
+    - id: rts

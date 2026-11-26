@@ -1,0 +1,97 @@
+stages:
+  - build
+  - config
+  - deploy
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+variables:
+  AI_FORGE_NAMESPACE: ai-forge
+  AI_FORGE_RELEASE: ai-forge-agent
+  AI_FORGE_CHART_VERSION: "0.1.7"
+  AI_FORGE_HELM_TIMEOUT: 5m
+  BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+
+build_selectel:
+  image:
+    name: mirror.gcr.io/moby/buildkit:rootless
+    entrypoint: [""]
+  stage: build
+  tags:
+    - selectel
+  script:
+    - |
+      set -eu
+      : "${AI_FORGE_IMAGE_REPOSITORY:?Set the AI Forge image repository}"
+      : "${SCR_URL:?Set the registry host}"
+      : "${SCR_USER:?Set the registry user}"
+      : "${SCR_PASS:?Set the registry password}"
+      mkdir -p ~/.docker
+      registry_auth="$(printf '%s:%s' "$SCR_USER" "$SCR_PASS" | base64 | tr -d '\n')"
+      printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$SCR_URL" "$registry_auth" > ~/.docker/config.json
+      buildctl-daemonless.sh build \
+        --frontend dockerfile.v0 \
+        --local context="$CI_PROJECT_DIR" \
+        --local dockerfile=.docker \
+        --opt filename=Dockerfile \
+        --opt build-arg:AI_FORGE_VERSION="$CI_COMMIT_SHORT_SHA" \
+        --output "type=image,name=$AI_FORGE_IMAGE_REPOSITORY:$CI_COMMIT_SHORT_SHA,push=true"
+
+config_selectel:
+  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
+  stage: config
+  tags:
+    - selectel
+  script:
+    - |
+      set -eu
+      : "${AI_FORGE_KUBE_CONTEXT:?Set the Kubernetes context}"
+      if [ ! -s "${AI_FORGE_AGENT_CONFIG:-}" ]; then
+        echo "Set AI_FORGE_AGENT_CONFIG to a non-empty GitLab file variable" >&2
+        exit 1
+      fi
+      config_digest="$(sha256sum "$AI_FORGE_AGENT_CONFIG")"
+      config_digest="${config_digest%% *}"
+      config_name="ai-forge-agent-config-$(printf '%s' "$config_digest" | cut -c1-24)"
+      kubectl --context "$AI_FORGE_KUBE_CONTEXT" --namespace "$AI_FORGE_NAMESPACE" \
+        create configmap "$config_name" --from-file="agent.yaml=$AI_FORGE_AGENT_CONFIG" \
+        --dry-run=client -o yaml > configmap.yaml
+      printf '\nimmutable: true\n' >> configmap.yaml
+      kubectl --context "$AI_FORGE_KUBE_CONTEXT" --namespace "$AI_FORGE_NAMESPACE" \
+        apply -f configmap.yaml
+      rm -f configmap.yaml
+      printf 'AI_FORGE_CONFIG_MAP=%s\n' "$config_name" > config.env
+  artifacts:
+    reports:
+      dotenv: config.env
+
+deploy_selectel:
+  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
+  stage: deploy
+  tags:
+    - selectel
+  needs:
+    - build_selectel
+    - job: config_selectel
+      artifacts: true
+  resource_group: ai-forge-agent
+  script:
+    - |
+      set -eu
+      : "${AI_FORGE_CONFIG_MAP:?Missing ConfigMap name from config_selectel}"
+      : "${AI_FORGE_KUBE_CONTEXT:?Set the Kubernetes context}"
+      : "${AI_FORGE_IMAGE_REPOSITORY:?Set the AI Forge image repository}"
+      : "${AI_FORGE_IMAGE_PULL_SECRET:?Set the image pull Secret name}"
+      printf '%s' "$SCR_PASS" | helm registry login cr.selcloud.ru --username "$SCR_USER" --password-stdin
+      helm upgrade --install "$AI_FORGE_RELEASE" oci://cr.selcloud.ru/helm-chart/limits-chart \
+        --kube-context "$AI_FORGE_KUBE_CONTEXT" \
+        --namespace "$AI_FORGE_NAMESPACE" \
+        --version "$AI_FORGE_CHART_VERSION" \
+        --values .helm/values.ai-forge.agent.yaml \
+        --atomic --timeout "$AI_FORGE_HELM_TIMEOUT" --history-max 3 \
+        --set-string "image.repository=$AI_FORGE_IMAGE_REPOSITORY" \
+        --set-string "image.tag=$CI_COMMIT_SHORT_SHA" \
+        --set-string "imagePullSecrets[0].name=$AI_FORGE_IMAGE_PULL_SECRET" \
+        --set-string "volumes[0].configMap.name=$AI_FORGE_CONFIG_MAP"

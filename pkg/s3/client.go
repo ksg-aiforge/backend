@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -12,11 +14,13 @@ import (
 )
 
 type Config struct {
-	Endpoint        string `yaml:"endpoint"`
-	AccessKeyID     string `yaml:"accessKeyId"`
-	SecretAccessKey string `yaml:"secretAccessKey"`
-	Bucket          string `yaml:"bucket"`
-	UseSSL          bool   `yaml:"useSsl"`
+	Endpoint            string `yaml:"endpoint"`
+	AccessKeyID         string `yaml:"accessKeyId"`
+	SecretAccessKey     string `yaml:"secretAccessKey"`
+	AccessKeyIDFile     string `yaml:"accessKeyIdFile"`
+	SecretAccessKeyFile string `yaml:"secretAccessKeyFile"`
+	Bucket              string `yaml:"bucket"`
+	UseSSL              bool   `yaml:"useSsl"`
 }
 
 type Client struct {
@@ -29,6 +33,14 @@ func New(cfg *Config) (*Client, error) {
 		return nil, errors.New("s3.endpoint and s3.bucket are required")
 	}
 
+	accessKey, err := keyFromFile(cfg.AccessKeyID, cfg.AccessKeyIDFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading S3 access key ID: %w", err)
+	}
+	secretKey, err := keyFromFile(cfg.SecretAccessKey, cfg.SecretAccessKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading S3 secret access key: %w", err)
+	}
 	transport, err := minio.DefaultTransport(cfg.UseSSL)
 	if err != nil {
 		return nil, fmt.Errorf("creating S3 transport: %w", err)
@@ -36,7 +48,7 @@ func New(cfg *Config) (*Client, error) {
 
 	endpoint := strings.TrimPrefix(strings.TrimPrefix(cfg.Endpoint, "https://"), "http://")
 	client, err := minio.New(endpoint, &minio.Options{
-		Creds:     credentials.NewStaticV4(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
+		Creds:     credentials.NewStaticV4(accessKey, secretKey, ""),
 		Secure:    cfg.UseSSL,
 		Transport: transport,
 	})
@@ -57,4 +69,20 @@ func (c *Client) PutObject(
 	}
 
 	return result, nil
+}
+
+func keyFromFile(fallback, path string) (string, error) {
+	if path == "" {
+		return fallback, nil
+	}
+
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return "", fmt.Errorf("reading credential file: %w", err)
+	}
+	if len(data) == 0 {
+		return "", errors.New("credential file is empty")
+	}
+
+	return string(data), nil
 }
