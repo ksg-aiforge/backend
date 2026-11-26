@@ -1,0 +1,253 @@
+package qualification
+
+import (
+	"math/big"
+	"regexp"
+	"strings"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+)
+
+type ModelRequest struct {
+	Evidence EvidenceSet `json:"evidence"`
+	Criteria []string    `json:"criteria"`
+	LotID    string      `json:"lot_id"`
+}
+
+type ModelCitation struct {
+	ID    string `json:"id"`
+	Quote string `json:"quote"`
+}
+
+type ModelFinding struct {
+	Code     string                        `json:"code"`
+	Verdict  entities.QualificationVerdict `json:"verdict"`
+	LotID    string                        `json:"lot_id"`
+	Stage    string                        `json:"stage"`
+	Value    string                        `json:"value"`
+	Currency string                        `json:"currency"`
+	Evidence []ModelCitation               `json:"evidence"`
+}
+
+type ModelUsage struct {
+	PromptTokens     *int64   `json:"prompt_tokens"`
+	CompletionTokens *int64   `json:"completion_tokens"`
+	CachedTokens     *int64   `json:"-"`
+	CacheWriteTokens *int64   `json:"-"`
+	Cost             *float64 `json:"cost"`
+	CacheDiscount    *float64 `json:"cache_discount"`
+	GenerationID     string   `json:"-"`
+	Model            string   `json:"-"`
+	Provider         string   `json:"-"`
+}
+
+const submissionStage = "submission"
+
+var namedLot = regexp.MustCompile(`(?i)(?:лот[а-я]*\s+(?:№\s*)?[0-9]|лот[а-я]*\s*№)`)
+
+func ApplyFindings(
+	facts entities.QualificationFacts, evidence EvidenceSet, findings []ModelFinding,
+) entities.QualificationFacts {
+
+	facts.EvidenceComplete = evidence.Complete
+	checkDocumentRules(&facts, evidence, findings)
+	byCode := make(map[string][]ModelFinding, len(findings))
+	for _, finding := range findings {
+		byCode[finding.Code] = append(byCode[finding.Code], finding)
+	}
+	for index, condition := range facts.Conditions {
+		candidates := byCode[condition.Code]
+		if condition.Verdict == entities.QualificationUnknown && !condition.Conflict && len(candidates) == 1 {
+			applyFinding(&facts, evidence, index, candidates[0])
+		}
+	}
+	return facts
+}
+
+func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, index int, finding ModelFinding) {
+	if index == nmcIndex || finding.LotID != facts.LotID || (index == softwareIndex && facts.MixedSubject) {
+		return
+	}
+	proofs := verifiedCitations(finding, evidence)
+	if len(proofs) == 0 || contradictingEvidence(index, finding, evidence) {
+		return
+	}
+	if finding.Verdict != entities.QualificationYes && finding.Verdict != entities.QualificationNo {
+		return
+	}
+	if finding.Verdict == entities.QualificationYes && !evidence.Complete {
+		return
+	}
+	note := findingNote(index, finding, proofs)
+	if note == "" {
+		return
+	}
+	facts.Conditions[index] = entities.QualificationCheck{
+		Code: facts.Conditions[index].Code, Verdict: finding.Verdict, Note: note, Evidence: proofs,
+	}
+}
+
+func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
+	var result []entities.QualificationEvidence
+	for _, citation := range finding.Evidence {
+		quote := strings.Join(strings.Fields(citation.Quote), " ")
+		if len(quote) < 12 || len(quote) > 700 {
+			return nil
+		}
+		matched := false
+		for _, fragment := range set.Fragments {
+			if fragment.ID != citation.ID || !applicableFragment(fragment, finding.LotID) {
+				continue
+			}
+			position := strings.Index(strings.Join(strings.Fields(fragment.Text), " "), quote)
+			if position < 0 || quoteNegated(fragment.Text, quote) {
+				continue
+			}
+			result = append(result, entities.QualificationEvidence{
+				Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID, Quote: quote,
+			})
+			matched = true
+			break
+		}
+		if !matched {
+			return nil
+		}
+	}
+	return result
+}
+
+func applicableFragment(fragment EvidenceFragment, lotID string) bool {
+	if fragment.ambiguousLot {
+		return false
+	}
+	if fragment.LotID != "" {
+		return fragment.LotID == lotID
+	}
+	return !namedLot.MatchString(fragment.Text)
+}
+
+func quoteNegated(text, quote string) bool {
+	text = normalized(strings.Join(strings.Fields(text), " "))
+	quote = normalized(quote)
+	before, after, found := strings.Cut(text, quote)
+	if !found {
+		return true
+	}
+	if strings.HasSuffix(before, "не ") {
+		return true
+	}
+	suffix := strings.TrimLeft(after, " :–—-")
+	return strings.HasPrefix(suffix, "нет") || strings.HasPrefix(suffix, "не ")
+}
+
+func asserted(text, phrase string) bool {
+	return strings.Contains(text, phrase) && !quoteNegated(text, phrase)
+}
+
+func contradictingEvidence(index int, finding ModelFinding, set EvidenceSet) bool {
+	for _, fragment := range set.Fragments {
+		if !applicableFragment(fragment, finding.LotID) {
+			continue
+		}
+		proof := []entities.QualificationEvidence{{Quote: fragment.Text}}
+		switch index {
+		case submissionIndex:
+			if finding.Verdict == entities.QualificationYes && submissionNote(entities.QualificationNo, proof) != "" {
+				return true
+			}
+		case smbIndex:
+			if smbEvidenceConflicts(finding.Verdict, normalized(fragment.Text)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func smbEvidenceConflicts(verdict entities.QualificationVerdict, text string) bool {
+	return (verdict == entities.QualificationYes && smbOnly(text)) ||
+		(verdict == entities.QualificationNo && smbOpen(text))
+}
+
+func findingNote(index int, f ModelFinding, proofs []entities.QualificationEvidence) string {
+	switch index {
+	case softwareIndex:
+		if f.Verdict == entities.QualificationYes && anyProof(proofs, softwareSubject) {
+			return "В источнике прямо указана закупка ПО или лицензии."
+		}
+	case submissionIndex:
+		if f.Stage == submissionStage {
+			return submissionNote(f.Verdict, proofs)
+		}
+	case smbIndex:
+		return smbNote(f.Verdict, proofs)
+	}
+	return ""
+}
+
+func equalAmount(x, y string) bool {
+	a, ok := new(big.Rat).SetString(cleanNumber(x))
+	b, valid := new(big.Rat).SetString(cleanNumber(y))
+	return ok && valid && a.Cmp(b) == 0
+}
+
+func cleanNumber(value string) string {
+	return strings.ReplaceAll(strings.Join(strings.Fields(value), ""), ",", ".")
+}
+
+func absentNMC(text string) bool {
+	return strings.Contains(text, "без нмц") || strings.Contains(text, "нмц не указана") ||
+		strings.Contains(text, "нмц не указано") || strings.Contains(text, "нмц не установлена")
+}
+
+func anyProof(proofs []entities.QualificationEvidence, predicate func(string) bool) bool {
+	for _, proof := range proofs {
+		if predicate(normalized(proof.Quote)) {
+			return true
+		}
+	}
+	return false
+}
+
+func submissionNote(verdict entities.QualificationVerdict, proofs []entities.QualificationEvidence) string {
+	extra := anyProof(proofs, func(text string) bool {
+		for _, line := range strings.Split(text, "\n") {
+			line = strings.TrimSpace(line)
+			if requiresAdditionalDocument(line) || asserted(line, "обеспечение заявки требуется") {
+				return true
+			}
+		}
+		return false
+	})
+	if verdict == entities.QualificationNo && extra {
+		return "В требованиях к подаче указаны дополнительные документы или обеспечение заявки."
+	}
+	if verdict == entities.QualificationYes && !extra && anyProof(proofs, func(text string) bool {
+		return asserted(text, "для участия достаточно коммерческого предложения") ||
+			asserted(text, "при подаче требуется только коммерческое предложение")
+	}) {
+
+		return "Документ подтверждает, что для подачи достаточно КП."
+	}
+	return ""
+}
+
+func smbNote(verdict entities.QualificationVerdict, proofs []entities.QualificationEvidence) string {
+	only, open := anyProof(proofs, smbOnly), anyProof(proofs, smbOpen)
+	if only && !open && verdict == entities.QualificationNo {
+		return "Документ ограничивает участие субъектами МСП."
+	}
+	if open && !only && verdict == entities.QualificationYes {
+		return "Документ подтверждает отсутствие ограничения по МСП."
+	}
+	return ""
+}
+
+func smbOnly(text string) bool {
+	return asserted(text, "только для субъектов мсп") || asserted(text, "только для субъектов малого")
+}
+
+func smbOpen(text string) bool {
+	return asserted(text, "участие открыто для всех поставщиков") ||
+		asserted(text, "ограничение по мсп не установлено")
+}

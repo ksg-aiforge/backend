@@ -1,0 +1,260 @@
+package qualification
+
+import (
+	"context"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	proxyv1 "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
+)
+
+const (
+	openRouterProvider = "openrouter"
+	reasoningLow       = "low"
+	reasoningMedium    = "medium"
+	neuralCallTimeout  = 75 * time.Second
+	firstCallWaitLimit = 30 * time.Second
+	cacheUsageField    = "openrouter.prompt_tokens_details.cached_tokens"
+)
+
+//go:embed prompt.txt
+var prompt string
+
+const findingsSchema = `{
+  "type":"object","additionalProperties":false,"required":["findings"],
+  "properties":{"findings":{"type":"array","items":{
+    "type":"object","additionalProperties":false,
+    "required":["code","verdict","lot_id","stage","value","currency","evidence"],
+    "properties":{
+      "code":{"type":"string","enum":["software_subject","nmc_limit","simplified_submission","smb_open"]},
+      "verdict":{"type":"string","enum":["yes","no","unknown"]},
+      "lot_id":{"type":"string"},
+      "stage":{"type":"string","enum":["submission","performance","unknown"]},
+      "value":{"type":"string"},
+      "currency":{"type":"string"},
+      "evidence":{"type":"array","items":{"type":"object","additionalProperties":false,
+        "required":["id","quote"],"properties":{"id":{"type":"string"},"quote":{"type":"string"}}}}
+    }
+  }}}
+}`
+
+type NeuralSettings struct {
+	Provider    string
+	Model       string
+	Reasoning   string
+	MaxTokens   int32
+	CallTimeout time.Duration
+}
+
+type NeuralProxy struct {
+	client      proxyv1.NeuralProxyAPIClient
+	key         string
+	model       string
+	reasoning   proxyv1.ReasoningEffort
+	maxTokens   int32
+	callTimeout time.Duration
+	version     string
+	session     string
+
+	mu    sync.Mutex
+	first chan struct{}
+	warm  bool
+}
+
+func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings NeuralSettings) (*NeuralProxy, error) {
+	if settings.Provider != openRouterProvider {
+		return nil, errors.New("qualification llm.provider must be openrouter")
+	}
+	model := strings.TrimSpace(settings.Model)
+	if model == "" || settings.MaxTokens <= 0 {
+		return nil, errors.New("qualification llm requires a model and a positive maxTokens")
+	}
+	if strings.TrimSpace(key) == "" {
+		return nil, errors.New("qualification provider key is empty")
+	}
+
+	timeout := settings.CallTimeout
+	if timeout < 0 {
+		return nil, errors.New("qualification neural proxy call timeout cannot be negative")
+	}
+	if timeout == 0 {
+		timeout = neuralCallTimeout
+	}
+
+	effort, err := reasoningEffort(settings.Reasoning)
+	if err != nil {
+		return nil, err
+	}
+	identity := fmt.Sprintf("rules-v3\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
+		documentSourceVersion, settings.Provider, model, effort, settings.MaxTokens, prompt, findingsSchema)
+	version := fingerprintNeuralSettings(identity)
+
+	return &NeuralProxy{
+		client:      client,
+		key:         key,
+		model:       model,
+		reasoning:   effort,
+		maxTokens:   settings.MaxTokens,
+		callTimeout: timeout,
+		version:     version,
+		session:     fingerprintNeuralSettings("ai-forge-procurement-qualification\x00" + version),
+	}, nil
+}
+
+func fingerprintNeuralSettings(identity string) string {
+	digest := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(digest[:])
+}
+
+func reasoningEffort(value string) (proxyv1.ReasoningEffort, error) {
+	switch value {
+	case "off":
+		return proxyv1.ReasoningEffort_REASONING_EFFORT_UNSPECIFIED, nil
+	case "minimal":
+		return proxyv1.ReasoningEffort_REASONING_EFFORT_MINIMAL, nil
+	case reasoningLow:
+		return proxyv1.ReasoningEffort_REASONING_EFFORT_LOW, nil
+	case reasoningMedium:
+		return proxyv1.ReasoningEffort_REASONING_EFFORT_MEDIUM, nil
+	case "high":
+		return proxyv1.ReasoningEffort_REASONING_EFFORT_HIGH, nil
+	default:
+		return 0, errors.New("qualification llm.reasoning must be off, minimal, low, medium or high")
+	}
+}
+
+func (c *NeuralProxy) Version() string {
+	return c.version
+}
+
+func (c *NeuralProxy) Assess(ctx context.Context, input ModelRequest) ([]ModelFinding, ModelUsage, error) {
+	first, err := c.acquire(ctx, firstCallWaitLimit)
+	if err != nil {
+		return nil, ModelUsage{}, err
+	}
+	result, usage, err := c.assess(ctx, input)
+	if first {
+		c.mu.Lock()
+		c.warm = err == nil
+		close(c.first)
+		c.first = nil
+		c.mu.Unlock()
+	}
+	return result, usage, err
+}
+
+func (c *NeuralProxy) acquire(ctx context.Context, wait time.Duration) (bool, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for {
+		if err := waitCtx.Err(); err != nil {
+			return false, err
+		}
+		c.mu.Lock()
+		first := c.first
+		switch {
+		case c.warm:
+			c.mu.Unlock()
+			return false, nil
+		case first == nil:
+			c.first = make(chan struct{})
+			c.mu.Unlock()
+			return true, nil
+		default:
+			c.mu.Unlock()
+		}
+		select {
+		case <-waitCtx.Done():
+			return false, waitCtx.Err()
+		case <-first:
+		}
+	}
+}
+
+func (c *NeuralProxy) assess(ctx context.Context, input ModelRequest) ([]ModelFinding, ModelUsage, error) {
+	usage := ModelUsage{Model: c.model}
+	suffix, err := json.Marshal(input)
+	if err != nil {
+		return nil, usage, fmt.Errorf("encoding qualification input: %w", err)
+	}
+
+	request := &proxyv1.ChatRequest{
+		Provider:        proxyv1.Provider_PROVIDER_OPENROUTER,
+		Model:           c.model,
+		SessionId:       proto.String(c.session),
+		ReasoningEffort: c.reasoning,
+		MaxTokens:       proto.Int32(c.maxTokens),
+		Messages: []*proxyv1.Message{
+			{Role: proxyv1.Role_ROLE_SYSTEM, Content: prompt},
+			{Role: proxyv1.Role_ROLE_USER, Content: string(suffix)},
+		},
+		ResponseFormat: &proxyv1.ResponseFormat{
+			Kind:   proxyv1.ResponseFormat_KIND_JSON_SCHEMA,
+			Name:   "procurement_findings",
+			Schema: findingsSchema,
+		},
+		Strictness: &proxyv1.Strictness{StructuredOutput: proxyv1.StrictnessLevel_STRICTNESS_LEVEL_REQUIRE},
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.callTimeout)
+	defer cancel()
+	outgoing := metadata.AppendToOutgoingContext(ctx, "x-provider-key", c.key)
+	response, err := c.client.Chat(outgoing, request)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, usage, ctx.Err()
+		}
+		return nil, usage, fmt.Errorf("calling qualification chat through NeuralProxy: %s", status.Code(err))
+	}
+	if response.GetModel() != c.model {
+		return nil, usage, errors.New("NeuralProxy returned a different qualification model")
+	}
+	usage = neuralUsage(response)
+	if response.GetFinishReason() != proxyv1.FinishReason_FINISH_REASON_STOP ||
+		!response.GetStructuredOutput().GetValid() {
+
+		return nil, usage, errors.New("NeuralProxy did not complete a valid qualification response")
+	}
+
+	findings, err := decodeFindings(response.GetContent())
+	return findings, usage, err
+}
+
+func neuralUsage(response *proxyv1.ChatResponse) ModelUsage {
+	result := ModelUsage{Model: response.GetModel()}
+	if usage := response.GetUsage(); usage != nil {
+		result.PromptTokens = proto.Int64(usage.GetPromptTokens())
+		result.CompletionTokens = proto.Int64(usage.GetCompletionTokens())
+		_, reported := usage.GetProviderRaw()[cacheUsageField]
+		if reported || usage.GetCachedTokens() > 0 {
+			result.CachedTokens = proto.Int64(usage.GetCachedTokens())
+		}
+	}
+	return result
+}
+
+func decodeFindings(content string) ([]ModelFinding, error) {
+	var answer struct {
+		Findings []ModelFinding `json:"findings"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(content))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&answer); err != nil || answer.Findings == nil || len(answer.Findings) > 4 {
+		return nil, errors.New("invalid qualification response")
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("unexpected data after qualification findings")
+	}
+	return answer.Findings, nil
+}

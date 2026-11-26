@@ -1,0 +1,14 @@
+version: v1
+managed:
+  enabled: true
+  go_package_prefix:
+    default: git.limits.run/ksg/ai_forge/backend/gen
+    except:
+      - buf.build/googleapis/googleapis
+plugins:
+  - name: go
+    out: ./gen
+    opt: paths=source_relative
+  - name: go-grpc
+    out: ./gen
+    opt: paths=source_relative

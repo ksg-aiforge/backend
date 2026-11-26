@@ -42,11 +42,13 @@ func (f *Flags) Logger() *slog.Logger {
 }
 
 type Config struct {
-	Cockroach   *cockroach.Config        `yaml:"cockroach"`
-	S3          *s3.Config               `yaml:"s3"`
-	Health      *health.HTTPConfig       `yaml:"health"`
-	Metrics     *metricserver.HTTPConfig `yaml:"metrics"`
-	Procurement ProcurementConfig        `yaml:"procurement"`
+	Cockroach   *cockroach.Config         `yaml:"cockroach"`
+	S3          *s3.Config                `yaml:"s3"`
+	Health      *health.HTTPConfig        `yaml:"health"`
+	Metrics     *metricserver.HTTPConfig  `yaml:"metrics"`
+	Procurement ProcurementConfig         `yaml:"procurement"`
+	NeuralProxy *NeuralProxyConfig        `yaml:"neuralProxy"`
+	LLMStages   map[string]LLMStageConfig `yaml:"llmStages"`
 }
 
 type Schedule struct {
@@ -59,10 +61,12 @@ type Schedule struct {
 type ProcurementConfig struct {
 	Schedule `yaml:",inline"`
 
-	Sources             []SourceConfig `yaml:"sources"`
-	AllowPartialSources bool           `yaml:"allowPartialSources"`
-	CardWorkers         int            `yaml:"cardWorkers"`
-	AttachmentWorkers   int            `yaml:"attachmentWorkers"`
+	Sources              []SourceConfig       `yaml:"sources"`
+	AllowPartialSources  bool                 `yaml:"allowPartialSources"`
+	CardWorkers          int                  `yaml:"cardWorkers"`
+	AttachmentWorkers    int                  `yaml:"attachmentWorkers"`
+	QualificationWorkers int                  `yaml:"qualificationWorkers"`
+	Qualification        *QualificationConfig `yaml:"qualification"`
 }
 
 type SourceConfig struct {

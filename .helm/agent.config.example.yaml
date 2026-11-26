@@ -26,7 +26,22 @@ metrics:
   writeTimeout: 10s
   idleTimeout: 30s
 
+neuralProxy:
+  endpoint: neural-proxy.common.svc.cluster.local:9090
+  callTimeout: 75s
+
+llmStages:
+  procurementQualification:
+    provider: openrouter
+    model: openai/gpt-oss-20b
+    reasoning: low
+    maxTokens: 2800
+    key: ""
+
 procurement:
+  qualificationWorkers: 0
+  qualification:
+    converterUrl: http://service.converter.svc.cluster.local:8080
   discoveryInterval: 15m
   refreshInterval: 1h
   reconcileInterval: 24h
