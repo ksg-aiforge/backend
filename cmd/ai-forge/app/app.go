@@ -1,0 +1,21 @@
+package app
+
+import (
+	"github.com/spf13/cobra"
+
+	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/agent"
+	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/initial"
+)
+
+func NewCommand(version string) *cobra.Command {
+	command := &cobra.Command{
+		Use:          "ai-forge",
+		Short:        "AI Forge procurement ingestion",
+		Version:      version,
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+	}
+	command.AddCommand(agent.NewCommand(version), initial.NewCommand(version))
+
+	return command
+}

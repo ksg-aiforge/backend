@@ -1,0 +1,182 @@
+package agent
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/spf13/pflag"
+	"gopkg.in/yaml.v3"
+
+	"git.limits.run/ksg/ai_forge/backend/pkg/cockroach"
+	"git.limits.run/ksg/ai_forge/backend/pkg/health"
+	"git.limits.run/ksg/ai_forge/backend/pkg/metricserver"
+	"git.limits.run/ksg/ai_forge/backend/pkg/s3"
+)
+
+type Flags struct {
+	Config string
+	debug  bool
+}
+
+func NewFlags() Flags {
+	return Flags{Config: "/etc/ai-forge/agent.yaml"}
+}
+
+func (f *Flags) Register(flags *pflag.FlagSet) {
+	flags.StringVarP(&f.Config, "config", "c", f.Config, "path to the application YAML configuration")
+	flags.BoolVar(&f.debug, "debug", f.debug, "enable verbose logging")
+}
+
+func (f *Flags) Logger() *slog.Logger {
+	level := slog.LevelInfo
+	if f.debug {
+		level = slog.LevelDebug
+	}
+
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+}
+
+type Config struct {
+	Cockroach   *cockroach.Config        `yaml:"cockroach"`
+	S3          *s3.Config               `yaml:"s3"`
+	Health      *health.HTTPConfig       `yaml:"health"`
+	Metrics     *metricserver.HTTPConfig `yaml:"metrics"`
+	Procurement ProcurementConfig        `yaml:"procurement"`
+}
+
+type Schedule struct {
+	DiscoveryInterval time.Duration `yaml:"discoveryInterval"`
+	RefreshInterval   time.Duration `yaml:"refreshInterval"`
+	ReconcileInterval time.Duration `yaml:"reconcileInterval"`
+	Overlap           time.Duration `yaml:"overlap"`
+}
+
+type ProcurementConfig struct {
+	Schedule `yaml:",inline"`
+
+	Sources []SourceConfig `yaml:"sources"`
+}
+
+type SourceConfig struct {
+	Schedule `yaml:",inline"`
+
+	ID       string `yaml:"id"`
+	Endpoint string `yaml:"endpoint"`
+}
+
+func LoadConfig(path string) (*Config, error) {
+	root, err := ReadConfigNode(path)
+	if err != nil {
+		return nil, err
+	}
+
+	return DecodeConfigNode(root)
+}
+
+// ReadConfigNode extracts a shared YAML mapping for both application commands.
+func ReadConfigNode(path string) (*yaml.Node, error) {
+	file, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		return nil, fmt.Errorf("opening config file: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+
+	var document yaml.Node
+	if err = yaml.NewDecoder(file).Decode(&document); err != nil {
+		return nil, fmt.Errorf("reading application YAML: %w", err)
+	}
+	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
+		return nil, errors.New("application YAML must contain a mapping")
+	}
+
+	return document.Content[0], nil
+}
+
+func DecodeConfigNode(node *yaml.Node) (*Config, error) {
+	if node == nil || node.Kind != yaml.MappingNode || len(node.Content) == 0 {
+		return nil, errors.New("application YAML must contain a non-empty mapping")
+	}
+
+	var config Config
+	if err := node.Decode(&config); err != nil {
+		return nil, fmt.Errorf("decoding agent config: %w", err)
+	}
+	if err := config.Procurement.applyDefaults(); err != nil {
+		return nil, fmt.Errorf("validating procurement config: %w", err)
+	}
+	if config.Health == nil {
+		config.Health = &health.HTTPConfig{Address: ":8081"}
+	}
+	if config.Metrics == nil {
+		config.Metrics = &metricserver.HTTPConfig{Address: ":9090"}
+	}
+	if config.Health.Address == "" {
+		config.Health.Address = ":8081"
+	}
+	if config.Metrics.Address == "" {
+		config.Metrics.Address = ":9090"
+	}
+	if config.Health.ReadTimeout == 0 {
+		config.Health.ReadTimeout = 5 * time.Second
+	}
+	if config.Metrics.ReadTimeout == 0 {
+		config.Metrics.ReadTimeout = 5 * time.Second
+	}
+
+	return &config, nil
+}
+
+func (c *ProcurementConfig) applyDefaults() error {
+	if c.Schedule.hasNegativeDuration() {
+		return errors.New("procurement intervals cannot be negative")
+	}
+
+	c.Schedule.setDefaults(Schedule{
+		DiscoveryInterval: 15 * time.Minute,
+		RefreshInterval:   time.Hour,
+		ReconcileInterval: 24 * time.Hour,
+		Overlap:           time.Hour,
+	})
+
+	ids := make(map[string]struct{}, len(c.Sources))
+	for i := range c.Sources {
+		source := &c.Sources[i]
+		if source.ID == "" || strings.TrimSpace(source.ID) != source.ID {
+			return fmt.Errorf("invalid procurement source ID at index %d", i)
+		}
+		if _, exists := ids[source.ID]; exists {
+			return fmt.Errorf("duplicate procurement source %q", source.ID)
+		}
+		if source.Schedule.hasNegativeDuration() {
+			return fmt.Errorf("procurement source %q has a negative interval", source.ID)
+		}
+		ids[source.ID] = struct{}{}
+		source.Schedule.setDefaults(c.Schedule)
+	}
+
+	return nil
+}
+
+func (s *Schedule) hasNegativeDuration() bool {
+	return s.DiscoveryInterval < 0 || s.RefreshInterval < 0 || s.ReconcileInterval < 0 || s.Overlap < 0
+}
+
+func (s *Schedule) setDefaults(defaults Schedule) {
+	if s.DiscoveryInterval == 0 {
+		s.DiscoveryInterval = defaults.DiscoveryInterval
+	}
+	if s.RefreshInterval == 0 {
+		s.RefreshInterval = defaults.RefreshInterval
+	}
+	if s.ReconcileInterval == 0 {
+		s.ReconcileInterval = defaults.ReconcileInterval
+	}
+	if s.Overlap == 0 {
+		s.Overlap = defaults.Overlap
+	}
+}
