@@ -61,6 +61,20 @@ func (s *Storage) SeedFile(
 	return inserted, already, nil
 }
 
+func (s *Storage) SeededFiles(ctx context.Context) (map[string]struct{}, error) {
+	var files []string
+	if err := s.connection(ctx).SelectContext(ctx, &files, "SELECT file FROM catalog_seed"); err != nil {
+		return nil, fmt.Errorf("listing catalog seed files: %w", err)
+	}
+
+	seeded := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		seeded[file] = struct{}{}
+	}
+
+	return seeded, nil
+}
+
 func (s *Storage) seedBatch(ctx context.Context, batch []entities.CatalogSeedURL) (int, error) {
 	var query strings.Builder
 	args := make([]any, 0, len(batch)*2)
@@ -133,6 +147,17 @@ func (s *Storage) Claim(ctx context.Context, limit int, lease time.Duration) ([]
 	})
 
 	return claims, nil
+}
+
+func (s *Storage) HasPending(ctx context.Context) (bool, error) {
+	var pending bool
+	err := s.connection(ctx).GetContext(ctx, &pending,
+		"SELECT EXISTS (SELECT 1 FROM catalog_work WHERE retry_at IS NOT NULL)")
+	if err != nil {
+		return false, fmt.Errorf("checking pending catalog work: %w", err)
+	}
+
+	return pending, nil
 }
 
 func (s *Storage) Fail(ctx context.Context, claim entities.CatalogClaim, failure entities.CatalogFailure) error {

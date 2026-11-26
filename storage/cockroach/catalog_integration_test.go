@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/manager/catalog"
 	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
@@ -69,6 +70,88 @@ func (f catalogFixture) workRows(t *testing.T) int {
 	))
 
 	return count
+}
+
+func TestCatalogPendingIncludesFutureRetriesAndLeases(t *testing.T) {
+	f := newCatalogFixture(t)
+	ctx := t.Context()
+	urls := f.urls(1, catalogTestPriority)
+	_, _, err := f.db.SeedFile(ctx, f.prefix+"pending", urls, false)
+	require.NoError(t, err)
+	claims, err := f.db.Claim(ctx, 1, time.Minute)
+	require.NoError(t, err)
+	require.Len(t, claims, 1)
+	require.Equal(t, urls[0].URL, claims[0].URL)
+	requirePending := func(want bool) {
+		t.Helper()
+		pending, pendingErr := f.db.HasPending(ctx)
+		require.NoError(t, pendingErr)
+		require.Equal(t, want, pending)
+	}
+	requirePending(true)
+	claimsWhileLeased, err := f.db.Claim(ctx, 1, time.Minute)
+	require.NoError(t, err)
+	require.Empty(t, claimsWhileLeased)
+
+	future := time.Now().Add(time.Hour)
+	require.NoError(t, f.db.Fail(ctx, claims[0], entities.CatalogFailure{Reason: "network", RetryAt: &future}))
+	requirePending(true)
+	claimsWhileDelayed, err := f.db.Claim(ctx, 1, time.Minute)
+	require.NoError(t, err)
+	require.Empty(t, claimsWhileDelayed)
+
+	_, err = f.db.db.ExecContext(ctx, "UPDATE catalog_work SET retry_at = now() WHERE url = $1", urls[0].URL)
+	require.NoError(t, err)
+	claims, err = f.db.Claim(ctx, 1, time.Minute)
+	require.NoError(t, err)
+	require.Len(t, claims, 1)
+	require.NoError(t, f.db.Fail(ctx, claims[0], entities.CatalogFailure{Reason: "redirected"}))
+	requirePending(false)
+}
+
+type catalogFetcher func(context.Context, string) ([]byte, error)
+
+func (f catalogFetcher) Fetch(ctx context.Context, url string) ([]byte, error) { return f(ctx, url) }
+
+func TestCatalogCrawlOnceResumesExpiredLease(t *testing.T) {
+	f := newCatalogFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	urls := f.urls(2, catalogTestPriority)
+	_, _, err := f.db.SeedFile(ctx, f.prefix+"resume", urls, false)
+	require.NoError(t, err)
+	previous, err := f.db.Claim(ctx, 2, time.Minute)
+	require.NoError(t, err)
+	require.Len(t, previous, 2)
+	require.NoError(t, f.db.Complete(ctx, previous[0], entities.CatalogProduct{
+		ProductID: 9_000_000_070,
+		URL:       previous[0].URL,
+		Name:      "saved before interruption",
+	}))
+	f.expireLease(t, previous[1].URL)
+
+	err = catalog.New(f.db, nil).CrawlOnce(ctx, catalog.CrawlSettings{
+		Workers:  2,
+		Batch:    1,
+		IdleWait: 5 * time.Millisecond,
+		SkipRaw:  true,
+		Fetcher: catalogFetcher(func(_ context.Context, url string) ([]byte, error) {
+			if url != previous[1].URL {
+				return nil, fmt.Errorf("unexpected fetch of %s", url)
+			}
+			return []byte("saved after restart"), nil
+		}),
+		Parse: func(page []byte, url string) (entities.CatalogProduct, error) {
+			return entities.CatalogProduct{ProductID: 9_000_000_071, URL: url, Name: string(page)}, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Zero(t, f.workRows(t))
+	var names []string
+	err = f.db.db.SelectContext(ctx, &names,
+		"SELECT name FROM catalog_products WHERE url LIKE $1 ORDER BY url", f.prefix+"%")
+	require.NoError(t, err)
+	require.Equal(t, []string{"saved before interruption", "saved after restart"}, names)
 }
 
 func TestCatalogClaimFollowsPriorityAndURL(t *testing.T) {
@@ -407,4 +490,25 @@ func TestCatalogEnsureCategoriesAreStable(t *testing.T) {
 	}
 	require.Contains(t, again, [2]string{first, "C"})
 	require.NotContains(t, distinct, again[[2]string{first, "C"}])
+}
+
+func TestCatalogSeededFilesListsPlainAndTrialKeys(t *testing.T) {
+	f := newCatalogFixture(t)
+	ctx := t.Context()
+	plain, trial := f.prefix+"plain.xml", f.prefix+"trial.xml#limit=5"
+
+	before, err := f.db.SeededFiles(ctx)
+	require.NoError(t, err)
+	require.NotContains(t, before, plain)
+
+	_, _, err = f.db.SeedFile(ctx, plain, f.urls(2, catalogTestPriority), false)
+	require.NoError(t, err)
+	_, _, err = f.db.SeedFile(ctx, trial, f.urls(1, catalogTestPriority), false)
+	require.NoError(t, err)
+
+	after, err := f.db.SeededFiles(ctx)
+	require.NoError(t, err)
+	require.Contains(t, after, plain)
+	require.Contains(t, after, trial)
+	require.NotContains(t, after, f.prefix+"trial.xml", "a trial key must not count as the plain file")
 }

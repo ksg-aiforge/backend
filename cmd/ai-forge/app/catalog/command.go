@@ -3,6 +3,7 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -31,8 +32,7 @@ const (
 	metricsPeriod  = 30 * time.Second
 )
 
-// NewCommand builds `ai-forge catalog` and its `status` and `feed` subcommands. The config and debug flags are
-// shared by all three; the crawl parameters belong to the service itself.
+// NewCommand builds the catalog commands with shared config and debug flags.
 func NewCommand(version string) *cobra.Command {
 	flags := agent.NewFlags()
 	options := newOptions()
@@ -58,9 +58,60 @@ func NewCommand(version string) *cobra.Command {
 	}
 	flags.Register(command.PersistentFlags())
 	options.register(command.Flags())
-	command.AddCommand(newStatusCommand(&flags), newFeedCommand(&flags))
+	command.AddCommand(newImportCommand(&flags, version), newStatusCommand(&flags), newFeedCommand(&flags))
 
 	return command
+}
+
+// errSeedDone stops the group after `--seed only` has queued the files; run turns it into a clean exit.
+var errSeedDone = errors.New("seeding finished")
+
+// logResume tells in one line that the service continues with the stored queue rather than starting an import.
+func logResume(ctx context.Context, log *slog.Logger, source counterSource) {
+	counters, err := source.Counters(ctx)
+	if err != nil {
+		log.WarnContext(ctx, "reading catalog counters at start", slog.Any("error", err))
+
+		return
+	}
+
+	log.InfoContext(ctx, fmt.Sprintf("resuming crawl: queued=%d, leased=%d, products=%d",
+		sumCounts(counters.Queued), sumCounts(counters.Leased), counters.Products))
+}
+
+// seedQueue runs the seeding step of the chosen mode. done tells that the process has nothing else to do
+// (--seed only); a failed file in that mode is an error, because the one-off run has to be complete.
+func seedQueue(ctx context.Context, log *slog.Logger, seeder *catalogsvc.Seeder, mode string) (bool, error) {
+	if mode == seedOff {
+		log.InfoContext(ctx, "seeding is off: the sitemap is not read")
+
+		return false, nil
+	}
+
+	report, err := seeder.Run(ctx)
+	if err != nil && ctx.Err() == nil {
+		log.WarnContext(ctx, "seeding catalog queue", slog.Any("error", err))
+	}
+	log.InfoContext(ctx, "catalog seeding finished",
+		slog.Int("files", report.Files), slog.Int("skipped", report.Skipped), slog.Int("inserted", report.Inserted))
+
+	if mode != seedOnly {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("seeding catalog queue: %w", err)
+	}
+
+	return true, nil
+}
+
+func sumCounts(byPriority map[int]int64) int64 {
+	var total int64
+	for _, count := range byPriority {
+		total += count
+	}
+
+	return total
 }
 
 func run(ctx context.Context, config *config, options Options, spacing time.Duration, log *slog.Logger) error {
@@ -83,38 +134,23 @@ func run(ctx context.Context, config *config, options Options, spacing time.Dura
 	metrics := newMetrics(registry)
 
 	crawler := manager.New(store, s3Storage.New(client))
-	fetcher := catalogsvc.NewFetcher(
-		source.NewPublicClientWithConns(pageTimeout, spacing, options.Workers), options.UserAgent,
-	)
-	sitemapClient := source.NewPublicClientWithConns(sitemapTimeout, 0, 1)
-	seeder := catalogsvc.NewSeeder(sitemapClient, store, catalogsvc.SeederSettings{
-		BaseURL:         options.BaseURL,
-		UserAgent:       options.UserAgent,
-		PriorityVendors: options.vendors(),
-		SeedLimit:       options.SeedLimit,
-		Force:           options.Reseed,
-		Logger:          log,
-	})
+	settings := options.crawlSettings(spacing, log)
+	seeder := newSeeder(store, options, log)
 
 	// Seeding and crawling share one service: the group stops everything when any service returns, and Crawl
 	// only returns once the context ends, including while it is paused after a burst of failures.
 	service := runtime.ServiceFunc(func(ctx context.Context) error {
-		report, seedErr := seeder.Run(ctx)
-		if seedErr != nil && ctx.Err() == nil {
-			log.WarnContext(ctx, "seeding catalog queue", slog.Any("error", seedErr))
-		}
-		log.InfoContext(ctx, "catalog seeding finished",
-			slog.Int("files", report.Files), slog.Int("skipped", report.Skipped), slog.Int("inserted", report.Inserted))
+		logResume(ctx, log, store)
 
-		return crawler.Crawl(ctx, manager.CrawlSettings{
-			Fetcher:         fetcher,
-			PageTimeout:     pageTimeout,
-			Workers:         options.Workers,
-			MaxFailureRatio: options.MaxFailureRatio,
-			Pause:           options.FailurePause,
-			SkipRaw:         !options.StoreRaw,
-			Logger:          log,
-		})
+		if done, seedErr := seedQueue(ctx, log, seeder, options.Seed); seedErr != nil || done {
+			if seedErr != nil {
+				return seedErr
+			}
+
+			return errSeedDone
+		}
+
+		return crawler.Crawl(ctx, settings)
 	})
 
 	services := []runtime.Service{
@@ -132,9 +168,34 @@ func run(ctx context.Context, config *config, options Options, spacing time.Dura
 	if err != nil {
 		return fmt.Errorf("assembling catalog runtime: %w", err)
 	}
-	if err = process.Run(ctx); err != nil {
+	if err = process.Run(ctx); err != nil && !errors.Is(err, errSeedDone) {
 		return fmt.Errorf("running catalog crawler: %w", err)
 	}
 
 	return nil
+}
+
+func newSeeder(store catalogsvc.SeedStore, options Options, log *slog.Logger) *catalogsvc.Seeder {
+	client := source.NewPublicClientWithConns(sitemapTimeout, 0, 1)
+	return catalogsvc.NewSeeder(client, store, catalogsvc.SeederSettings{
+		BaseURL:         options.BaseURL,
+		UserAgent:       options.UserAgent,
+		PriorityVendors: options.vendors(),
+		SeedLimit:       options.SeedLimit,
+		Force:           options.Reseed,
+		Logger:          log,
+	})
+}
+
+func (o *Options) crawlSettings(spacing time.Duration, log *slog.Logger) manager.CrawlSettings {
+	client := source.NewPublicClientWithConns(pageTimeout, spacing, o.Workers)
+	return manager.CrawlSettings{
+		Fetcher:         catalogsvc.NewFetcher(client, o.UserAgent),
+		PageTimeout:     pageTimeout,
+		Workers:         o.Workers,
+		MaxFailureRatio: o.MaxFailureRatio,
+		Pause:           o.FailurePause,
+		SkipRaw:         !o.StoreRaw,
+		Logger:          log,
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
 )
@@ -14,6 +15,19 @@ import (
 // DefaultMaxBodyBytes caps one card page. source.Fetch would read up to 8 MiB per request, which the memory
 // budget of 16 workers does not allow; real cards are well below this.
 const DefaultMaxBodyBytes = 3 << 20
+
+// ErrRedirected means the site answered with a redirect to a different page (another path, or another host).
+// A redirect that only changes the query, such as ?redirect=1, or the trailing slash does not count.
+var ErrRedirected = errors.New("catalog page redirected to another page")
+
+// RedirectError carries the address the redirects ended at; it matches ErrRedirected.
+type RedirectError struct {
+	FinalURL string
+}
+
+func (e *RedirectError) Error() string { return "catalog page redirected to " + e.FinalURL }
+
+func (e *RedirectError) Is(target error) bool { return target == ErrRedirected }
 
 // Fetcher downloads card pages. The client decides how fast: give it source.NewPublicClientWithConns.
 // Accept-Encoding is left to the transport, which unpacks gzip by itself.
@@ -44,7 +58,7 @@ func NewFetcher(client *http.Client, userAgent string, options ...FetcherOption)
 	return fetcher
 }
 
-// Fetch returns the page body; any answer other than 200 comes back as *source.HTTPError, a body above the
+// Fetch returns the page body; a redirect to another page comes back as ErrRedirected (see RedirectError); any answer other than 200 comes back as *source.HTTPError, a body above the
 // limit as source.ErrBodyTooLarge.
 func (f *Fetcher) Fetch(ctx context.Context, pageURL string) ([]byte, error) {
 	address, err := url.Parse(pageURL)
@@ -72,6 +86,10 @@ func (f *Fetcher) Fetch(ctx context.Context, pageURL string) ([]byte, error) {
 	}
 	defer func() { _ = response.Body.Close() }()
 
+	if final := response.Request; final != nil && final.URL != nil && movedElsewhere(address, final.URL) {
+		return nil, fmt.Errorf("fetching catalog page: %w", &RedirectError{FinalURL: final.URL.String()})
+	}
+
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fetching catalog page: %w", source.ResponseError(response))
 	}
@@ -82,4 +100,14 @@ func (f *Fetcher) Fetch(ctx context.Context, pageURL string) ([]byte, error) {
 	}
 
 	return body, nil
+}
+
+// movedElsewhere tells whether the redirects led to another page: a different host or path. The query and
+// the trailing slash are ignored.
+func movedElsewhere(requested, final *url.URL) bool {
+	if !strings.EqualFold(requested.Host, final.Host) {
+		return true
+	}
+
+	return strings.TrimRight(requested.Path, "/") != strings.TrimRight(final.Path, "/")
 }

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -12,6 +13,16 @@ import (
 const (
 	defaultBaseURL   = "https://store.softline.ru"
 	defaultUserAgent = "AIForgeCatalog/1.0 (+https://git.limits.run/ksg/ai_forge)"
+)
+
+// Seed modes of --seed.
+const (
+	// seedAuto queues the sitemap files that were not seeded before, then crawls.
+	seedAuto = "auto"
+	// seedOff only crawls the stored queue and does not touch the sitemap at all.
+	seedOff = "off"
+	// seedOnly seeds the queue and exits.
+	seedOnly = "only"
 )
 
 // Options are the crawl parameters taken from the command line; the Helm values pass them as arguments.
@@ -25,6 +36,7 @@ type Options struct {
 	PriorityVendors string
 	SeedLimit       int
 	Reseed          bool
+	Seed            string
 	StoreRaw        bool
 }
 
@@ -37,6 +49,7 @@ func newOptions() Options {
 		MaxFailureRatio: 0.5,
 		FailurePause:    10 * time.Minute,
 		StoreRaw:        true,
+		Seed:            seedAuto,
 	}
 }
 
@@ -54,6 +67,9 @@ func (o *Options) register(flags *pflag.FlagSet) {
 	flags.IntVar(&o.SeedLimit, "seed-limit", o.SeedLimit,
 		"take only this many URLs from each sitemap file (0 means all)")
 	flags.BoolVar(&o.Reseed, "reseed", o.Reseed, "queue sitemap files again even if they were seeded before")
+	flags.StringVar(&o.Seed, "seed", o.Seed,
+		"sitemap seeding: auto (queue only files not seeded before, then crawl), off (only crawl the stored queue), "+
+			"only (seed and exit)")
 	flags.BoolVar(&o.StoreRaw, "store-raw", o.StoreRaw, "keep the downloaded HTML of every page in object storage")
 }
 
@@ -79,6 +95,14 @@ func (o *Options) validate() (time.Duration, error) {
 	}
 	if o.SeedLimit < 0 {
 		return 0, errors.New("seed-limit cannot be negative")
+	}
+	switch o.Seed {
+	case seedAuto, seedOff, seedOnly:
+	default:
+		return 0, fmt.Errorf("seed must be %s, %s or %s, got %q", seedAuto, seedOff, seedOnly, o.Seed)
+	}
+	if o.Seed == seedOff && o.Reseed {
+		return 0, errors.New("reseed has no effect with --seed off")
 	}
 	if strings.TrimSpace(o.UserAgent) == "" {
 		return 0, errors.New("user-agent must not be empty")

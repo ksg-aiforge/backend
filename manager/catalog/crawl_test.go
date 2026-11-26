@@ -385,6 +385,31 @@ func TestCrawlUnparsablePagesAreFinalRefusals(t *testing.T) {
 	}
 }
 
+func TestCrawlRedirectedPageIsFinalRefusal(t *testing.T) {
+	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/family/" {
+			_, _ = w.Write([]byte("<html><body>family page</body></html>"))
+
+			return
+		}
+		http.Redirect(w, r, "/family/?redirect=1", http.StatusMovedPermanently)
+	}, "/vendor/card-777/")
+
+	u := "/vendor/card-777/"
+	h.run(catalog.CrawlSettings{Workers: 1}, func() bool { _, ok := h.store.failure(h.server.URL + u); return ok })
+
+	failure, _ := h.store.failure(h.server.URL + u)
+	if failure.Reason != "redirected" || failure.RetryAt != nil {
+		t.Fatalf("got %+v, want final redirected", failure)
+	}
+	if len(h.store.products) != 0 {
+		t.Fatalf("a redirected page must not produce a product: %+v", h.store.products)
+	}
+	if !strings.Contains(h.log.String(), h.server.URL+"/family/?redirect=1") {
+		t.Fatalf("log lacks the final address: %s", h.log.String())
+	}
+}
+
 func TestCrawlStorageErrorIsRetriedWithoutProduct(t *testing.T) {
 	h := newHarness(t, servePage(fixturePage(t, zohoPage)), zohoPath)
 	h.objects.err = errors.New("s3 down")
@@ -423,7 +448,8 @@ func TestCrawlPausesWhenTooManyRequestsFail(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 
-			return len(times) >= 40
+			// The fake store never expires claims left behind by a paused worker.
+			return len(times) >= 20
 		})
 
 	if !strings.Contains(h.log.String(), "crawler paused") {

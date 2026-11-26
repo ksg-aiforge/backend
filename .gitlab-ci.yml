@@ -41,7 +41,13 @@ build_selectel:
         --local dockerfile=.docker \
         --opt filename=Dockerfile \
         --opt build-arg:DOCKER_TAG="$DOCKER_TAG" \
+        --metadata-file catalog-image.json \
         --output "type=image,name=$DESTINATION,push=true"
+      printf '%s\n' "${DESTINATION%:*}" > catalog-image-repository.txt
+  artifacts:
+    paths:
+      - catalog-image.json
+      - catalog-image-repository.txt
 
 config_selectel:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
@@ -76,7 +82,8 @@ deploy_selectel:
   tags:
     - selectel
   needs:
-    - build_selectel
+    - job: build_selectel
+      artifacts: false
     - job: config_selectel
       artifacts: true
   resource_group: ai-forge-agent
@@ -106,85 +113,42 @@ deploy_selectel:
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
 
-# The catalog release has no migration hook: deploy_selectel (agent init) applies the schema first, which is
-# why this job waits for it (no artifacts are needed from it).
-deploy_catalog:
+# The agent deployment applies migrations before any catalog command opens the database.
+.catalog_job:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
   stage: deploy
   tags:
     - selectel
   needs:
-    - build_selectel
+    - job: build_selectel
+      artifacts: true
     - job: config_selectel
       artifacts: true
     - job: deploy_selectel
       artifacts: false
-  variables:
-    PROJECT_NAME: ai-forge-catalog
-    VALUES_FILE: .helm/values.ai-forge.catalog.yaml
-  resource_group: ai-forge-catalog
-  environment:
-    name: ai-forge-catalog
   when: manual
   allow_failure: true
+
+catalog_import:
+  extends: .catalog_job
+  resource_group: ai-forge-catalog
   script:
-    - |
-      set -eu
-      : "${PLATFORM_CONFIG_NAME:?Missing ConfigMap name from config_selectel}"
-      live_ref="$(git ls-remote --exit-code origin "refs/heads/$CI_DEFAULT_BRANCH" 2>/dev/null)" || {
-        echo "Cannot verify the current default-branch revision" >&2
-        exit 1
-      }
-      live_sha="$(printf '%s' "$live_ref" | cut -f1)"
-      if [ "$live_sha" != "$CI_COMMIT_SHA" ]; then
-        echo "This pipeline has been superseded by a newer default-branch revision" >&2
-        exit 1
-      fi
-      printf '%s' "$SCR_PASS" | helm registry login cr.selcloud.ru --username "$SCR_USER" --password-stdin
-      helm upgrade --install "$PROJECT_NAME" oci://cr.selcloud.ru/helm-chart/limits-chart \
-        --namespace "$NAMESPACE" \
-        --version "$CHART_VERSION_SELECTEL" \
-        --values "$VALUES_FILE" \
-        --atomic --timeout "$HELM_TIMEOUT" --history-max 3 \
-        --set-string "image.repository=$SCR_URL/limits-registry/$IMAGE_NAME" \
-        --set-string "image.tag=$DOCKER_TAG" \
-        --set-string "imagePullSecrets[0].name=craas-auth" \
-        --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
+    - bash scripts/deploy/catalog_job.sh import
 
 catalog_status:
-  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
-  stage: deploy
-  tags:
-    - selectel
-  needs: []
-  when: manual
-  allow_failure: true
+  extends: .catalog_job
+  timeout: 7m
   script:
-    - kubectl -n "$NAMESPACE" exec deploy/ai-forge-catalog -- ai-forge catalog status --config /opt/ai-forge/agent.yaml
+    - bash scripts/deploy/catalog_job.sh status
 
 catalog_feed:
-  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
-  stage: deploy
-  tags:
-    - selectel
-  needs: []
-  when: manual
-  allow_failure: true
+  extends: .catalog_job
+  timeout: 32m
   script:
-    # latest.xml is overwritten only when CATALOG_FEED_PUBLISH_LATEST=true is set for the run (production run).
-    - |
-      set -eu
-      publish=""
-      if [ "${CATALOG_FEED_PUBLISH_LATEST:-false}" = "true" ]; then publish="--publish-latest"; fi
-      kubectl -n "$NAMESPACE" exec deploy/ai-forge-catalog -- ai-forge catalog feed --config /opt/ai-forge/agent.yaml $publish
+    - bash scripts/deploy/catalog_job.sh feed
 
 catalog_logs:
-  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
-  stage: deploy
-  tags:
-    - selectel
+  extends: .catalog_job
   needs: []
-  when: manual
-  allow_failure: true
   script:
-    - kubectl -n "$NAMESPACE" logs deploy/ai-forge-catalog --tail=200
+    - bash scripts/deploy/catalog_job.sh logs

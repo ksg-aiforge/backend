@@ -1,0 +1,70 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${CATALOG_JOB_NAME}
+  labels:
+    app.kubernetes.io/name: ai-forge-catalog-job
+    app.kubernetes.io/component: ${CATALOG_OPERATION}
+  annotations:
+    ai-forge/commit: "${CI_COMMIT_SHA}"
+    ai-forge/pipeline: "${CI_PIPELINE_ID}"
+spec:
+  parallelism: 1
+  completions: 1
+  backoffLimit: 0
+  activeDeadlineSeconds: ${CATALOG_DEADLINE}
+  ttlSecondsAfterFinished: ${CATALOG_TTL}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ai-forge-catalog-job
+        app.kubernetes.io/component: ${CATALOG_OPERATION}
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 90
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: craas-auth
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: catalog
+          image: ${CATALOG_IMAGE}
+          command: [ai-forge]
+          args: ${CATALOG_ARGS}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 768Mi
+          volumeMounts:
+            - name: config
+              mountPath: /opt/ai-forge
+              readOnly: true
+            - name: cockroach-credentials
+              mountPath: /var/run/ai-forge/cockroach
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: ${PLATFORM_CONFIG_NAME}
+            items:
+              - key: agent.yaml
+                path: agent.yaml
+        - name: cockroach-credentials
+          projected:
+            defaultMode: 288
+            sources:
+              - secret:
+                  name: ai-forge-cockroachdb-client
+                  items:
+                    - key: username
+                      path: username
+                    - key: password
+                      path: password
+              - secret:
+                  name: cockroachdb-node-secret
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
