@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "properties": {
+    "specific": {
+      "type": "string"
+    },
+    "broad": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "specific",
+    "broad"
+  ],
+  "additionalProperties": false
+}
