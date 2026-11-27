@@ -75,6 +75,7 @@ const searchPageSize = 10
 // searchServer imitates the aggregator: the home page hands out the XSRF cookie and the ajax search requires it.
 type searchServer struct {
 	*httptest.Server
+
 	token     atomic.Value
 	homeHits  atomic.Int32
 	skips     []int
@@ -96,12 +97,12 @@ func newSearchServer(t *testing.T, respond func(w http.ResponseWriter, skip int)
 	})
 	handler.HandleFunc("POST /search/ajax/search", func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie("session")
-		if r.Header.Get("X-XSRF-TOKEN") != srv.token.Load().(string) || err != nil || cookie.Value != "abc" {
+		if r.Header.Get("X-Xsrf-Token") != srv.token.Load().(string) || err != nil || cookie.Value != "abc" {
 			http.Error(w, "bad xsrf", http.StatusBadRequest)
 			return
 		}
 		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if decodeErr := json.NewDecoder(r.Body).Decode(&body); decodeErr != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
@@ -153,7 +154,7 @@ func TestListSearchesSmallProcurementsOpenForSubmissions(t *testing.T) {
 	require.Equal(t, false, filter["isSearchCOM"])
 	require.Equal(t, []any{float64(1)}, filter["notificationStatuses"])
 	require.Equal(t, "PublishDate", srv.bodies[0]["sort"])
-	require.Equal(t, float64(searchPageSize), srv.bodies[0]["top"])
+	require.InDelta(t, float64(searchPageSize), srv.bodies[0]["top"], 0)
 	require.Equal(t, int32(0), srv.cardsHits.Load(), "status comes from the filter, not from cards")
 
 	require.Len(t, result.Observations, 7, "ten cards, three of them are not RTS procurements")

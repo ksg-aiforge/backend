@@ -107,15 +107,15 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 // search posts the filter of the aggregator page. The service accepts it only with the XSRF cookie of the home page,
 // echoed in a header. The session is kept between pages and refreshed once when the service rejects it.
 func (c *Connector) search(ctx context.Context, skip int) (source.RawResponse, error) {
-	body, err := json.Marshal(searchBody(skip))
-	if err != nil {
+	body, marshalErr := json.Marshal(searchBody(skip))
+	if marshalErr != nil {
 		return source.RawResponse{}, errors.New("building RTS search request")
 	}
 	address := c.endpoint.JoinPath("search/ajax/search")
 	for attempt := 0; ; attempt++ {
-		session, cached, err := c.session(ctx, attempt > 0)
-		if err != nil {
-			return source.RawResponse{}, err
+		session, cached, sessionErr := c.session(ctx, attempt > 0)
+		if sessionErr != nil {
+			return source.RawResponse{}, sessionErr
 		}
 		raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{
 			Method: http.MethodPost,
@@ -407,28 +407,30 @@ func parsePositions(root *html.Node) []entities.ProcurementItem {
 			continue
 		}
 		for row := range source.Elements(table, "tr") {
-			if source.HasClass(row, "card-table__additional-info") {
-				if len(positions) > 0 {
-					applyOKPD2(&positions[len(positions)-1], row)
+			if !source.HasClass(row, "card-table__additional-info") {
+				if name := positionName(row); name != "" {
+					positions = append(positions, entities.ProcurementItem{Name: name})
 				}
-				continue
-			}
-			var name string
-			for cell := range source.Elements(row, "td") {
-				if source.HasClass(cell, "position-counter") {
-					continue
-				}
-				if name = source.Text(cell); name != "" {
-					break
-				}
-			}
-			if name != "" {
-				positions = append(positions, entities.ProcurementItem{Name: name})
+			} else if len(positions) > 0 {
+				applyOKPD2(&positions[len(positions)-1], row)
 			}
 		}
 	}
 
 	return positions
+}
+
+func positionName(row *html.Node) string {
+	for cell := range source.Elements(row, "td") {
+		if source.HasClass(cell, "position-counter") {
+			continue
+		}
+		if name := source.Text(cell); name != "" {
+			return name
+		}
+	}
+
+	return ""
 }
 
 func applyOKPD2(item *entities.ProcurementItem, row *html.Node) {
