@@ -121,13 +121,12 @@ func (s *Storage) ReadTenderProcedure(
 }
 
 // ReadTenderListProcedures projects only compact fields used by list summaries.
-//
-//nolint:gocognit,funlen // Compact batches are assembled without loading detail payloads.
 func (s *Storage) ReadTenderListProcedures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
 	now time.Time,
 ) ([]entities.ProcurementReadProcedure, error) {
+
 	return s.readTenderListProcedures(ctx, settings, now, nil)
 }
 
@@ -137,6 +136,7 @@ func (s *Storage) ReadTenderListPageProcedures(
 	now time.Time,
 	keys []entities.ProcurementKey,
 ) ([]entities.ProcurementReadProcedure, error) {
+
 	return s.readTenderListProcedures(ctx, settings, now, keys)
 }
 
@@ -437,6 +437,7 @@ func (s *Storage) readTenderListBaseRows(
 	ctx context.Context,
 	qualificationVersion string,
 ) ([]tenderListBaseRow, error) {
+
 	return s.readTenderListBaseRowsForKeys(ctx, qualificationVersion, nil)
 }
 
@@ -445,6 +446,7 @@ func (s *Storage) readTenderListBaseRowsForKeys(
 	qualificationVersion string,
 	keys []entities.ProcurementKey,
 ) ([]tenderListBaseRow, error) {
+
 	sources, externalIDs := tenderListKeyArrays(keys)
 
 	var rows []tenderListBaseRow
@@ -774,15 +776,6 @@ func projectTenderMatchRows(
 	return nil
 }
 
-func (s *Storage) projectTenderListMatches(
-	ctx context.Context,
-	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
-	settings entities.ProcurementFixtureSettings,
-	generation string,
-) error {
-	return s.projectTenderListMatchesForKeys(ctx, procedures, settings, generation, nil)
-}
-
 func (s *Storage) projectTenderListMatchesForKeys(
 	ctx context.Context,
 	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
@@ -790,6 +783,7 @@ func (s *Storage) projectTenderListMatchesForKeys(
 	generation string,
 	keys []entities.ProcurementKey,
 ) error {
+
 	sources, externalIDs := tenderListKeyArrays(keys)
 
 	var rows []tenderReadMatchRow
@@ -936,6 +930,7 @@ func projectTenderVendorRows(
 	vendors []tenderVendorRow,
 	err error,
 ) error {
+
 	if err != nil {
 		return err
 	}
@@ -990,6 +985,7 @@ func (s *Storage) readTenderVendorsForKeys(
 	ctx context.Context,
 	keys []entities.ProcurementKey,
 ) ([]tenderVendorRow, error) {
+
 	sources, externalIDs := tenderListKeyArrays(keys)
 	var vendors []tenderVendorRow
 	err := s.connection(ctx).SelectContext(ctx, &vendors, `

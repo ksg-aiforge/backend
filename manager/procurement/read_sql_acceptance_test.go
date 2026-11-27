@@ -219,6 +219,15 @@ func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) 
 	})
 	require.NoError(t, err)
 	require.NotZero(t, other.Total)
+	_, err = db.ExecContext(t.Context(), `
+		UPDATE catalog_products SET vendor_slug='' WHERE vendor_slug='changed-vendor'
+	`)
+	require.NoError(t, err)
+	withoutEmpty, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Vendors: []string{"other"}, Page: 1, PageSize: 50,
+	})
+	require.NoError(t, err)
+	require.Less(t, withoutEmpty.Total, other.Total)
 }
 
 func tenderListSQLDatabase(t *testing.T) *sqlx.DB {

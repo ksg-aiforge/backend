@@ -9,12 +9,8 @@ import (
 	"math/big"
 	"strings"
 	"time"
-	"unicode"
-
-	"golang.org/x/text/collate"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
-	"git.limits.run/ksg/ai_forge/backend/service/procurement/listing"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 )
@@ -254,6 +250,7 @@ func NewTenderReadManager(
 	return &TenderReadManager{store: store, settings: settings}
 }
 
+//nolint:gocognit // List keeps count, page hydration, source freshness and one read snapshot together.
 func (m *TenderReadManager) List(
 	ctx context.Context,
 	now time.Time,
@@ -326,12 +323,20 @@ func (m *TenderReadManager) List(
 	for _, key := range page.Keys {
 		procedure, present := byKey[key.ProcurementKey]
 		if !present {
-			return TenderReadResult{}, fmt.Errorf("tender list projection is unavailable for %s/%s", key.Source, key.ExternalID)
+			return TenderReadResult{}, fmt.Errorf(
+				"tender list projection is unavailable for %s/%s", key.Source, key.ExternalID,
+			)
 		}
 		item, ok := tenderSummaryForLot(procedure, m.settings.QualificationVersion, key.Lot, now)
-		if ok {
-			items = append(items, item)
+		if !ok {
+			return TenderReadResult{}, fmt.Errorf(
+				"selected tender list unit is not materializable for %s/%s/%s",
+				key.Source,
+				key.ExternalID,
+				key.Lot,
+			)
 		}
+		items = append(items, item)
 	}
 	updatedAt := page.UpdatedAt
 	sources := make([]TenderSourceStatus, 0, len(states))
@@ -1118,107 +1123,4 @@ func containsString(values []string, value string) bool {
 		}
 	}
 	return false
-}
-
-func compareNullableFloat(a, b *float64) (int, int) {
-	if a == nil && b == nil {
-		return 0, 0
-	}
-	if a == nil {
-		return 0, 1
-	}
-	if b == nil {
-		return 0, -1
-	}
-	return compareFloat(*a, *b), 0
-}
-
-func compareRussian(collator *collate.Collator, left, right string) int {
-	leftRank, rightRank := russianScriptRank(left), russianScriptRank(right)
-	if leftRank != rightRank {
-		return compareInt(leftRank, rightRank)
-	}
-	return collator.CompareString(left, right)
-}
-
-func russianScriptRank(value string) int {
-	for _, symbol := range value {
-		switch {
-		case unicode.IsDigit(symbol):
-			return 0
-		case unicode.Is(unicode.Cyrillic, symbol):
-			return 1
-		case unicode.Is(unicode.Latin, symbol):
-			return 2
-		}
-	}
-	return 3
-}
-
-func tenderVendorLabel(value *string) *string {
-	if value == nil {
-		return nil
-	}
-	labels := map[string]string{
-		"astra_rusbitech": "Astra / РусБИТех", "contentai": "ContentAI", "cryptopro": "КриптоПро",
-		"cyberprotect": "Киберпротект", "drweb": "Dr.Web", "kaspersky": "Kaspersky", "pro32": "Pro32",
-		"usergate": "UserGate", "yandex": "Яндекс", "basalt_spo": "Базальт СПО",
-		"positive_technologies": "Positive Technologies", "redsoft": "Ред Софт", "other": "Другой",
-	}
-	label := labels[*value]
-	if label == "" {
-		label = labels["other"]
-	}
-	return &label
-}
-
-func tenderSourceLabel(value string) string {
-	return listing.SourceLabel(value)
-}
-
-func compareInt(a, b int) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func compareFloat(a, b float64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func compareTime(a, b time.Time) int {
-	if a.Before(b) {
-		return -1
-	}
-	if a.After(b) {
-		return 1
-	}
-	return 0
-}
-
-func nmcValue(value *float64) float64 {
-	if value == nil {
-		return -1
-	}
-	return *value
-}
-
-func statusRank(status string) int {
-	statuses := []string{"processing", "new", "excluded", "quote_ready", "submitted", "won", "lost", "declined"}
-	for i, candidate := range statuses {
-		if status == candidate {
-			return i
-		}
-	}
-	return len(statuses)
 }

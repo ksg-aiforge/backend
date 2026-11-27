@@ -1,7 +1,6 @@
 package cockroach
 
 import (
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -80,7 +79,7 @@ func TestDecodeTenderListCursorRejectsMalformedToken(t *testing.T) {
 
 	request := entities.TenderListPageRequest{}
 	_, err := decodeTenderListCursor("not-base64!", request, "fingerprint")
-	require.True(t, errors.Is(err, storage.ErrInvalidPageToken))
+	require.ErrorIs(t, err, storage.ErrInvalidPageToken)
 }
 
 func TestTenderListCursorNullableSortValuesUseSQLNullRank(t *testing.T) {

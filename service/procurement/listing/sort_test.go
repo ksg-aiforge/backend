@@ -12,7 +12,7 @@ func TestTextSortKeyRussianLooseNumericAndScriptOrder(t *testing.T) {
 
 	ordered := []string{"2", "10", "Ёж", "Яндекс", "Astra", "Pro2", "Pro10", "_"}
 	for i := 1; i < len(ordered); i++ {
-		require.Less(t, bytes.Compare(TextSortKey(ordered[i-1]), TextSortKey(ordered[i])), 0,
+		require.Negative(t, bytes.Compare(TextSortKey(ordered[i-1]), TextSortKey(ordered[i])),
 			"%q must sort before %q", ordered[i-1], ordered[i])
 	}
 	require.Zero(t, bytes.Compare(TextSortKey("Ёж"), TextSortKey("еж")))

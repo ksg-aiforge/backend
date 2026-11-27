@@ -14,6 +14,8 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
+const tenderListUnknownPayment = "unknown"
+
 func (s *Storage) MatchingCandidates(
 	ctx context.Context,
 	after entities.ProcurementKey,
@@ -57,13 +59,13 @@ func (s *Storage) ScheduleMatch(ctx context.Context, k entities.MatchKey) error 
 			UPDATE procurement_list_unit SET match_input_version = (
 				SELECT input_version FROM procurement_qualification
 				WHERE (source,external_id)=($1,$2)
-			), payment_kind='unknown', payment_days=NULL, required_delivery_days=NULL,
+			), payment_kind=$4, payment_days=NULL, required_delivery_days=NULL,
 			offer_validity_days=NULL, payment_terms=NULL, vendor_product_ids='{}'
 			WHERE (source,external_id,lot)=($1,$2,$3) AND match_input_version IS DISTINCT FROM (
 				SELECT input_version FROM procurement_qualification
 				WHERE (source,external_id)=($1,$2)
 			)
-		`, k.Source, k.ExternalID, k.Lot); err != nil {
+		`, k.Source, k.ExternalID, k.Lot, tenderListUnknownPayment); err != nil {
 			return err
 		}
 		_, err := db.ExecContext(
@@ -87,10 +89,10 @@ func (s *Storage) PruneMatches(ctx context.Context, k entities.ProcurementKey, k
 			return err
 		}
 		_, err = s.connection(ctx).ExecContext(ctx, `
-			UPDATE procurement_list_unit SET match_input_version=NULL,payment_kind='unknown',payment_days=NULL,
+			UPDATE procurement_list_unit SET match_input_version=NULL,payment_kind=$4,payment_days=NULL,
 				required_delivery_days=NULL,offer_validity_days=NULL,payment_terms=NULL,vendor_product_ids='{}'
 			WHERE (source,external_id)=($1,$2) AND NOT (lot=ANY($3::STRING[]))
-		`, k.Source, k.ExternalID, keep)
+		`, k.Source, k.ExternalID, keep, tenderListUnknownPayment)
 		return err
 	})
 }
@@ -100,12 +102,13 @@ func (s *Storage) rebuildTenderListMatchingState(
 	key entities.ProcurementKey,
 	settings entities.ProcurementFixtureSettings,
 ) error {
+
 	db := s.connection(ctx)
 	if _, err := db.ExecContext(ctx, `
-		UPDATE procurement_list_unit SET match_input_version=NULL,payment_kind='unknown',payment_days=NULL,
+		UPDATE procurement_list_unit SET match_input_version=NULL,payment_kind=$3,payment_days=NULL,
 			required_delivery_days=NULL,offer_validity_days=NULL,payment_terms=NULL,vendor_product_ids='{}'
 		WHERE (source,external_id)=($1,$2)
-	`, key.Source, key.ExternalID); err != nil {
+	`, key.Source, key.ExternalID, tenderListUnknownPayment); err != nil {
 		return fmt.Errorf("resetting tender list matching state: %w", err)
 	}
 	if settings.Index == "" || settings.MatchingPipeline == "" || settings.QualificationVersion == "" {
@@ -148,24 +151,24 @@ func (s *Storage) rebuildTenderListMatchingState(
 		if row.Scope != wantScope || row.Version != wantVersion {
 			continue
 		}
-		facts := entities.ProcurementReadFacts{PaymentKind: "unknown"}
+		facts := entities.ProcurementReadFacts{PaymentKind: tenderListUnknownPayment}
 		if row.Done && row.Reason == "" {
 			var requirements procurementmatching.RequirementSet
-			if err := json.Unmarshal(row.Output, &requirements); err != nil {
-				return fmt.Errorf("decoding rebuilt matching facts: %w", err)
+			if decodeErr := json.Unmarshal(row.Output, &requirements); decodeErr != nil {
+				return fmt.Errorf("decoding rebuilt matching facts: %w", decodeErr)
 			}
 			facts = procurementmatching.CommercialFacts(requirements.LotFacts)
 		}
-		if _, err := db.ExecContext(ctx, `
+		if _, updateErr := db.ExecContext(ctx, `
 			UPDATE procurement_list_unit SET match_input_version=$4,payment_kind=$5,payment_days=$6,
 				required_delivery_days=$7,offer_validity_days=$8,payment_terms=$9
 			WHERE (source,external_id,lot)=($1,$2,$3)
 		`, key.Source, key.ExternalID, row.Lot, row.InputVersion, facts.PaymentKind, facts.PaymentDays,
-			facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms); err != nil {
-			return fmt.Errorf("rebuilding tender list matching facts: %w", err)
+			facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms); updateErr != nil {
+			return fmt.Errorf("rebuilding tender list matching facts: %w", updateErr)
 		}
-		if err := s.refreshTenderListVendors(ctx, key, row.Lot); err != nil {
-			return err
+		if vendorErr := s.refreshTenderListVendors(ctx, key, row.Lot); vendorErr != nil {
+			return vendorErr
 		}
 	}
 	return nil

@@ -32,6 +32,8 @@ type tenderListUnit struct {
 	HasTechSpec    *bool
 }
 
+const tenderListJSONNull = "null"
+
 func tenderListUnits(
 	card entities.ProcurementCard,
 	documents []entities.QualificationDocument,
@@ -146,7 +148,7 @@ func (s *Storage) rebuildTenderListAdmissionState(ctx context.Context, key entit
 		SELECT coalesce(admission,'null'::JSONB) FROM procurement_qualification
 		WHERE (source,external_id)=($1,$2)
 	`, key.Source, key.ExternalID)
-	if errors.Is(err, sql.ErrNoRows) || string(data) == "null" {
+	if errors.Is(err, sql.ErrNoRows) || string(data) == tenderListJSONNull {
 		return nil
 	}
 	if err != nil {

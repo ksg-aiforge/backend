@@ -1,3 +1,4 @@
+//nolint:goconst // SQL allowlist values intentionally stay beside their expressions and cursor mapping.
 package cockroach
 
 import (
@@ -175,6 +176,7 @@ func tenderListCandidatesSQL(request entities.TenderListPageRequest) (string, []
 		FROM procurement_list_unit u
 		CROSS JOIN LATERAL unnest(u.vendor_product_ids) AS ids(product_id)
 		JOIN catalog_products product ON product.product_id=ids.product_id
+		WHERE product.vendor_slug<>''
 	), vendor_rows AS (
 		SELECT source,external_id,lot,array_agg(vendor ORDER BY vendor) AS vendors
 		FROM vendor_values GROUP BY source,external_id,lot
@@ -280,7 +282,8 @@ func tenderListOrder(request entities.TenderListPageRequest, cursor *tenderListC
 			})
 		}
 	}
-	return append(terms,
+	return append(
+		terms,
 		tenderListOrderTerm{"coalesce(score,-1)", "DESC", value(func(c *tenderListCursor) any { return scoreValue(c.Score) })},
 		tenderListOrderTerm{"payment_risk", "ASC", value(func(c *tenderListCursor) any { return c.PaymentRisk })},
 		tenderListOrderTerm{"effective_vendor_risk", "ASC", value(func(c *tenderListCursor) any { return c.VendorRisk })},
@@ -433,6 +436,7 @@ func decodeTenderListCursor(
 		cursor.Sort != request.Sort.Key || cursor.Direction != request.Sort.Direction ||
 		cursor.Source == "" || cursor.ExternalID == "" || cursor.AnchorNow == 0 ||
 		!tenderListCursorShapeValid(cursor) {
+
 		return nil, fmt.Errorf("%w: token does not match the request", storage.ErrInvalidPageToken)
 	}
 	return &cursor, nil

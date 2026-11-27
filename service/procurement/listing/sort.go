@@ -9,12 +9,12 @@ import (
 
 // TextSortKey preserves the public Russian loose, numeric and script ordering in SQL BYTES comparisons.
 func TextSortKey(value string) []byte {
-	key := []byte{byte(scriptRank(value))}
+	key := []byte{scriptRank(value)}
 	var buffer collate.Buffer
 	return append(key, collate.New(language.Russian, collate.Loose, collate.Numeric).KeyFromString(&buffer, value)...)
 }
 
-func scriptRank(value string) int {
+func scriptRank(value string) byte {
 	for _, symbol := range value {
 		switch {
 		case unicode.IsDigit(symbol):
