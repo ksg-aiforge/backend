@@ -242,6 +242,8 @@ func ExtractLines(
 	}
 	mergeRows(&result, refs)
 	applyFacts(&result, facts, refs)
+	seedCardQuantities(&result, in)
+	flagHiddenTerms(&result)
 	result.checkLineCount()
 	return result, nil
 }
@@ -292,12 +294,20 @@ func extractBatch(
 		return nil
 	}
 	var out Extraction
-	err := model.Run(ctx, claim, ExtractStage, extractInput{claim.Lot, batch[0].ID, batch}, func(b []byte) error {
-		if err := json.Unmarshal(b, &out); err != nil {
-			return err
+	var err error
+	for range extractAttempts {
+		err = model.Run(ctx, claim, ExtractStage, extractInput{claim.Lot, batch[0].ID, batch}, func(b []byte) error {
+			out = Extraction{}
+			if e := json.Unmarshal(b, &out); e != nil {
+				return e
+			}
+			return acceptExtraction(batch, &out)
+		})
+		var stage *StageError
+		if !errors.As(err, &stage) || !retryableAnswer(stage.Code) {
+			break
 		}
-		return validateExtraction(batch, out)
-	})
+	}
 	if err != nil {
 		return err
 	}
@@ -499,7 +509,7 @@ func applyFact(l *Line, f Fact) {
 	if f.Action == "conflict" {
 		l.Questions = append(l.Questions, "Противоречие: "+f.Field)
 	}
-	if f.Field != otherField {
+	if f.Field != otherField && f.Field != customerTermField {
 		for i, old := range l.Facts {
 			if old.Field != f.Field || (old.Qualifier == minimumValue && f.Qualifier == maximumValue) ||
 				(old.Qualifier == maximumValue && f.Qualifier == minimumValue) {
@@ -615,4 +625,219 @@ func documentSources(id string, doc entities.QualificationDocument, body string)
 		result = append(result, batch)
 	}
 	return result
+}
+
+// extractAttempts bounds repeated asks for one batch whose answer is unusable
+// (the call journal caps the same request at three tries as well).
+const extractAttempts = 3
+
+// acceptExtraction validates rows strictly, but a single unprovable fact no longer
+// discards the whole answer: the fact is removed and the loss stays visible on its
+// row (Questions) or as an unresolved source. A product row that kept no
+// product, SKU or other requirement fact is an unusable answer and is retried.
+func acceptExtraction(src []Source, out *Extraction) error {
+	index := map[string]Source{}
+	for _, s := range src {
+		index[s.ID] = s
+	}
+	rows := map[string]Line{}
+	ordinal := map[string]int{}
+	for _, l := range out.Rows {
+		if err := verifyRow(l, index, ordinal); err != nil {
+			return err
+		}
+		rows[l.Ref] = l
+	}
+	normalizeTargets(out, rows)
+	if uncovered(src, *out) {
+		return errors.New("required source not covered")
+	}
+	pruneFacts(src[0].ID, out, rows, index)
+	for _, l := range out.Rows {
+		has := slices.ContainsFunc(out.Facts, func(f Fact) bool {
+			return f.Target == l.Ref && (f.Field == productField || f.Field == skuField || f.Field == otherField)
+		})
+		if !has {
+			return errors.New("row without product facts")
+		}
+	}
+	return validateExtraction(src, *out)
+}
+
+// uncovered reports a required data source that the answer neither turned into a row
+// nor explained (unresolved or non-product); such an answer is asked again.
+func uncovered(src []Source, out Extraction) bool {
+	covered := map[string]bool{}
+	for _, l := range out.Rows {
+		for _, id := range l.Sources {
+			covered[id] = true
+		}
+	}
+	for _, i := range out.Unresolved {
+		covered[i.Source] = true
+	}
+	for _, id := range out.NonProduct {
+		covered[id] = true
+	}
+	return slices.ContainsFunc(src, func(s Source) bool { return s.Required && s.Role == dataRole && !covered[s.ID] })
+}
+
+// pruneFacts drops facts that fail verification and keeps the loss visible.
+func pruneFacts(firstSource string, out *Extraction, rows map[string]Line, index map[string]Source) {
+	kept := out.Facts[:0:0]
+	for _, f := range out.Facts {
+		err := verifyFact(f, rows, index)
+		if err != nil && f.Field == customerTermField {
+			// A customer term is carried to the offer verbatim: when the model's wording
+			// is not in the text, keep the cited quote itself.
+			repaired := f
+			repaired.Value = joinQuotes(f.Evidence)
+			if verifyFact(repaired, rows, index) == nil {
+				f, err = repaired, nil
+			}
+		}
+		if err == nil {
+			kept = append(kept, f)
+			continue
+		}
+		note := "Факт " + f.Field + " отброшен: " + err.Error()
+		if i := slices.IndexFunc(out.Rows, func(l Line) bool { return l.Ref == f.Target }); i >= 0 {
+			out.Rows[i].Questions = append(out.Rows[i].Questions, note)
+		} else {
+			out.Unresolved = append(out.Unresolved, Issue{Source: firstSource, Reason: note})
+		}
+	}
+	out.Facts = kept
+}
+
+// seedCardQuantities fills the order quantity and unit from the structured card item
+// when the model dropped them, and stops the line when the model's number disagrees
+// with the card. The structured value is data from the platform, not a guess.
+func seedCardQuantities(set *RequirementSet, in entities.QualificationInput) {
+	items := map[string]entities.ProcurementItem{}
+	for i, lot := range in.Card.Lots {
+		for j, item := range lot.Items {
+			items[fmt.Sprintf("c%d-%d", i+1, j+1)] = item
+		}
+	}
+	for k := range set.Lines {
+		line := &set.Lines[k]
+		if len(line.Sources) == 0 {
+			continue
+		}
+		item, ok := items[line.Sources[0]]
+		if !ok || item.Quantity == nil || strings.TrimSpace(*item.Quantity) == "" {
+			continue
+		}
+		qty := strings.TrimSpace(*item.Quantity)
+		fact := func(field, value, quote string) Fact {
+			return Fact{
+				Target: line.Ref, Field: field, Value: value, Qualifier: "exact", Action: "stated",
+				Evidence: []Evidence{{ID: line.Sources[0], Quote: quote}},
+			}
+		}
+		switch have := line.Value(orderQuantityField); {
+		case have == "":
+			value := canonicalQuantity(qty)
+			if value == "" {
+				value = qty
+			}
+			line.Facts = append(line.Facts, fact(orderQuantityField, value, qty))
+		case !sameNumber(have, qty):
+			line.Questions = append(
+				line.Questions,
+				"Количество в карточке ("+qty+") расходится с извлечённым ("+have+")",
+			)
+		}
+		if unit := strings.TrimSpace(item.Unit); line.Value("order_unit") == "" && recognizedUnit(unit) {
+			line.Facts = append(line.Facts, fact("order_unit", unit, unit))
+		}
+	}
+}
+
+var quantityToken = regexp.MustCompile(`[0-9]+(?:[.,][0-9]+)?`)
+
+// canonicalQuantity reads one number out of "1 850,00 шт" and returns "1850";
+// ranges, several numbers and no number give "".
+func canonicalQuantity(s string) string {
+	for {
+		grouped := groupedThousands.ReplaceAllString(s, "$1$2")
+		if grouped == s {
+			break
+		}
+		s = grouped
+	}
+	tokens := quantityToken.FindAllString(s, 3)
+	if len(tokens) != 1 {
+		return ""
+	}
+	v, ok := amount(tokens[0])
+	if !ok {
+		return ""
+	}
+	if v.IsInt() {
+		return v.Num().String()
+	}
+	return strings.TrimRight(strings.TrimRight(v.FloatString(4), "0"), ".")
+}
+func sameNumber(a, b string) bool {
+	x, y := canonicalQuantity(a), canonicalQuantity(b)
+	return x != "" && x == y
+}
+
+// retryableAnswer marks answers worth asking again: unusable or cut-off model output.
+func retryableAnswer(code string) bool {
+	return code == "model_response_invalid" || code == "model_response_incomplete"
+}
+
+var (
+	markupTag    = regexp.MustCompile(`<[^>]*>`)
+	targetPrefix = regexp.MustCompile(`(?i)^row_ref\s*[:=]?\s*`)
+)
+
+// normalizeTargets strips markup and a "row_ref:" prefix that the model sometimes wraps
+// around a row reference, but only when the cleaned value names an existing row.
+func normalizeTargets(out *Extraction, rows map[string]Line) {
+	for i, f := range out.Facts {
+		if _, ok := rows[f.Target]; ok {
+			continue
+		}
+		clean := strings.TrimSpace(
+			targetPrefix.ReplaceAllString(strings.TrimSpace(markupTag.ReplaceAllString(f.Target, "")), ""),
+		)
+		if _, ok := rows[clean]; ok {
+			out.Facts[i].Target = clean
+		}
+	}
+}
+
+// recognizedUnit limits seeding to units the pricing layer understands, so a card unit
+// such as "Упаковка" cannot turn a line that used to price into one that is refused.
+func recognizedUnit(unit string) bool {
+	u := strings.ToLower(strings.TrimSpace(unit))
+	return u != "" && (slices.Contains(countUnits(), u) || metric(u) != "")
+}
+
+func joinQuotes(evidence []Evidence) string {
+	quotes := make([]string, 0, len(evidence))
+	for _, e := range evidence {
+		quotes = append(quotes, strings.TrimSpace(e.Quote))
+	}
+	return strings.Join(quotes, " ")
+}
+
+var durationMarker = regexp.MustCompile(`(?i)(год|лет|мес|year|month)`)
+
+// flagHiddenTerms stops a line whose term survives only as a customer term: such a
+// condition is not compared with the catalog, and a term must be.
+func flagHiddenTerms(set *RequirementSet) {
+	for k := range set.Lines {
+		line := &set.Lines[k]
+		if line.Value("term") != "" {
+			continue
+		}
+		if slices.ContainsFunc(customerTerms(*line), durationMarker.MatchString) {
+			line.Questions = append(line.Questions, "Срок указан только среди условий заказчика")
+		}
+	}
 }

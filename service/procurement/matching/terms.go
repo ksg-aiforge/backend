@@ -22,5 +22,9 @@ const (
 
 const skuField = "sku"
 
+// customerTermField holds legal formulas, registry numbers and dates of the request that
+// the catalog cannot prove; they are passed on to the offer, not checked by Select.
+const customerTermField = "customer_term"
+
 const productField = "product"
 const otherField = "other"

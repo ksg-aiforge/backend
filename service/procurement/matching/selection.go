@@ -29,11 +29,30 @@ type Assessment struct {
 	Fields     []Field `json:"citedFields,omitempty"`
 }
 type selectInput struct {
-	Line         string        `json:"line_id"`
-	Raw          string        `json:"raw"`
-	Requirements []Requirement `json:"requirements"`
-	Options      []Option      `json:"options"`
+	Line         string              `json:"line_id"`
+	Raw          string              `json:"raw"`
+	Requirements []selectRequirement `json:"requirements"`
+	Options      []Option            `json:"options"`
 }
+
+// selectRequirement is what the model sees: no citations of the request, so evidence
+// can only point at catalog fields (the raw line travels separately).
+type selectRequirement struct {
+	ID        string `json:"id"`
+	Field     string `json:"field"`
+	Value     string `json:"value"`
+	Qualifier string `json:"qualifier"`
+	Action    string `json:"action"`
+}
+
+func selectRequirements(rs []Requirement) []selectRequirement {
+	out := make([]selectRequirement, len(rs))
+	for i, r := range rs {
+		out[i] = selectRequirement{r.ID, r.Field, r.Value, r.Qualifier, r.Action}
+	}
+	return out
+}
+
 type Searcher interface {
 	Search(context.Context, entities.CatalogQuery) ([]int64, error)
 }
@@ -120,7 +139,7 @@ func (s Selector) find(
 	return ids, products, err
 }
 func (s Selector) Match(ctx context.Context, c entities.MatchClaim, l Line) (LineMatch, error) {
-	result := LineMatch{State: needsData}
+	result := LineMatch{State: needsData, CustomerTerms: customerTerms(l)}
 	if l.Value(productField) == "" && l.Value(skuField) == "" && l.Value(otherField) == "" {
 		result.Reason = "Не установлены продукт или требования для поиска"
 		return result, nil
@@ -153,6 +172,7 @@ func (s Selector) Match(ctx context.Context, c entities.MatchClaim, l Line) (Lin
 		return result, err
 	}
 	err = s.pickQuote(ctx, c, l, approved, fresh, &result)
+	markManualCheck(&result)
 	return result, err
 }
 
@@ -332,6 +352,13 @@ func (s Selector) assess(
 			Fact: Fact{Field: bundleField, Value: "Правило совместимости базы и расширения"},
 		},
 		Requirement{ID: "added_rights", Fact: Fact{Field: bundleField, Value: "Подтверждённые дополнительные права"}},
+		Requirement{
+			ID: rawConsistency,
+			Fact: Fact{
+				Field: otherField,
+				Value: "Исходная строка заявки (raw) не противоречит карточке по виду права (новая лицензия или продление), сроку и количеству",
+			},
+		},
 	)
 	var approved []Option
 	var decisions []Assessment
@@ -340,19 +367,26 @@ func (s Selector) assess(
 		group := options[start:end]
 		start = end
 		var checks []Assessment
-		err := s.Model.Run(ctx, c, SelectStage, selectInput{l.Ref, l.Raw, reqs, group}, func(b []byte) error {
-			var v struct {
-				Options []Assessment `json:"options"`
-			}
-			if err := json.Unmarshal(b, &v); err != nil {
-				return err
-			}
-			if err := validateAssessments(group, v.Options); err != nil {
-				return err
-			}
-			checks = v.Options
-			return nil
-		})
+		err := s.Model.Run(
+			ctx,
+			c,
+			SelectStage,
+			selectInput{l.Ref, l.Raw, selectRequirements(reqs), group},
+			func(b []byte) error {
+				var v struct {
+					Options []Assessment `json:"options"`
+				}
+				if err := json.Unmarshal(b, &v); err != nil {
+					return err
+				}
+				v.Options = downgradeUnsupported(group, v.Options, l.Raw)
+				if err := validateAssessments(group, v.Options, l.Raw); err != nil {
+					return err
+				}
+				checks = v.Options
+				return nil
+			},
+		)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -398,7 +432,7 @@ func summarize(l Line, o Option, a Assessment) (Assessment, bool) {
 	}
 	return a, good
 }
-func validateAssessments(opts []Option, assessments []Assessment) error {
+func validateAssessments(opts []Option, assessments []Assessment, raw string) error {
 	if len(opts) != len(assessments) {
 		return errors.New("missing offer assessment")
 	}
@@ -410,13 +444,13 @@ func validateAssessments(opts []Option, assessments []Assessment) error {
 		}
 		seen[a.ID] = true
 		o := opts[ix]
-		if err := validateChecks(o, a.Checks); err != nil {
+		if err := validateChecks(o, a.Checks, raw); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-func validateChecks(o Option, checks []Check) error {
+func validateChecks(o Option, checks []Check, raw string) error {
 	if len(checks) != len(o.Requirements) {
 		return errors.New("missing offer checks")
 	}
@@ -436,7 +470,7 @@ func validateChecks(o Option, checks []Check) error {
 			return errors.New("missing catalog evidence")
 		}
 		for _, e := range ch.Evidence {
-			if !literal(fields[e.ID], e.Quote) {
+			if !citationHolds(ch, fields, raw, e) {
 				return errors.New("unverified catalog citation")
 			}
 		}
@@ -470,7 +504,7 @@ func compatibleTerms(l Line, p entities.CatalogProduct) bool {
 	for _, field := range catalogCard(p).Fields {
 		value := strings.ToLower(strings.ReplaceAll(field.Text, "ё", "е"))
 		if strings.Contains(want, "продлен") &&
-			(strings.Contains(value, "базов") || strings.Contains(value, "первичная лиценз") || strings.Contains(value, "base license")) {
+			isBaseLicenseWording(value) {
 
 			return false
 		}
@@ -506,4 +540,51 @@ func within(v, n int64, mode string) bool {
 	default:
 		return v == n
 	}
+}
+
+// downgradeUnsupported turns a check whose evidence is not a literal quote of the
+// option's own catalog fields into "unknown" instead of rejecting the whole answer.
+// Approval still needs every check to be "yes" with verified catalog quotes, so this
+// can only turn a technical failure into "not enough data", never into an offer.
+func downgradeUnsupported(opts []Option, as []Assessment, raw string) []Assessment {
+	for i, a := range as {
+		ix := slices.IndexFunc(opts, func(o Option) bool { return o.ID == a.ID })
+		if ix < 0 {
+			continue
+		}
+		fields := map[string]string{}
+		for _, card := range opts[ix].Cards {
+			for _, f := range card.Fields {
+				fields[f.ID] = f.Text
+			}
+		}
+		for j, ch := range a.Checks {
+			bad := ch.Verdict != unknownVerdict && len(ch.Evidence) == 0
+			for _, e := range ch.Evidence {
+				bad = bad || !citationHolds(ch, fields, raw, e)
+			}
+			if bad {
+				as[i].Checks[j].Verdict = unknownVerdict
+				as[i].Checks[j].Evidence = nil
+			}
+		}
+	}
+	return as
+}
+
+// citationHolds accepts a literal quote of the option's catalog field. A refusal ("no")
+// may also quote the request line itself: it can only block an offer, never create one.
+func citationHolds(ch Check, fields map[string]string, raw string, e Evidence) bool {
+	return literal(fields[e.ID], e.Quote) || (ch.Verdict == "no" && literal(raw, e.Quote))
+}
+
+// isBaseLicenseWording matches a base (non-renewal) licence, not marketing words such as
+// "базовый функционал".
+func isBaseLicenseWording(value string) bool {
+	for _, w := range []string{"базовая лиценз", "базовой лиценз", "базовую лиценз", "базовые лиценз", "первичная лиценз", "base license"} {
+		if strings.Contains(value, w) {
+			return true
+		}
+	}
+	return false
 }

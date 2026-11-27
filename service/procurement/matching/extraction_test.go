@@ -1,6 +1,9 @@
 package matching
 
 import (
+	"context"
+	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -76,4 +79,233 @@ func TestNonProductNumberedHeadingsMayBeAccounted(t *testing.T) {
 	for _, s := range groups[0] {
 		require.False(t, s.Required)
 	}
+}
+
+// scriptedModel replays canned model answers through the real acceptance callback.
+type scriptedModel struct {
+	answers []string
+	calls   int
+	failing []string // stage error codes returned before any answer
+}
+
+func (m *scriptedModel) Run(
+	_ context.Context,
+	_ entities.MatchClaim,
+	_ string,
+	_ any,
+	accept func([]byte) error,
+) error {
+
+	if m.calls < len(m.failing) {
+		m.calls++
+		return &StageError{Code: m.failing[m.calls-1]}
+	}
+	i := min(m.calls-len(m.failing), len(m.answers)-1)
+	m.calls++
+	if err := accept([]byte(m.answers[i])); err != nil {
+		return &StageError{Code: "model_response_invalid"}
+	}
+	return nil
+}
+
+func oneItemInput(t *testing.T) entities.QualificationInput {
+	t.Helper()
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(
+		itemText,
+	) + `,"quantity":"50","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	return in
+}
+
+const itemText = "Лицензия Kaspersky KL4050RAQFR 1 год 50 шт"
+
+func rowOnly() string {
+	return `{"rows":[{"anchor":"c1-1","number":"","raw":"` + itemText + `","row_ref":"c1-1#1","source_ids":["c1-1"]}],"facts":[],"unresolved":[],"non_product_sources":[]}`
+}
+func rowWithFacts(extra string) string {
+	return `{"rows":[{"anchor":"c1-1","number":"","raw":"` + itemText + `","row_ref":"c1-1#1","source_ids":["c1-1"]}],"facts":[` +
+		`{"target":"c1-1#1","field":"sku","value":"KL4050RAQFR","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"KL4050RAQFR"}]}` +
+		extra + `],"unresolved":[],"non_product_sources":[]}`
+}
+
+func TestExtractRetriesRowWithoutFacts(t *testing.T) {
+	m := &scriptedModel{answers: []string{rowOnly(), rowWithFacts("")}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	require.NoError(t, err)
+	require.Equal(t, 2, m.calls)
+	require.Len(t, set.Lines, 1)
+	require.Equal(t, "KL4050RAQFR", set.Lines[0].Value(skuField))
+}
+
+func TestExtractFailsTechnicallyWhenRowKeepsNoFacts(t *testing.T) {
+	m := &scriptedModel{answers: []string{rowOnly()}}
+	_, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	var se *StageError
+	require.ErrorAs(t, err, &se)
+	require.Equal(t, "model_response_invalid", se.Code)
+	require.Equal(t, 3, m.calls)
+}
+
+func TestExtractKeepsRowWhenOneFactValueIsNormalized(t *testing.T) {
+	bad := `,{"target":"c1-1#1","field":"term","value":"1 year","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"1 год"}]}`
+	m := &scriptedModel{answers: []string{rowWithFacts(bad)}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	require.NoError(t, err)
+	require.Equal(t, 1, m.calls)
+	require.Len(t, set.Lines, 1)
+	require.Equal(t, "KL4050RAQFR", set.Lines[0].Value(skuField))
+	require.Empty(t, set.Lines[0].Value("term"))
+	require.NotEmpty(t, set.Lines[0].Questions, "dropped fact must stay visible, not silently vanish")
+}
+
+func TestExtractPromptAsksForManufacturerSKU(t *testing.T) {
+	p, err := loadPrompt(ExtractStage)
+	require.NoError(t, err)
+	require.Contains(t, p.system, "field=sku")
+}
+
+func TestSelectPromptExplainsEvidenceIdentifiers(t *testing.T) {
+	p, err := loadPrompt(SelectStage)
+	require.NoError(t, err)
+	require.Contains(t, p.system, "evidence.id")
+	require.Contains(t, p.system, "без кавычек")
+}
+
+func TestExtractSeedsQuantityFromCardItem(t *testing.T) {
+	m := &scriptedModel{answers: []string{rowWithFacts("")}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	require.NoError(t, err)
+	require.Equal(t, "50", set.Lines[0].Value(orderQuantityField))
+	require.Equal(t, "шт", set.Lines[0].Value("order_unit"))
+	require.Equal(t, "c1-1", set.Lines[0].Facts[len(set.Lines[0].Facts)-1].Evidence[0].ID)
+}
+
+func TestExtractFlagsQuantityThatContradictsCardItem(t *testing.T) {
+	wrong := `,{"target":"c1-1#1","field":"order_qty","value":"5","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"5"}]}`
+	m := &scriptedModel{answers: []string{rowWithFacts(wrong)}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	require.NoError(t, err)
+	require.NotEmpty(t, set.Lines[0].Questions, "disagreement with the structured quantity must stop the line")
+}
+
+func TestExtractRetriesAnswerThatLeavesRequiredRowUncovered(t *testing.T) {
+	orphan := `{"rows":[],"facts":[{"target":"c1-1#1","field":"sku","value":"KL4050RAQFR","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"KL4050RAQFR"}]}],"unresolved":[],"non_product_sources":[]}`
+	m := &scriptedModel{answers: []string{orphan, rowWithFacts("")}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	require.NoError(t, err)
+	require.Equal(t, 2, m.calls)
+	require.Len(t, set.Lines, 1)
+}
+
+func TestExtractPromptDefinesFieldMeaning(t *testing.T) {
+	p, err := loadPrompt(ExtractStage)
+	require.NoError(t, err)
+	require.Contains(t, p.system, "license_type — только вид приобретения")
+}
+
+func TestQuantityComparisonIgnoresUnitsAndGrouping(t *testing.T) {
+	require.True(t, sameNumber("1850 шт", "1850"))
+	require.True(t, sameNumber("1 850", "1850"))
+	require.True(t, sameNumber("50,00", "50"))
+	require.False(t, sameNumber("50", "60"))
+	require.False(t, sameNumber("25-49", "26"), "a range is not a quantity")
+	require.Equal(t, "1850", canonicalQuantity("1 850,00"))
+	require.Equal(t, "50", canonicalQuantity("50.00"))
+	require.Equal(t, "2.5", canonicalQuantity("2,5"))
+}
+
+func TestSeededQuantityIsCanonicalAndReadable(t *testing.T) {
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(itemText) +
+		`,"quantity":"1 850,00","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	m := &scriptedModel{answers: []string{rowWithFacts("")}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, m)
+	require.NoError(t, err)
+	require.Equal(t, int64(1850), oneInt(set.Lines[0].Value(orderQuantityField)))
+}
+
+func TestExtractAcceptsDecoratedRowReferenceInFactTarget(t *testing.T) {
+	for _, target := range []string{"row_ref:c1-1#1", "row_ref: c1-1#1", "<p>c1-1#1</p>", " c1-1#1 "} {
+		answer := strings.Replace(rowWithFacts(""), `"target":"c1-1#1"`, `"target":"`+target+`"`, 1)
+		m := &scriptedModel{answers: []string{answer}}
+		set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+		require.NoError(t, err, target)
+		require.Equal(t, 1, m.calls, target)
+		require.Equal(t, "KL4050RAQFR", set.Lines[0].Value(skuField), target)
+	}
+}
+
+func TestExtractRetriesIncompleteModelAnswer(t *testing.T) {
+	m := &scriptedModel{failing: []string{"model_response_incomplete"}, answers: []string{rowWithFacts("")}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	require.NoError(t, err)
+	require.Equal(t, 2, m.calls)
+	require.Equal(t, "KL4050RAQFR", set.Lines[0].Value(skuField))
+}
+
+func TestSeedingSkipsUnitsThePricingLayerDoesNotUnderstand(t *testing.T) {
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(itemText) +
+		`,"quantity":"50","unit":"Упаковка"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	set, err := ExtractLines(
+		context.Background(),
+		entities.MatchClaim{},
+		in,
+		nil,
+		&scriptedModel{answers: []string{rowWithFacts("")}},
+	)
+	require.NoError(t, err)
+	require.Equal(t, "50", set.Lines[0].Value(orderQuantityField))
+	require.Empty(t, set.Lines[0].Value("order_unit"))
+}
+
+func TestExtractPromptSendsLegalFormulasToCustomerTerms(t *testing.T) {
+	p, err := loadPrompt(ExtractStage)
+	require.NoError(t, err)
+	require.Contains(t, p.system, "field=customer_term")
+	require.Contains(t, p.shape, `"customer_term"`)
+}
+
+func TestExtractPromptKeepsCustomerTermsToLegalFormulasOnly(t *testing.T) {
+	p, err := loadPrompt(ExtractStage)
+	require.NoError(t, err)
+	require.Contains(t, p.system, "customer_term не содержит срок, количество, вид приобретения и тип организации")
+}
+
+func customerTermFact(value, quote string) string {
+	return `,{"target":"c1-1#1","field":"customer_term","value":` + strconv.Quote(
+		value,
+	) + `,"qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":` + strconv.Quote(
+		quote,
+	) + `}]}`
+}
+
+func TestSeveralCustomerTermsDoNotConflict(t *testing.T) {
+	extra := customerTermFact("Лицензия", "Лицензия") + customerTermFact("1 год", "1 год")
+	m := &scriptedModel{answers: []string{rowWithFacts(extra)}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	require.NoError(t, err)
+	require.Empty(t, set.Lines[0].Questions[:0:0])
+	for _, q := range set.Lines[0].Questions {
+		require.NotContains(t, q, "customer_term")
+	}
+	require.Len(t, customerTerms(set.Lines[0]), 2)
+}
+
+func TestCustomerTermValueFallsBackToItsQuote(t *testing.T) {
+	m := &scriptedModel{answers: []string{rowWithFacts(customerTermFact("Лицензия на 1 год", "Лицензия Kaspersky"))}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	require.NoError(t, err)
+	require.Equal(t, []string{"Лицензия Kaspersky"}, customerTerms(set.Lines[0]))
+	require.Empty(t, set.Lines[0].Questions)
+}
+
+func TestTermHiddenInCustomerTermStopsTheLine(t *testing.T) {
+	m := &scriptedModel{answers: []string{rowWithFacts(customerTermFact("1 год", "1 год"))}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, oneItemInput(t), nil, m)
+	require.NoError(t, err)
+	require.NotEmpty(t, set.Lines[0].Questions, "a term kept only as a customer term is not checked")
 }

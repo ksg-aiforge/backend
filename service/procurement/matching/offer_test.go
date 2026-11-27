@@ -1,6 +1,8 @@
 package matching
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -120,4 +122,280 @@ func TestNamedReplacementRequiresExplicitEquivalence(t *testing.T) {
 	opts := buildOptions(l, []entities.CatalogProduct{product})
 	require.Len(t, opts, 1)
 	require.Equal(t, equivalentField, opts[0].Mode)
+}
+
+func tierProduct(price, tier string, minQty int) entities.CatalogProduct {
+	vat := false
+	return entities.CatalogProduct{
+		ProductID:   1,
+		SKU:         "TIER",
+		Name:        "Лицензия по количеству узлов",
+		Price:       &price,
+		HasVAT:      &vat,
+		MinQuantity: minQty,
+		Params:      []entities.CatalogParam{{Name: "К-во узлов", Value: tier}},
+	}
+}
+
+func tierLine(coverage, qty string) Line {
+	return Line{Facts: []Fact{
+		{Field: coverageField, Value: coverage},
+		{Field: orderQuantityField, Value: qty},
+		{Field: "order_unit", Value: "шт"},
+	}}
+}
+
+func TestTieredNodeRangeIsPricedPerNode(t *testing.T) {
+	q, ok := quoteOption(
+		tierLine("50-99 Node", "50"),
+		[]entities.CatalogProduct{tierProduct("2757.6", "от 50 до 99", 50)},
+	)
+	require.True(t, ok)
+	require.Equal(t, int64(50), q.Components[0].Quantity)
+	require.Equal(t, "137880.00", q.Total)
+}
+
+func TestTieredDeviceRangeAcceptsNodeTier(t *testing.T) {
+	q, ok := quoteOption(
+		tierLine("25-49 устройств", "26"),
+		[]entities.CatalogProduct{tierProduct("2857.5", "от 25 до 49", 25)},
+	)
+	require.True(t, ok)
+	require.Equal(t, "74295.00", q.Total)
+}
+
+func TestTieredRangeRejectsOrdersOutsideTheTier(t *testing.T) {
+	card := []entities.CatalogProduct{tierProduct("1596.78", "от 1500 до 2499", 1500)}
+	_, ok := quoteOption(tierLine("1500-2499 Node", "100"), card)
+	require.False(t, ok, "order below the tier")
+	_, ok = quoteOption(tierLine("50-99 Node", "120"), []entities.CatalogProduct{tierProduct("10", "от 50 до 99", 50)})
+	require.False(t, ok, "order above the tier")
+	_, ok = quoteOption(tierLine("50-99 Node", "60"), []entities.CatalogProduct{tierProduct("10", "от 100 до 199", 50)})
+	require.False(t, ok, "request tier differs from the card tier")
+}
+
+func TestTierWithoutUnitMatchesIdenticalCardTier(t *testing.T) {
+	card := []entities.CatalogProduct{tierProduct("2857.5", "от 25 до 49", 25)}
+	q, ok := quoteOption(tierLine("25-49", "26"), card)
+	require.True(t, ok)
+	require.Equal(t, "74295.00", q.Total)
+	_, ok = quoteOption(tierLine("25-49", "26"), []entities.CatalogProduct{tierProduct("2857.5", "от 50 до 99", 25)})
+	require.False(t, ok, "a different tier must not be accepted without a unit")
+}
+
+func TestBadCitationDowngradesOnlyThatCheck(t *testing.T) {
+	price := "100"
+	vat := false
+	p := entities.CatalogProduct{
+		ProductID:   5,
+		SKU:         "KL1",
+		Name:        "Kaspersky Suite",
+		Price:       &price,
+		HasVAT:      &vat,
+		MinQuantity: 1,
+	}
+	l := Line{
+		Ref:   "c1-1#1",
+		Facts: []Fact{{Field: productField, Value: "Kaspersky Suite"}, {Field: skuField, Value: "KL1"}},
+	}
+	opts := buildOptions(l, []entities.CatalogProduct{p})
+	require.Len(t, opts, 1)
+	good := `{"options":[{"option_id":"` + opts[0].ID + `","checks":[` +
+		`{"requirement_id":"r1","verdict":"yes","evidence":[{"id":"p5.name","quote":"Kaspersky Suite"}]},` +
+		`{"requirement_id":"r2","verdict":"yes","evidence":[{"id":"c1-1","quote":"KL1"}]},` +
+		`{"requirement_id":"raw_consistency","verdict":"yes","evidence":[{"id":"p5.name","quote":"Kaspersky Suite"}]}]}]}`
+	m := &scriptedModel{answers: []string{good}}
+	approved, decisions, err := Selector{Model: m}.assess(context.Background(), entities.MatchClaim{}, l, opts)
+	require.NoError(t, err, "one foreign citation must not discard the whole answer")
+	require.Empty(t, approved, "a check without a verified catalog quote cannot approve the option")
+	got := map[string]string{}
+	for _, c := range decisions[0].Checks {
+		got[c.ID] = c.Verdict
+	}
+	require.Equal(t, map[string]string{"r1": "yes", "r2": "unknown", "raw_consistency": "yes"}, got)
+}
+
+func TestRawLineContradictionBlocksOptionEvenWithoutExtractedRights(t *testing.T) {
+	price := "100"
+	vat := false
+	p := entities.CatalogProduct{
+		ProductID: 5, SKU: "KL1", Name: "Kaspersky Suite", Price: &price, HasVAT: &vat, MinQuantity: 1,
+		Params: []entities.CatalogParam{{Name: "Тип лицензии", Value: "Продление"}},
+	}
+	// Extract kept no license_type fact: only the raw text says "Новая лицензия".
+	l := Line{
+		Ref: "c1-1#1", Raw: "Kaspersky Suite KL1 Новая лицензия 1 год",
+		Facts: []Fact{{Field: productField, Value: "Kaspersky Suite"}, {Field: skuField, Value: "KL1"}},
+	}
+	opts := buildOptions(l, []entities.CatalogProduct{p})
+	require.Len(t, opts, 1)
+	require.Contains(t, opts[0].Requirements, "raw_consistency")
+	answer := `{"options":[{"option_id":"` + opts[0].ID + `","checks":[` +
+		`{"requirement_id":"r1","verdict":"yes","evidence":[{"id":"p5.name","quote":"Kaspersky Suite"}]},` +
+		`{"requirement_id":"r2","verdict":"yes","evidence":[{"id":"p5.sku","quote":"KL1"}]},` +
+		`{"requirement_id":"raw_consistency","verdict":"no","evidence":[{"id":"p5.param0","quote":"Тип лицензии: Продление"}]}]}]}`
+	approved, decisions, err := Selector{
+		Model: &scriptedModel{answers: []string{answer}},
+	}.assess(
+		context.Background(),
+		entities.MatchClaim{},
+		l,
+		opts,
+	)
+	require.NoError(t, err)
+	require.Empty(t, approved)
+	reason, _ := noOffer(l, decisions)
+	require.Equal(t, "no_match", reason)
+}
+
+func TestSelectInputDoesNotOfferRequestCitationsAsEvidence(t *testing.T) {
+	l := Line{Ref: "c1-1#1", Raw: "Kaspersky Suite KL1", Facts: []Fact{{
+		Field: skuField, Value: "KL1", Qualifier: "exact", Action: "stated",
+		Evidence: []Evidence{{ID: "c1-1", Quote: "KL1"}},
+	}}}
+	payload, err := json.Marshal(selectRequirements(requirements(l)))
+	require.NoError(t, err)
+	require.NotContains(t, string(payload), "c1-1", "request source ids invite the model to cite the request")
+	require.NotContains(t, string(payload), `"evidence"`)
+	require.Contains(t, string(payload), "KL1")
+}
+
+func TestTierWithoutOrderedQuantityIsNotGuessed(t *testing.T) {
+	l := Line{Facts: []Fact{{Field: coverageField, Value: "1500-2499 Node"}}}
+	_, ok := quoteOption(l, []entities.CatalogProduct{tierProduct("1596.78", "от 1500 до 2499", 1500)})
+	require.False(t, ok, "the lower bound of a tier is not the ordered quantity")
+}
+
+func TestRefusalMayCiteTheRequestLine(t *testing.T) {
+	price := "100"
+	vat := false
+	p := entities.CatalogProduct{
+		ProductID: 5, SKU: "KL1", Name: "Kaspersky Suite", Price: &price, HasVAT: &vat, MinQuantity: 1,
+		Params: []entities.CatalogParam{{Name: "Тип лицензии", Value: "Продление"}},
+	}
+	l := Line{
+		Ref: "c1-1#1", Raw: "Kaspersky Suite KL1 Новая лицензия 1 год",
+		Facts: []Fact{{Field: productField, Value: "Kaspersky Suite"}, {Field: skuField, Value: "KL1"}},
+	}
+	opts := buildOptions(l, []entities.CatalogProduct{p})
+	answer := `{"options":[{"option_id":"` + opts[0].ID + `","checks":[` +
+		`{"requirement_id":"r1","verdict":"yes","evidence":[{"id":"p5.name","quote":"Kaspersky Suite"}]},` +
+		`{"requirement_id":"r2","verdict":"yes","evidence":[{"id":"p5.sku","quote":"KL1"}]},` +
+		`{"requirement_id":"raw_consistency","verdict":"no","evidence":[{"id":"c1-1","quote":"Новая лицензия"}]}]}]}`
+	approved, decisions, err := Selector{
+		Model: &scriptedModel{answers: []string{answer}},
+	}.assess(
+		context.Background(),
+		entities.MatchClaim{},
+		l,
+		opts,
+	)
+	require.NoError(t, err)
+	require.Empty(t, approved)
+	state, _ := noOffer(l, decisions)
+	require.Equal(t, "no_match", state, "a refusal that quotes the request must not degrade to needs_data")
+}
+
+func TestIntRangeReadsGroupedThousands(t *testing.T) {
+	lo, hi, ok := intRange("от 1 500 до 2 499")
+	require.True(t, ok)
+	require.Equal(t, [2]int64{1500, 2499}, [2]int64{lo, hi})
+	lo, hi, ok = intRange("1 500–2 499 Node")
+	require.True(t, ok)
+	require.Equal(t, [2]int64{1500, 2499}, [2]int64{lo, hi})
+}
+
+func TestSingleStatedNodeCountFitsTierCard(t *testing.T) {
+	card := []entities.CatalogProduct{tierProduct("2757.6", "от 50 до 99", 50)}
+	byUnit := Line{Facts: []Fact{{Field: orderQuantityField, Value: "50"}, {Field: "order_unit", Value: "узлов"}}}
+	q, ok := quoteOption(byUnit, card)
+	require.True(t, ok)
+	require.Equal(t, "137880.00", q.Total)
+	byCoverage := Line{
+		Facts: []Fact{
+			{Field: coverageField, Value: "50 узлов"},
+			{Field: orderQuantityField, Value: "50"},
+			{Field: "order_unit", Value: "шт"},
+		},
+	}
+	_, ok = quoteOption(byCoverage, card)
+	require.True(t, ok)
+	disagree := Line{
+		Facts: []Fact{
+			{Field: coverageField, Value: "50 узлов"},
+			{Field: orderQuantityField, Value: "60"},
+			{Field: "order_unit", Value: "шт"},
+		},
+	}
+	_, ok = quoteOption(disagree, card)
+	require.False(t, ok, "stated node count and ordered quantity disagree")
+	_, ok = quoteOption(
+		Line{Facts: []Fact{{Field: orderQuantityField, Value: "120"}, {Field: "order_unit", Value: "узлов"}}},
+		card,
+	)
+	require.False(t, ok, "above the card tier")
+}
+
+func TestRenewalIsNotRejectedByBasicFunctionalityWording(t *testing.T) {
+	l := Line{Facts: []Fact{{Field: "license_type", Value: "продление"}}}
+	desc := "Решение включает базовый функционал защиты и расширенные возможности."
+	require.True(t, consistent(l, Option{Items: []entities.CatalogProduct{{Description: desc}}}))
+	require.False(
+		t,
+		consistent(l, Option{Items: []entities.CatalogProduct{{Description: "Базовая лицензия на 1 год"}}}),
+	)
+	require.False(
+		t,
+		consistent(l, Option{Items: []entities.CatalogProduct{{Description: "Приобретается первичная лицензия"}}}),
+	)
+}
+
+func TestTierPricedPerUnitOnlyWhenMinimumOrderEqualsLowerBound(t *testing.T) {
+	line := tierLine("50-99 Node", "60")
+	_, ok := quoteOption(line, []entities.CatalogProduct{tierProduct("2757.6", "от 50 до 99", 50)})
+	require.True(t, ok)
+	_, ok = quoteOption(line, []entities.CatalogProduct{tierProduct("2757.6", "от 50 до 99", 1)})
+	require.False(t, ok, "a minimum order of 1 means the price may be per pack, not per node")
+}
+
+func TestCustomerTermsAreReportedButNotCheckedAgainstTheCatalog(t *testing.T) {
+	l := Line{Facts: []Fact{
+		{Field: productField, Value: "Kaspersky Suite"},
+		{Field: customerTermField, Value: "неисключительная лицензия"},
+		{Field: customerTermField, Value: "Рег.номер ПО: 205"},
+	}}
+	reqs := requirements(l)
+	require.Len(t, reqs, 1)
+	require.Equal(t, productField, reqs[0].Field)
+	require.Equal(t, []string{"неисключительная лицензия", "Рег.номер ПО: 205"}, customerTerms(l))
+}
+
+func TestTierQuoteHasNoExcessCoverage(t *testing.T) {
+	q, ok := quoteOption(
+		tierLine("1500-2499 Node", "1850"),
+		[]entities.CatalogProduct{tierProduct("1596.78", "от 1500 до 2499", 1500)},
+	)
+	require.True(t, ok)
+	require.Zero(t, q.Excess, "units are bought exactly as ordered")
+}
+
+func TestMatchedLineWithCustomerTermsGetsManualCheckNote(t *testing.T) {
+	l := Line{Facts: []Fact{
+		{Field: customerTermField, Value: "неисключительная лицензия"},
+		{Field: customerTermField, Value: "Рег.номер ПО: 205"},
+	}}
+	matched := LineMatch{State: matchedState, CustomerTerms: customerTerms(l)}
+	markManualCheck(&matched)
+	require.True(t, matched.ManualCheck)
+	require.Contains(t, matched.Note, "не проверены по каталогу")
+	require.Contains(t, matched.Note, "Рег.номер ПО: 205")
+
+	clean := LineMatch{State: matchedState}
+	markManualCheck(&clean)
+	require.False(t, clean.ManualCheck)
+	require.Empty(t, clean.Note)
+
+	blocked := LineMatch{State: needsData, CustomerTerms: []string{"x"}}
+	markManualCheck(&blocked)
+	require.False(t, blocked.ManualCheck, "only an offered line needs the manual-check note")
 }
