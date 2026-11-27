@@ -500,7 +500,7 @@ func TestSubjectQuoteMinRunes(t *testing.T) {
 }
 
 func TestSubjectFirstNoQuoteLengthBoundaries(t *testing.T) {
-	long := string([]rune(strings.Repeat("Поставка товара ", 14))[:199]) + "я"
+	long := strings.Repeat("Поставка", 25) // 200 runes, no spaces: thresholds count without spaces
 	require.Equal(t, 200, utf8.RuneCountInString(long))
 	short := "Поставка канцелярских товаров!" // 30 runes
 	require.Equal(t, 30, utf8.RuneCountInString(short))
@@ -553,5 +553,45 @@ func TestSubjectFirstNoQuoteNormalisation(t *testing.T) {
 			require.Equal(t, tc.want, facts.Conditions[softwareIndex].Verdict)
 		})
 	}
-	require.Equal(t, "бумага офисная а4", cleanSubjectQuote("Позиция: «Бумага  офисная А4» (60 шт)"))
+	require.Equal(t, "бумагаофиснаяа4", cleanSubjectQuote("Позиция: «Бумага  офисная А4» (60 шт)"))
+}
+
+func TestSubjectFirstQuotesInsideTheValueAreIgnored(t *testing.T) {
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: `Поставка «Фасад»- Мастер аэро для "Ромашка" нужд`},
+		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: `Бумага “Альфа” А4 офисная`},
+	}}
+	licenses := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e3", Source: "card.lots.items", LotID: "1", Text: `Лицензия “Альфа” 1C Предприятие`},
+	}}
+	noVerdict := func(id, quote string) entities.QualificationVerdict {
+		return ApplyFindings(unknownSoftware("1"), set, noFinding(id, quote, "1")).Conditions[softwareIndex].Verdict
+	}
+	require.Equal(t, entities.QualificationNo, noVerdict("e1", "Поставка Фасад- Мастер аэро для Ромашка нужд"))
+	require.Equal(t, entities.QualificationNo, noVerdict("e1", "Поставка Фасад-Мастер аэро для Ромашка нужд"))
+	require.Equal(
+		t,
+		entities.QualificationNo,
+		noVerdict("e1", "название: Поставка «Фасад»- Мастер аэро для Ромашка нужд"),
+	)
+	require.Equal(t, entities.QualificationNo, noVerdict("e2", "Бумага Альфа А4 офисная"))
+	require.Equal(t, entities.QualificationUnknown, noVerdict("e1", "Фасад- Мастер"), "short part of a long line")
+	require.Equal(t, entities.QualificationUnknown, noVerdict("e1", "Поставка Другой мастер аэро для Ромашка нужд"))
+
+	yes := noFinding("e3", "Лицензия Альфа 1C Предприятие", "1")
+	yes[0].Verdict = entities.QualificationYes
+	facts := ApplyFindings(unknownSoftware("1"), licenses, yes)
+	require.Equal(t, entities.QualificationYes, facts.Conditions[softwareIndex].Verdict)
+	yes[0].Evidence[0].Quote = "Лицензия Омега"
+	facts = ApplyFindings(unknownSoftware("1"), licenses, yes)
+	require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict)
+}
+
+func TestSubjectFindingResolvesQuoteIDIgnoringQuotes(t *testing.T) {
+	fragments := []EvidenceFragment{{ID: "e7", Source: cardTitleSource, Text: `Поставка «Фасад»- Мастер аэро`}}
+	finding, err := subjectFinding(
+		`{"software_subject":"no","mixed":false,"reason":"товары","evidence":"название: Поставка Фасад- Мастер аэро"}`,
+		"", fragments)
+	require.NoError(t, err)
+	require.Equal(t, "e7", finding.Evidence[0].ID)
 }

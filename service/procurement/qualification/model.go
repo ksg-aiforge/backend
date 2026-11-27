@@ -136,8 +136,8 @@ func markUnverifiedFinding(check *entities.QualificationCheck) {
 }
 
 func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
-	if finding.subjectFirst() && finding.Verdict == entities.QualificationNo {
-		return subjectNameCitations(finding, set)
+	if finding.subjectFirst() {
+		return subjectFirstCitations(finding, set)
 	}
 	return quotedCitations(finding, set)
 }

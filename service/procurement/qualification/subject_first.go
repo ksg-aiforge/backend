@@ -241,47 +241,79 @@ func SubjectFirstVeto(finding ModelFinding, set EvidenceSet) bool {
 var (
 	subjectQuoteLabel = regexp.MustCompile(`(?i)^\s*(?:название|позиция|лот|предмет процедуры)\s*:\s*`)
 	subjectQuoteTail  = regexp.MustCompile(`\s*\([^()]*\)\s*$`)
+	subjectQuoteSkip  = regexp.MustCompile(`[\s"'«»“”„‘’]+`)
 )
 
-const subjectQuoteEdges = " \t\"'«»“”„."
-
-func subjectNorm(text string) string {
-	return strings.Join(strings.Fields(strings.ToLower(text)), " ")
+// subjectCompact lowercases text and removes every space and quote character, so that a quote
+// matches a line whatever the model did with the quotes inside the value ("relaxed3").
+func subjectCompact(text string) string {
+	return subjectQuoteSkip.ReplaceAllString(strings.ToLower(text), "")
 }
 
-// cleanSubjectQuote prepares a model quote: label prefix and trailing quantity brackets are
-// removed, then it is lowercased, spaces are collapsed and quotes, dots and spaces are trimmed
-// from the edges.
+// cleanSubjectQuote prepares a "no" quote: label prefix and trailing quantity brackets are
+// removed, then it is compacted and dots are trimmed from the edges.
 func cleanSubjectQuote(quote string) string {
 	quote = subjectQuoteTail.ReplaceAllString(subjectQuoteLabel.ReplaceAllString(quote, ""), "")
-	return strings.Trim(subjectNorm(quote), subjectQuoteEdges)
+	return strings.Trim(subjectCompact(quote), ".")
+}
+
+func subjectFirstCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
+	if finding.Verdict == entities.QualificationNo {
+		return subjectNameCitations(finding, set)
+	}
+	return subjectYesCitations(finding, set)
+}
+
+// subjectYesCitations accepts a "yes" quote that is a substring of one line of a lot fragment
+// (documents excluded) when spaces and quotes are ignored.
+func subjectYesCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
+	return matchSubjectCitations(finding, set, subjectCompact,
+		func(_ EvidenceFragment, line string) (string, bool) { return subjectCompact(line), true })
 }
 
 // subjectNameCitations accepts a "no" quote only from a name line of the lot (title, Roseltorg
-// procedure subject of this lot, or a position name; normalised like the quote, without trailing
+// procedure subject of this lot, or a position name; compacted like the quote, without trailing
 // quantity brackets), as a substring of that line, with a length of at least min(8, len(line)) and
 // min(ceil(len(line)/2), 40) runes. A service phrase, a description or a short fragment fails.
 func subjectNameCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
 	if ambiguousLots(set, finding.LotID) {
 		return nil
 	}
+	return matchSubjectCitations(finding, set, cleanSubjectQuote,
+		func(fragment EvidenceFragment, line string) (string, bool) {
+			if !isSubjectNameLine(finding.LotID, fragment, line) {
+				return "", false
+			}
+			return subjectCompact(subjectQuoteTail.ReplaceAllString(line, "")), true
+		})
+}
+
+// matchSubjectCitations resolves citations against intact lines. prepare turns the model quote
+// and line into comparable strings; a "no" additionally needs the length thresholds.
+func matchSubjectCitations(
+	finding ModelFinding, set EvidenceSet, prepareQuote func(string) string,
+	prepareLine func(EvidenceFragment, string) (string, bool),
+) []entities.QualificationEvidence {
+
 	var result []entities.QualificationEvidence
 	for _, citation := range finding.Evidence {
-		quote := cleanSubjectQuote(citation.Quote)
+		quote := prepareQuote(citation.Quote)
 		for _, fragment := range set.Fragments {
 			if !citableFragment(fragment, citation.ID, finding) {
 				continue
 			}
 			for _, line := range fragment.intactLines() {
-				if isSubjectNameLine(finding.LotID, fragment, line) && subjectQuoteFits(quote, line) &&
-					!quoteNegated(canonicalCitation(line), canonicalCitation(quote)) {
+				compact, usable := prepareLine(fragment, line)
+				if !usable || !subjectQuoteFits(finding.Verdict, quote, compact) ||
+					subjectNegated(line, citation.Quote) {
 
-					result = append(result, entities.QualificationEvidence{
-						Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID,
-						FileID: fragment.FileID, Quote: strings.TrimSpace(line),
-					})
-					break
+					continue
 				}
+				result = append(result, entities.QualificationEvidence{
+					Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID,
+					FileID: fragment.FileID, Quote: strings.TrimSpace(line),
+				})
+				break
 			}
 			break
 		}
@@ -289,12 +321,21 @@ func subjectNameCitations(finding ModelFinding, set EvidenceSet) []entities.Qual
 	return result
 }
 
-func subjectQuoteFits(quote, line string) bool {
-	line = subjectNorm(subjectQuoteTail.ReplaceAllString(line, ""))
-	size := utf8.RuneCountInString(quote)
-	lineSize := utf8.RuneCountInString(line)
-	return size > 0 && strings.Contains(line, quote) && size >= min(subjectQuoteFloor, lineSize) &&
-		size >= subjectQuoteMinRunes(lineSize)
+func subjectQuoteFits(verdict entities.QualificationVerdict, quote, line string) bool {
+	size, lineSize := utf8.RuneCountInString(quote), utf8.RuneCountInString(line)
+	if size == 0 || !strings.Contains(line, quote) {
+		return false
+	}
+	return verdict != entities.QualificationNo ||
+		(size >= min(subjectQuoteFloor, lineSize) && size >= subjectQuoteMinRunes(lineSize))
+}
+
+// subjectNegated applies the usual negation check only when the quote is found in the line
+// literally; a quote matched only after dropping spaces and quotes has no wording to check.
+func subjectNegated(line, quote string) bool {
+	canonicalLine, canonicalQuote := canonicalCitation(line), canonicalCitation(quote)
+	return strings.Contains(normalized(canonicalLine), normalized(canonicalQuote)) &&
+		quoteNegated(canonicalLine, canonicalQuote)
 }
 
 // subjectQuoteMinRunes is ceil(lineRunes/2) capped at 40: model quotes are short, so a long
@@ -334,13 +375,13 @@ func ambiguousLots(set EvidenceSet, lotID string) bool {
 }
 
 func quoteFragmentID(quote string, fragments []EvidenceFragment) string {
-	quote = canonicalCitation(quote)
-	if quote == "" {
-		return ""
-	}
+	plain, cleaned := subjectCompact(quote), cleanSubjectQuote(quote)
 	for _, fragment := range fragments {
 		for _, line := range fragment.intactLines() {
-			if strings.Contains(canonicalCitation(line), quote) {
+			compact := subjectCompact(line)
+			if (plain != "" && strings.Contains(compact, plain)) ||
+				(cleaned != "" && strings.Contains(compact, cleaned)) {
+
 				return fragment.ID
 			}
 		}
