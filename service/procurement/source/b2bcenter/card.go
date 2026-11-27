@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -15,25 +15,29 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
 )
 
-var (
-	amountPattern = regexp.MustCompile(`^\d+(?:[.,]\d+)?`)
-	totalPattern  = regexp.MustCompile(`Всего:\s*\d+\s+из\s+(\d+)`)
+const (
+	currencyRUB     = "RUB"
+	positionsAction = "positions"
 )
+
+var amountPattern = regexp.MustCompile(`^\d+(?:[.,]\d+)?`)
 
 // page is the part of a card that is the same in the classic and the market-next layouts.
 type page struct {
-	number    string
-	kind      string
-	title     string
-	status    string
-	organizer string
-	price     string
-	currency  string
-	address   string
-	published string
-	deadline  string
-	updated   string
-	props     map[string]string
+	number         string
+	kind           string
+	title          string
+	status         string
+	organizer      string
+	price          string
+	currency       string
+	address        string
+	published      string
+	deadline       string
+	updated        string
+	props          map[string]string
+	lots           []entities.ProcurementLot
+	noPositionsTab bool
 }
 
 func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Card, error) {
@@ -41,36 +45,21 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 	if err != nil || !strings.HasSuffix(endpoint.Path, "-"+query.Key.ExternalID+"/") {
 		return source.Card{}, errors.New("B2B-Center card URL does not match the requested procedure")
 	}
-	next := strings.HasPrefix(endpoint.Path, marketNext)
-	positionsURL := *endpoint
-	if next {
-		positionsURL.Path += "positions/"
-	} else {
-		positionsURL.RawQuery = url.Values{"action": {"positions"}}.Encode()
-	}
 
 	var result source.Card
-	notice, err := c.fetchHTML(ctx, &result, endpoint)
+	parsed, err := c.readNotice(ctx, &result, endpoint, query.Key.ExternalID)
 	if err != nil {
 		return result, err
 	}
-	positionsRoot, err := c.fetchHTML(ctx, &result, &positionsURL)
+	if parsed.title == "" {
+		parsed.title = query.Summary.Title
+	}
+	if parsed.title == "" {
+		return result, errors.New("B2B-Center card title is missing")
+	}
+	lots, err := c.readCardLots(ctx, &result, endpoint, parsed)
 	if err != nil {
 		return result, err
-	}
-
-	parsed := parseClassic(notice)
-	items := parsePositionsClassic(positionsRoot)
-	total := 0
-	if next {
-		parsed = parseNext(notice)
-		items = parsePositionsNext(positionsRoot)
-		if match := totalPattern.FindStringSubmatch(source.Text(positionsRoot)); match != nil {
-			total, _ = strconv.Atoi(match[1])
-		}
-	}
-	if parsed.number != query.Key.ExternalID || parsed.title == "" {
-		return result, errors.New("B2B-Center card does not contain the requested procedure")
 	}
 
 	summary := query.Summary
@@ -92,6 +81,13 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 		summary.CustomerName = parsed.organizer
 	}
 
+	if parsed.price != "" {
+		summary.InitialPrice = rublePrice(parsed.price, parsed.currency)
+	}
+	if summary.InitialPrice != nil {
+		parsed.currency = currencyRUB
+	}
+
 	card := entities.ProcurementCard{
 		ProcurementSummary: summary,
 		// Documents are shown to registered users only, so "no public files" does not mean "no documents".
@@ -100,27 +96,77 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 		Kind:                parsed.kind,
 		Organizer:           entities.ProcurementParty{Name: parsed.organizer},
 		Currency:            parsed.currency,
+		Price:               summary.InitialPrice,
+		Lots:                lots,
 		Properties:          parsed.props,
 	}
-	if amount := parseAmount(parsed.price); amount != "" {
-		card.Price = &amount
+	if parsed.price != "" {
+		card.Properties["publishedPrice"] = parsed.price
 	}
-	if len(items) > 0 {
-		lot := entities.ProcurementLot{ID: parsed.number, Subject: parsed.title, Items: items, Price: card.Price}
+	if len(card.Lots) == 1 {
+		card.Lots[0].Price = card.Price
+	}
+	for i := range card.Lots {
+		lot := &card.Lots[i]
+		if lot.ID == parsed.number && lot.Subject == "" {
+			lot.Subject = parsed.title
+		}
 		if parsed.address != "" {
 			lot.DeliveryPlaces = []string{parsed.address}
 		}
-		card.Lots = []entities.ProcurementLot{lot}
-	}
-	if total > len(items) {
-		// The market-next positions table is paginated and only its first page is read. Card.Partial is not
-		// set: the manager rejects partial cards of every source except clickmarket, so the gap is recorded here.
-		card.Properties["positionsTotal"] = strconv.Itoa(total)
-		card.Properties["positionsRead"] = strconv.Itoa(len(items))
 	}
 	result.Record = card
 
 	return result, nil
+}
+
+func (c *Connector) readCardLots(
+	ctx context.Context, result *source.Card, address *url.URL, parsed page,
+) ([]entities.ProcurementLot, error) {
+
+	positionsURL := *address
+	if strings.HasPrefix(address.Path, marketNext) {
+		positionsURL.Path += positionsAction + "/"
+		return c.readNextLots(ctx, result, &positionsURL, parsed.number)
+	}
+	if isMarketResearch(address.Path) || parsed.noPositionsTab {
+		parsed.props["publicPositions"] = "not_listed"
+		return parsed.lots, nil
+	}
+
+	positionsURL.RawQuery = url.Values{"action": {positionsAction}}.Encode()
+	items, err := c.readClassicPositions(ctx, result, &positionsURL)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	return []entities.ProcurementLot{{ID: parsed.number, Items: items}}, nil
+}
+
+func (c *Connector) readNotice(
+	ctx context.Context, card *source.Card, address *url.URL, id string,
+) (page, error) {
+
+	root, err := c.fetchHTML(ctx, card, address)
+	if err != nil {
+		return page{}, err
+	}
+	var parsed page
+	switch {
+	case strings.HasPrefix(address.Path, marketNext):
+		parsed = parseNext(root)
+	case isMarketResearch(address.Path):
+		parsed = parseMarketResearch(root)
+	default:
+		parsed = parseClassic(root)
+	}
+	if parsed.number != id {
+		return page{}, errors.New("B2B-Center card does not contain the requested procedure")
+	}
+	return parsed, nil
+}
+
+func isMarketResearch(addressPath string) bool {
+	return strings.HasPrefix(path.Base(addressPath), "tenders-")
 }
 
 func (c *Connector) fetchHTML(ctx context.Context, card *source.Card, address *url.URL) (*html.Node, error) {
@@ -135,7 +181,7 @@ func (c *Connector) fetchHTML(ctx context.Context, card *source.Card, address *u
 
 // normalizeStatus maps the stage shown on the card. Unrecognized stages stay unknown rather than guessed.
 func normalizeStatus(original string) entities.ProcurementStatus {
-	text := strings.ReplaceAll(strings.ToLower(original), "ё", "е")
+	text := strings.ReplaceAll(strings.Join(strings.Fields(strings.ToLower(original)), " "), "ё", "е")
 	switch {
 	case text == "":
 		return entities.ProcurementStatusUnknown
@@ -163,9 +209,20 @@ func parseAmount(value string) string {
 	return strings.ReplaceAll(match, ",", ".")
 }
 
+func rublePrice(text, currency string) *string {
+	if currency != currencyRUB && currencyOf(text) != currencyRUB {
+		return nil
+	}
+	amount := parseAmount(text)
+	if amount == "" {
+		return nil
+	}
+	return &amount
+}
+
 func currencyOf(text string) string {
 	if strings.Contains(text, "₽") || strings.Contains(strings.ToLower(text), "руб") {
-		return "RUB"
+		return currencyRUB
 	}
 
 	return ""

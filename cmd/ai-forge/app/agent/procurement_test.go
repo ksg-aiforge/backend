@@ -14,7 +14,17 @@ import (
 )
 
 func TestAllSourcesRegistered(t *testing.T) {
-	ids := []string{"tektorg", "mosreg", "clickmarket", "sberb2b", "bidzaar", "roseltorg", "fabrikant", "rts", "b2bcenter"}
+	ids := []string{
+		"tektorg",
+		"mosreg",
+		"clickmarket",
+		"sberb2b",
+		"bidzaar",
+		"roseltorg",
+		"fabrikant",
+		"rts",
+		"b2bcenter",
+	}
 	for _, id := range ids {
 		t.Run(id, func(t *testing.T) {
 			result, err := newSource(SourceConfig{ID: id})
