@@ -32,7 +32,7 @@ func TestApplyFindingsChecksScopeAndCoverage(t *testing.T) {
 	evidence.Complete = false
 	require.Equal(
 		t,
-		entities.QualificationUnknown,
+		entities.QualificationYes,
 		ApplyFindings(facts, evidence, []ModelFinding{finding}).Conditions[2].Verdict,
 	)
 }
@@ -107,7 +107,7 @@ func TestSoftwareTitleRecognizesProductAndUnrelatedPurchase(t *testing.T) {
 		{"Продажа Аккумуляторная батареи – Б/У (307 шт.)", entities.QualificationNo},
 		{"Методическая литература", entities.QualificationNo},
 		{"Серверы с лицензиями Kaspersky Endpoint Security", entities.QualificationUnknown},
-		{"Техническая поддержка Kaspersky Endpoint Security", entities.QualificationUnknown},
+		{"Техническая поддержка Kaspersky Endpoint Security", entities.QualificationYes},
 	} {
 		t.Run(sample.title, func(t *testing.T) {
 			card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{Title: sample.title}}
@@ -141,9 +141,9 @@ func TestSoftwareFindingRequiresEvidenceForAnUnrelatedSubject(t *testing.T) {
 			want: entities.QualificationUnknown,
 		},
 		{
-			name: "incomplete quotation", source: cardTitleSource,
+			name: "short quotation from explicit non-software subject", source: cardTitleSource,
 			text: "Поставка офисной мебели и компьютеров", quote: "Поставка офисной мебели",
-			want: entities.QualificationUnknown,
+			want: entities.QualificationNo,
 		},
 		{
 			name: "conflicting ordinary software phrase", source: cardTitleSource,
@@ -173,4 +173,21 @@ func TestSoftwareFindingRequiresEvidenceForAnUnrelatedSubject(t *testing.T) {
 			require.Equal(t, tc.want, result.Conditions[softwareIndex].Verdict)
 		})
 	}
+}
+
+func TestVerifiedCitationToleratesTypographyAndExtraInvalidQuote(t *testing.T) {
+	facts := CheckCard(entities.ProcurementCard{}, time.Time{})
+	finding := ModelFinding{
+		Code: entities.QualificationSMB, Verdict: entities.QualificationYes,
+		Evidence: []ModelCitation{
+			{ID: "e1", Quote: "участие открыто   для всех поставщиков."},
+			{ID: "e2", Quote: "Цитата отсутствует в источнике"},
+		},
+	}
+	evidence := EvidenceSet{Fragments: []EvidenceFragment{
+		{ID: "e1", Source: "notice", Text: "УЧАСТИЕ ОТКРЫТО ДЛЯ ВСЕХ ПОСТАВЩИКОВ"},
+	}}
+	check := ApplyFindings(facts, evidence, []ModelFinding{finding}).Conditions[smbIndex]
+	require.Equal(t, entities.QualificationYes, check.Verdict)
+	require.Equal(t, "УЧАСТИЕ ОТКРЫТО ДЛЯ ВСЕХ ПОСТАВЩИКОВ", check.Evidence[0].Quote)
 }

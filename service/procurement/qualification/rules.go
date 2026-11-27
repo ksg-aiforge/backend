@@ -21,12 +21,13 @@ const (
 
 var money = regexp.MustCompile(`^[0-9]+(?:[.,][0-9]{1,2})?$`)
 
-const softwareProduct = `(?:kaspersky endpoint security|касперский endpoint security|ptaf(?: ngfw)?|` +
+const softwareProduct = `(?:kaspersky(?: endpoint security)?|касперский(?: endpoint security)?|dr[. ]?web|доктор веб|` +
+	`(?:1с|1c)(?::(?:предприятие|бухгалтерия|итс))?|нормы времени|контур[. ]+экстерн|ptaf(?: ngfw)?|` +
 	`astra linux|астра линукс|firewall checkpoint|pix robotics)`
 
 var softwareProductSubject = regexp.MustCompile(
 	`^(?:(?:(?:поставка|продление|закупка|приобретение) )?лицензи[яиюй] (?:на )?)?` +
-		softwareProduct + `(?:[[:space:][:punct:]]|$)`,
+		`[«"]?` + softwareProduct + `(?:[[:space:][:punct:]]|$)`,
 )
 
 var softwareProductMention = regexp.MustCompile(`(?:^[[:space:]]*|[[:space:][:punct:]])` +
@@ -38,9 +39,9 @@ var softwareRightsSubject = regexp.MustCompile(
 )
 
 func CheckCard(card entities.ProcurementCard, at time.Time) entities.QualificationFacts {
-	facts := entities.QualificationFacts{Status: card.Status}
-	if card.Deadline != nil && !card.Deadline.After(at) && card.Status == entities.ProcurementStatusOpen {
-		facts.StatusConflict = true
+	facts := entities.QualificationFacts{Status: card.Status, EvidenceComplete: !card.Partial}
+	if card.SubmissionClosed(at) {
+		facts.Status = entities.ProcurementStatusClosed
 	}
 
 	facts.Conditions[softwareIndex], facts.MixedSubject = subjectCheck(card)
@@ -55,9 +56,10 @@ func CheckCard(card entities.ProcurementCard, at time.Time) entities.Qualificati
 }
 
 func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, bool) {
-	var software, other, uncertain bool
+	var software, other, uncertain, clues bool
 	for _, lot := range card.Lots {
 		for _, item := range lot.Items {
+			clues = clues || hasSoftwareClues(item.Name) || hasSoftwareClues(item.Description)
 			switch {
 			case strings.HasPrefix(item.OKPD2, "58.29.") || softwareSubject(item.Name):
 				software = true
@@ -68,26 +70,52 @@ func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, b
 			}
 		}
 	}
+	title, field := cardSubject(card)
+	if other && (software || clues || hasSoftwareClues(title)) {
+		return check(entities.QualificationSoftware, entities.QualificationUnknown,
+			"В составе закупки есть позиции ПО и другие товары. Состав требует проверки.", "", ""), true
+	}
 	switch {
-	case software && (other || uncertain):
+	case software && uncertain:
 		return check(entities.QualificationSoftware, entities.QualificationUnknown,
 			"В составе заявки разные позиции. Возможность отдельной поставки ПО требует проверки.", "", ""), true
 	case software:
 		return check(entities.QualificationSoftware, entities.QualificationYes,
 			"Позиции закупки содержат лицензии или программное обеспечение.", "card.lots.items", ""), false
-	case other && !uncertain && !hasSoftwareClues(card.Title):
+	case other && !uncertain && !card.Partial:
 		return check(entities.QualificationSoftware, entities.QualificationNo,
 			"Позиции закупки относятся к товарам вне категории ПО.", "card.lots.items", ""), false
-	case !software && !uncertain && nonSoftwareSubject(card.Title):
+	case !software && !clues && nonSoftwareSubject(title):
 		return check(entities.QualificationSoftware, entities.QualificationNo,
-			"В названии указан предмет закупки вне категории ПО.", cardTitleSource, card.Title), false
-	case !other && !uncertain && softwareSubject(card.Title):
+			"В названии указан предмет закупки вне категории ПО.", field, title), false
+	case !other && !uncertain && softwareSubject(title):
 		return check(entities.QualificationSoftware, entities.QualificationYes,
-			"В названии прямо указана закупка ПО или права его использования.", cardTitleSource, card.Title), false
+			"В названии прямо указана закупка ПО или права его использования.", field, title), false
 	default:
 		return check(entities.QualificationSoftware, entities.QualificationUnknown,
 			"Предмет закупки ПО требует подтверждения по позициям или документам.", "", ""), false
 	}
+}
+
+var procedureSubject = regexp.MustCompile(
+	`(?i)наименование процедуры (.+?)(?: описание процедуры | торговая секция |$)`,
+)
+
+var genericLotTitle = regexp.MustCompile(`^(?:лот(?: [№#]?\s*[0-9]+)?|г[.] [^,]+|[^,]+ д[.]\s*[0-9].*)$`)
+
+func placeholderSubject(title string) bool {
+	title = normalized(title)
+	return title == "" || genericLotTitle.MatchString(title)
+}
+
+func cardSubject(card entities.ProcurementCard) (string, string) {
+	if card.Key.Source == "roseltorg" && placeholderSubject(card.Title) {
+		info, _ := property(card.Properties, "информация о процедуре")
+		if match := procedureSubject.FindStringSubmatch(info); len(match) == 2 {
+			return match[1], "card.Информация о процедуре"
+		}
+	}
+	return card.Title, cardTitleSource
 }
 
 func softwareSubject(value string) bool {
@@ -97,26 +125,42 @@ func softwareSubject(value string) bool {
 	}
 	return softwareProductSubject.MatchString(text) || softwareRightsSubject.MatchString(text) ||
 		strings.HasPrefix(text, "поставка программного обеспечения") ||
+		softwareSupportSubject.MatchString(text) ||
 		strings.HasPrefix(text, "закупка лицензий") ||
 		strings.Contains(text, "прав на использование программного обеспечения") ||
 		strings.Contains(text, "право использования программного обеспечения") ||
 		strings.Contains(text, "предоставление неисключительных прав на использование программы для эвм")
 }
 
+var softwareSupportSubject = regexp.MustCompile(
+	`^(?:оказание услуг по )?(?:(?:техническ(?:ая|ой) )?поддержк[ае]|сопровождени[ею]|продление|подписка)` +
+		` (?:программ(?:ы для эвм|ного обеспечения).*|[«"]?` + softwareProduct + `(?:[[:space:][:punct:]]|$))`,
+)
+
+var outsideSoftware = regexp.MustCompile(
+	`(?:^|[\s\p{P}])(?:` +
+		`уборк[ае] зерновых|комбайн|расходомер|суперкомпьютер|мини[ -]пк|ноутбук|планшет|коммутатор|` +
+		`замена линолеума|ремонт[ау]? (?:кровел|здани|помещени|редуктор)|строительств[аоу] объект|огнетушител|` +
+		`шпател|щеток для уборки|запчаст[ие]|уплотнител|лакокрасочн|снегоход|` +
+		`манжета|подножка|автовышка|подшипник|рулетк|ленты [0-9]|` +
+		`лекарственн|медицинских издели|изделий медицинского назначения|термометр|` +
+		`перевозок грузов|доставк[аеи] автомобилей|силовых верхних приводов|` +
+		`пенного пожаротушения|систем пожарной сигнализации|вакуумной очистки|защиты глаз|холодильного оборудования|` +
+		`охране объектов недвижимости|утилизации выведенных из эксплуатации|светодиодного неона|` +
+		`строительных материалов|проектно-сметной документации|проектной документации объекта|` +
+		`оборудования индивидуального теплового пункта|хоккейных кортов|канцелярских товаров|` +
+		`поставка инвентаря|офисной мебели|методическая литература|продажа аккумуляторн|cpa-сети)`,
+)
+
 func nonSoftwareSubject(value string) bool {
 	text := normalized(value)
-	if hasSoftwareClues(text) {
-		return false
-	}
-	return strings.HasPrefix(text, "замена линолеума") ||
-		strings.HasPrefix(text, "ремонт кровел") ||
-		strings.HasPrefix(text, "продажа аккумуляторн") ||
-		strings.HasPrefix(text, "методическая литература")
+	return !hasSoftwareClues(text) && outsideSoftware.MatchString(text)
 }
 
 func hasSoftwareClues(value string) bool {
 	text := normalized(value)
-	return strings.Contains(text, "программ") || strings.Contains(text, "лицензи") ||
+	return strings.Contains(text, "программн") || strings.Contains(text, "программы для эвм") ||
+		strings.Contains(text, "системного по") || strings.Contains(text, "лицензи") ||
 		softwareRightsSubject.MatchString(text) || softwareProductMention.MatchString(text)
 }
 
@@ -224,15 +268,19 @@ func priceNote(verdict entities.QualificationVerdict, value string) string {
 	return "Подтверждённая НМЦ " + value + " ₽ укладывается в лимит 1 млн ₽."
 }
 
+func competitiveProcedure(kind string) bool {
+	return strings.HasPrefix(kind, "аукцион") || strings.HasPrefix(kind, "электронный аукцион") ||
+		strings.HasPrefix(kind, "открытый аукцион") || strings.HasPrefix(kind, "закрытый аукцион") ||
+		strings.HasPrefix(kind, "конкурс") || strings.HasPrefix(kind, "открытый конкурс") ||
+		strings.HasPrefix(kind, "закрытый конкурс")
+}
+
 func submissionCheck(card entities.ProcurementCard) entities.QualificationCheck {
 	value, field := property(card.Properties, "способ проведения", "способ закупки", "тип процедуры")
 	if field == "" {
 		value, field = card.Kind, "card.kind"
 	}
-	kind := normalized(value)
-	if strings.Contains(kind, "аукцион") || strings.HasPrefix(kind, "конкурс") ||
-		strings.HasPrefix(kind, "открытый конкурс") || strings.HasPrefix(kind, "закрытый конкурс") {
-
+	if competitiveProcedure(normalized(value)) {
 		return check(entities.QualificationSubmission, entities.QualificationNo,
 			"Площадка указала конкурсную процедуру.", field, value)
 	}
@@ -333,10 +381,12 @@ func LotProperties(properties map[string]string) map[string]string {
 // MatchingCeiling recovers the confirmed lot amount from the same evidence used for admission.
 func MatchingCeiling(card entities.ProcurementCard, decision entities.QualificationAdmission) *string {
 	var candidates []string
+	confirmed := false
 	for _, c := range decision.Conditions {
 		if c.Code != entities.QualificationNMC || c.Verdict != entities.QualificationYes {
 			continue
 		}
+		confirmed = true
 		for _, proof := range c.Evidence {
 			v := proof.Quote
 			if fields := inlineNMC.FindStringSubmatch(normalized(v)); len(fields) > 1 {
@@ -346,6 +396,9 @@ func MatchingCeiling(card entities.ProcurementCard, decision entities.Qualificat
 				candidates = append(candidates, v)
 			}
 		}
+	}
+	if !confirmed {
+		return nil
 	}
 	if len(candidates) == 0 {
 		v, _ := initialPrice(card)

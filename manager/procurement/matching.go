@@ -61,6 +61,7 @@ func NewMatchingManager(
 
 type admissionInput struct {
 	ceiling    *string
+	decision   entities.QualificationAdmission
 	generation string
 	key        entities.MatchKey
 	input      entities.QualificationInput
@@ -83,15 +84,15 @@ func (m *MatchingManager) admissions(
 	if err != nil {
 		return nil, err
 	}
-	if input.CardVersion == "" || input.Card.Status != entities.ProcurementStatusOpen ||
-		(input.Card.Deadline != nil && !input.Card.Deadline.After(time.Now())) {
-
+	if input.CardVersion == "" || input.Card.SubmissionClosed(time.Now()) {
 		return result, nil
 	}
 	units := qualificationInputs(input)
 	for _, decision := range decisions {
 		d := qualification.CompleteAdmission(decision)
-		if d.State != entities.QualificationAdmitted || d.Selection != entities.QualificationFull ||
+		selectable := d.Selection == entities.QualificationFull ||
+			d.Selection == entities.QualificationPreliminary
+		if !selectable || d.State != entities.QualificationAdmitted ||
 			d.EvaluationState == entities.QualificationEvaluationPending {
 
 			continue
@@ -102,14 +103,15 @@ func (m *MatchingManager) admissions(
 			}
 			scopeDocuments(&unit, len(units) > 1)
 			version := matching.Digest(input.Version, m.qualificationVersion, generation, m.version)
-			result[d.LotID] = admissionInput{qualification.MatchingCeiling(unit.Card, d), generation,
-				entities.MatchKey{
+			result[d.LotID] = admissionInput{
+				ceiling:  qualification.MatchingCeiling(unit.Card, d),
+				decision: d, generation: generation, input: unit,
+				key: entities.MatchKey{
 					ProcurementKey: key,
 					Lot:            d.LotID,
 					Scope:          matching.Digest(m.version, m.qualificationVersion, generation),
 					Version:        version,
 				},
-				unit,
 			}
 		}
 	}

@@ -1,6 +1,9 @@
 package entities
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type ProcurementKey struct {
 	Source     string `json:"source"`
@@ -66,6 +69,19 @@ type ProcurementSummary struct {
 	Deadline            *time.Time        `json:"deadline,omitempty"`
 }
 
+func (s ProcurementSummary) SubmissionClosed(at time.Time) bool {
+	if s.Status == ProcurementStatusClosed || (s.Deadline != nil && !s.Deadline.After(at)) {
+		return true
+	}
+	switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s.OriginalStatus)), "ё", "е") {
+	case "рассмотрение заявок", "заключение договоров", "заключение договора", "заключение контракта",
+		"завершен", "завершена", "завершено", "процедура завершена":
+		return true
+	default:
+		return false
+	}
+}
+
 type ProcurementCard struct {
 	ProcurementSummary
 
@@ -79,6 +95,7 @@ type ProcurementCard struct {
 	Properties          map[string]string   `json:"properties,omitempty"`
 	Raw                 []ProcurementObject `json:"-"`
 	RefreshAt           *time.Time          `json:"-"`
+	Partial             bool                `json:"partial,omitempty"`
 	AttachmentsComplete bool                `json:"-"`
 }
 

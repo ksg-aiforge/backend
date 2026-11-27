@@ -308,3 +308,67 @@ func TestProcurementUnavailableAttachmentRevivedByCardRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestPartialProcurementCardPreservesKnownFilesAndCompleteVersion(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	id := "partial-" + rand.Text()
+	poll, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollBootstrap)
+	require.NoError(t, err)
+	key := entities.ProcurementKey{Source: id, ExternalID: "card"}
+	summary := entities.ProcurementSummary{
+		Key:    key,
+		Number: "card",
+		Title:  "Поставка ПО",
+		Status: entities.ProcurementStatusOpen,
+	}
+	require.NoError(t, db.SaveProcurementListPage(ctx, poll, entities.ProcurementListObservation{
+		Records: []entities.ProcurementSummary{summary},
+	}))
+
+	save := func(card entities.ProcurementCard) entities.QualificationInput {
+		t.Helper()
+		claims, claimErr := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
+		require.NoError(t, claimErr)
+		require.Len(t, claims, 1)
+		require.Equal(t, key, claims[0].Key)
+		require.NoError(t, db.SaveProcurementCard(ctx, claims[0], card))
+		in, _, readErr := db.ReadQualification(ctx, key, "test")
+		require.NoError(t, readErr)
+		require.NoError(t, db.EnqueueDueProcurementCards(ctx, id, time.Now().UTC()))
+		return in
+	}
+
+	due := time.Now().UTC().Add(-time.Second)
+	first := entities.ProcurementFile{ID: "first", Name: "first.docx", URL: "https://example.org/first"}
+	second := entities.ProcurementFile{ID: "second", Name: "second.docx", URL: "https://example.org/second"}
+	card := entities.ProcurementCard{
+		ProcurementSummary: summary, Files: []entities.ProcurementFile{first}, Partial: true, RefreshAt: &due,
+	}
+	in := save(card)
+	require.True(t, in.Card.Partial)
+	require.NotEmpty(t, in.CardVersion)
+	require.Len(t, in.Documents, 1)
+	require.Equal(t, "pending", in.Documents[0].State)
+
+	card.Files = []entities.ProcurementFile{second}
+	in = save(card)
+	require.True(t, in.Card.Partial)
+	require.Len(t, in.Documents, 2)
+	require.Equal(t, first, in.Documents[1].File)
+
+	card.Partial, card.AttachmentsComplete = false, true
+	in = save(card)
+	require.False(t, in.Card.Partial)
+	require.Len(t, in.Documents, 1)
+	require.Equal(t, second, in.Documents[0].File)
+	fullVersion := in.CardVersion
+
+	card.Partial, card.AttachmentsComplete = true, false
+	card.Files = nil
+	in = save(card)
+	require.False(t, in.Card.Partial)
+	require.Equal(t, fullVersion, in.CardVersion)
+	require.Len(t, in.Documents, 1)
+	require.Equal(t, second, in.Documents[0].File)
+}

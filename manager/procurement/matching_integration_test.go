@@ -173,7 +173,7 @@ func TestMatchingFromAdmissionToPartialDraft(t *testing.T) {
 	card := entities.ProcurementCard{
 		ProcurementSummary: entities.ProcurementSummary{
 			Key:          key,
-			Status:       entities.ProcurementStatusOpen,
+			Status:       entities.ProcurementStatusUnconfirmed,
 			Title:        "Лицензии",
 			InitialPrice: &price,
 		},
@@ -184,7 +184,7 @@ func TestMatchingFromAdmissionToPartialDraft(t *testing.T) {
 	require.NoError(t, err)
 	run := func(q string, args ...any) { _, e := db.ExecContext(ctx, q, args...); require.NoError(t, e) }
 	run(
-		`INSERT INTO procurement(source,external_id,number,summary,status,card_hash) VALUES($1,'42','42',$2::JSONB,'open','card')`,
+		`INSERT INTO procurement(source,external_id,number,summary,status,card_hash) VALUES($1,'42','42',$2::JSONB,'unconfirmed','card')`,
 		key.Source,
 		string(raw),
 	)
@@ -211,11 +211,17 @@ func TestMatchingFromAdmissionToPartialDraft(t *testing.T) {
 		State:           entities.QualificationAdmitted,
 		Selection:       entities.QualificationFull,
 		EvaluationState: entities.QualificationEvaluationCurrent,
+		NeedsReview:     true,
+		ReviewReasons:   []string{"НМЦ не подтверждена."},
 	}
 	for _, code := range []string{entities.QualificationSoftware, entities.QualificationNMC, entities.QualificationSubmission, entities.QualificationSMB} {
+		verdict := entities.QualificationYes
+		if code == entities.QualificationNMC {
+			verdict = entities.QualificationUnknown
+		}
 		admission.Conditions = append(
 			admission.Conditions,
-			entities.QualificationCheck{Code: code, Verdict: entities.QualificationYes, Note: "fixture"},
+			entities.QualificationCheck{Code: code, Verdict: verdict, Note: "fixture"},
 		)
 	}
 	raw, err = json.Marshal([]entities.QualificationAdmission{admission})
@@ -268,6 +274,9 @@ func TestMatchingFromAdmissionToPartialDraft(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Items, 2)
 	require.NotNil(t, result.QuoteDraft, "%+v", result)
+	require.True(t, result.NeedsReview)
+	require.True(t, result.QuoteDraft.NMCUnconfirmed)
+	require.True(t, result.QuoteDraft.RequiresApproval)
 	require.Len(t, result.QuoteDraft.Lines, 1)
 	require.Equal(t, fixtureSKU, result.QuoteDraft.Lines[0].SKU)
 	require.Equal(t, "80192.06", result.QuoteDraft.Total.String())

@@ -25,7 +25,8 @@ type requestRecord struct {
 		INN  string `json:"inn"`
 	} `json:"customer"`
 	Requirements struct {
-		SmallBusiness *bool `json:"smallBusiness"`
+		SmallBusiness          *bool `json:"smallBusiness"`
+		StartMaximumPriceKnown bool  `json:"startMaxPriceOfContract"`
 	} `json:"requirements"`
 	Delivery struct {
 		Address string `json:"address"`

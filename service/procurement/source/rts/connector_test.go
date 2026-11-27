@@ -86,6 +86,27 @@ func TestCardRecognizesOpenForSubmissions(t *testing.T) {
 	require.Equal(t, "RUB", card.Record.Currency)
 }
 
+func TestRTSRecognizesClosedProcedurePhases(t *testing.T) {
+	endpoint, err := url.Parse(DefaultURL)
+	require.NoError(t, err)
+	connector := New(http.DefaultClient, endpoint)
+
+	for _, original := range []string{"Рассмотрение заявок", "Завершен", "Заключение договоров"} {
+		t.Run(original, func(t *testing.T) {
+			root, parseErr := source.ParseHTML([]byte(`<div class="card-item">
+				<div class="card-item__properties-cell">
+					<div class="card-item__properties-name">Статус</div>
+					<div class="card-item__properties-desc">` + original + `</div>
+				</div></div>`))
+			require.NoError(t, parseErr)
+
+			summary := connector.summary(root)
+			require.Equal(t, entities.ProcurementStatusClosed, summary.Status)
+			require.Equal(t, original, summary.OriginalStatus)
+		})
+	}
+}
+
 func TestTruncatedListCannotCompletePoll(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(

@@ -103,11 +103,11 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 		return result, err
 	}
 
+	result.Record = c.record(request, items, files)
 	if request.ItemsCount > len(items) || request.AttachmentsCount > len(files) || items == nil || files == nil {
 		result.Partial = true
-		return result, nil
+		result.Record.AttachmentsComplete = false
 	}
-	result.Record = c.record(request, items, files)
 
 	return result, nil
 }
@@ -165,6 +165,9 @@ func (c *Connector) record(request requestRecord, items []item, files []attachme
 			"deliveryAddress": request.Delivery.Address, "deliveryMethod": request.Delivery.Method,
 			"deliveryTerms": request.Delivery.Terms,
 		},
+	}
+	if request.Requirements.StartMaximumPriceKnown {
+		card.InitialPrice = card.Price
 	}
 	mapped := make([]entities.ProcurementItem, 0, len(items))
 	for _, line := range items {

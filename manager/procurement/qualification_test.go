@@ -44,13 +44,13 @@ func TestQualificationReadsDocumentsBeforeAdmitting(t *testing.T) {
 		Documents: []entities.QualificationDocument{doc},
 	}
 	for _, tc := range []struct {
-		name, text string
-		limited    bool
-		want       entities.QualificationState
+		name, text  string
+		limited     bool
+		needsReview bool
 	}{
-		{"consistent attachment", "НМЦ: 900 000 руб.", false, entities.QualificationAdmitted},
-		{"conflict in attachment", "НМЦ: 1 200 000 руб.", false, entities.QualificationReview},
-		{"incomplete attachment", "", true, entities.QualificationReview},
+		{"consistent attachment", "НМЦ: 900 000 руб.", false, false},
+		{"conflict in attachment", "НМЦ: 1 200 000 руб.", false, true},
+		{"incomplete attachment", "", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -66,7 +66,8 @@ func TestQualificationReadsDocumentsBeforeAdmitting(t *testing.T) {
 			result, retry := manager.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
 			require.Equal(t, 1, calls)
 			require.False(t, retry)
-			require.Equal(t, tc.want, result.State)
+			require.Equal(t, entities.QualificationAdmitted, result.State)
+			require.Equal(t, tc.needsReview, result.NeedsReview)
 		})
 	}
 }
@@ -120,7 +121,8 @@ func TestQualificationChecksContradictionsBeforeExcluding(t *testing.T) {
 			m := NewQualificationManager(nil, extractor, nil, "test", slog.New(slog.DiscardHandler))
 			result, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
 			require.False(t, retry)
-			require.Equal(t, entities.QualificationReview, result.State)
+			require.Equal(t, entities.QualificationAdmitted, result.State)
+			require.True(t, result.NeedsReview)
 			require.Equal(t, entities.QualificationUnknown, result.Conditions[tc.index].Verdict)
 			require.Len(t, result.Conditions[tc.index].Evidence, 2)
 			check := result.Conditions[tc.index]
@@ -225,6 +227,7 @@ func TestQualificationDistinguishesEvidenceGapsAndModelFailures(t *testing.T) {
 				_ context.Context, req qualification.ModelRequest,
 			) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
 
+				require.Len(t, req.Criteria, 1)
 				if tc.tail != "" {
 					require.True(t, req.Evidence.Complete)
 					require.NotEmpty(t, req.Evidence.Fragments)
@@ -233,7 +236,7 @@ func TestQualificationDistinguishesEvidenceGapsAndModelFailures(t *testing.T) {
 				if tc.failed {
 					return nil, qualification.ModelUsage{}, errors.New("fake model failure")
 				}
-				if tc.quote == "" {
+				if tc.quote == "" || req.Criteria[0] != entities.QualificationSMB {
 					return nil, qualification.ModelUsage{}, nil
 				}
 				return []qualification.ModelFinding{
@@ -243,7 +246,8 @@ func TestQualificationDistinguishesEvidenceGapsAndModelFailures(t *testing.T) {
 			})
 			m := NewQualificationManager(nil, extractor, model, "test", slog.New(slog.DiscardHandler))
 			got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
-			require.Equal(t, entities.QualificationReview, got.State)
+			require.Equal(t, entities.QualificationAdmitted, got.State)
+			require.True(t, got.NeedsReview)
 			require.Equal(t, tc.failed, retry)
 			require.Equal(t, entities.QualificationYes, got.Conditions[0].Verdict)
 			require.Equal(t, tc.want, got.Conditions[3].ReasonCode)
@@ -302,12 +306,16 @@ func TestQualificationSkipsExternalCallsBeforeImportCompletes(t *testing.T) {
 			})
 			m := NewQualificationManager(nil, extractor, model, "test", slog.New(slog.DiscardHandler))
 			got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
-			require.Zero(t, modelCalls)
 			if tc.evaluation == entities.QualificationEvaluationPending {
+				require.Zero(t, modelCalls)
 				require.Zero(t, extractions)
+				require.Equal(t, entities.QualificationReview, got.State)
+			} else {
+				require.Equal(t, 3, modelCalls)
+				require.Equal(t, entities.QualificationAdmitted, got.State)
+				require.True(t, got.NeedsReview)
 			}
 			require.False(t, retry)
-			require.Equal(t, entities.QualificationReview, got.State)
 			require.Equal(t, tc.evaluation, got.EvaluationState)
 		})
 	}

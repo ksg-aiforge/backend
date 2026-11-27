@@ -147,28 +147,43 @@ func (c *Connector) summary(record requestRecord) entities.ProcurementSummary {
 }
 
 func (c *Connector) record(record requestRecord) entities.ProcurementCard {
+	properties := map[string]string{
+		"description":  record.Condition.Comment,
+		"delivery":     record.Condition.Deliveries,
+		"externalUUID": record.ID,
+	}
+	if record.WithoutPrice != nil && *record.WithoutPrice {
+		properties["нмц"] = "без НМЦ"
+	}
 	card := entities.ProcurementCard{
 		ProcurementSummary:  c.summary(record),
 		Currency:            "RUB",
 		Organizer:           entities.ProcurementParty{Name: record.Customer.Name, INN: record.Customer.INN},
 		AttachmentsComplete: true,
-		Properties: map[string]string{
-			"description":  record.Condition.Comment,
-			"delivery":     record.Condition.Deliveries,
-			"externalUUID": record.ID,
-		},
+		Properties:          properties,
 	}
-	if !record.WithoutPrice && record.Condition.Price != nil {
+	if (record.WithoutPrice == nil || !*record.WithoutPrice) && record.Condition.Price != nil {
 		price := record.Condition.Price.String()
 		card.Price = &price
+		if record.WithoutPrice != nil {
+			card.InitialPrice = &price
+		}
 	}
 
 	for _, file := range append(record.Condition.Files, record.Condition.InteractionFiles...) {
-		address, err := c.endpoint.Parse(file.URL)
-		if err == nil && file.URL != "" {
+		fileName := file.OriginalName
+		if fileName == "" {
+			fileName = file.Name
+		}
+		fileURL := file.WebPath
+		if fileURL == "" {
+			fileURL = file.URL
+		}
+		address, err := c.endpoint.Parse(fileURL)
+		if err == nil && fileURL != "" {
 			card.Files = append(
 				card.Files,
-				entities.ProcurementFile{ID: file.ID, Name: file.Name, URL: address.String()},
+				entities.ProcurementFile{ID: file.ID, Name: fileName, URL: address.String()},
 			)
 		}
 	}

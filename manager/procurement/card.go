@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -22,17 +23,21 @@ func (m *Manager) processCard(ctx context.Context, claim entities.ProcurementCla
 	if sourceErr != nil {
 		return m.fail(ctx, claim, sourceErr, raw)
 	}
-	if result.Partial || result.Record.Key != claim.Key {
+	if result.Record.Key != claim.Key ||
+		(result.Partial && (claim.Key.Source != "clickmarket" || strings.TrimSpace(result.Record.Title) == "")) {
+
 		return m.fail(ctx, claim, errors.New("incomplete procurement card"), raw)
 	}
 
 	card := result.Record
+	card.Partial = result.Partial
+	card.AttachmentsComplete = card.AttachmentsComplete && !card.Partial
 	card.Raw = raw
 	now := time.Now().UTC()
 	setRefresh(&card, settings, now)
 
 	if err = m.store.SaveProcurementCard(ctx, claim, card); err != nil {
-		return fmt.Errorf("saving full procurement card: %w", err)
+		return fmt.Errorf("saving procurement card: %w", err)
 	}
 
 	return nil
@@ -50,7 +55,7 @@ func setRefresh(card *entities.ProcurementCard, settings Settings, now time.Time
 
 		card.RefreshAt = card.Deadline
 	}
-	if !settings.Connector.Capabilities().UpdatesKnownRecords ||
+	if card.Partial || !settings.Connector.Capabilities().UpdatesKnownRecords ||
 		card.Status == entities.ProcurementStatusUnknown || len(card.Files) > 0 {
 
 		recheck := now.Add(settings.RefreshInterval)

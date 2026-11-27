@@ -194,8 +194,12 @@ func (c *Connector) summary(root *html.Node) entities.ProcurementSummary {
 	summary := entities.ProcurementSummary{Channel: channel, Status: entities.ProcurementStatusUnknown}
 	summary.Title = annotatedText(root, "PurchaseName")
 	summary.OriginalStatus = originalStatus(root)
-	if strings.ReplaceAll(strings.ToLower(summary.OriginalStatus), "ё", "е") == "прием заявок" {
+	switch strings.Join(strings.Fields(strings.ReplaceAll(strings.ToLower(summary.OriginalStatus), "ё", "е")), " ") {
+	case "прием заявок":
 		summary.Status = entities.ProcurementStatusOpen
+	case "рассмотрение заявок", "завершен", "завершена", "процедура завершена", "заключение договоров",
+		"заключение контракта":
+		summary.Status = entities.ProcurementStatusClosed
 	}
 	for anchor := range source.Elements(root, "a") {
 		ref := source.Attr(anchor, "href")

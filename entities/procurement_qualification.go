@@ -71,7 +71,6 @@ type QualificationCheck struct {
 type QualificationFacts struct {
 	LotID            string
 	Status           ProcurementStatus
-	StatusConflict   bool
 	MixedSubject     bool
 	PriceAbsent      bool
 	EvidenceComplete bool
@@ -79,12 +78,16 @@ type QualificationFacts struct {
 }
 
 type QualificationAdmission struct {
-	LotID           string                       `json:"lotId,omitempty"`
-	State           QualificationState           `json:"state"`
-	Reason          string                       `json:"reason"`
-	Conditions      []QualificationCheck         `json:"conditions"`
-	EvaluationState QualificationEvaluationState `json:"evaluationState,omitempty"`
-	Selection       QualificationSelection       `json:"selection"`
+	LotID             string                       `json:"lotId,omitempty"`
+	State             QualificationState           `json:"state"`
+	Reason            string                       `json:"reason"`
+	Conditions        []QualificationCheck         `json:"conditions"`
+	EvaluationState   QualificationEvaluationState `json:"evaluationState,omitempty"`
+	Selection         QualificationSelection       `json:"selection"`
+	NeedsReview       bool                         `json:"needsReview,omitempty"`
+	PriorityPenalty   int                          `json:"priorityPenalty,omitempty"`
+	ComplexSubmission bool                         `json:"complexSubmission,omitempty"`
+	ReviewReasons     []string                     `json:"reviewReasons,omitempty"`
 }
 
 type QualificationDocument struct {
@@ -112,7 +115,13 @@ func (i QualificationInput) WaitingForImport() bool {
 	if i.Card.Status == ProcurementStatusClosed || i.CardUnavailable {
 		return false
 	}
-	if i.CardChanged || i.CardVersion == "" {
+	if i.CardChanged {
+		return true
+	}
+	if i.Card.SubmissionClosed(time.Now()) {
+		return false
+	}
+	if i.CardVersion == "" {
 		return true
 	}
 	return slices.ContainsFunc(i.Documents, func(doc QualificationDocument) bool {

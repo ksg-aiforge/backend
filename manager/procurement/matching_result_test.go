@@ -53,6 +53,11 @@ func TestPartialMatchingDraft(t *testing.T) {
 	require.NotNil(t, got.QuoteDraft)
 	require.Equal(t, price, got.QuoteDraft.Total.String())
 	require.Equal(t, "3", got.QuoteDraft.Lines[0].Number)
+	got, err = assembleMatch(rows, nil)
+	require.NoError(t, err)
+	require.NotNil(t, got.QuoteDraft)
+	require.True(t, got.QuoteDraft.NMCUnconfirmed)
+	require.True(t, got.QuoteDraft.RequiresApproval)
 	less := "12.33"
 	got, err = assembleMatch(rows, &less)
 	require.NoError(t, err)

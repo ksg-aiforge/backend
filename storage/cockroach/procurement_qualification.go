@@ -109,7 +109,7 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 				ORDER BY q.retry_at, q.source, q.external_id LIMIT 1
 			)
 			UPDATE procurement_qualification q SET
-				lease_token = $2, lease_until = now() + INTERVAL '4 minutes', attempts = q.attempts + 1
+				lease_token = $2, lease_until = now() + INTERVAL '10 minutes', attempts = q.attempts + 1
 			FROM due WHERE (q.source, q.external_id) = (due.source, due.external_id)
 			RETURNING q.source, q.external_id, q.input_version, q.lease_until, q.attempts
 		`, version, token)
@@ -331,6 +331,7 @@ func (s *Storage) qualificationDocuments(
 		return nil, fmt.Errorf("reading qualification attachments: %w", err)
 	}
 	byID := make(map[string]entities.QualificationDocument, len(rows))
+	fileIDs := make([]string, 0, len(rows))
 	for _, row := range rows {
 		doc := entities.QualificationDocument{State: row.State}
 		if err = json.Unmarshal(row.File, &doc.File); err != nil {
@@ -342,7 +343,9 @@ func (s *Storage) qualificationDocuments(
 				return nil, fmt.Errorf("decoding attachment version: %w", err)
 			}
 		}
-		byID[procurementFileID(doc.File)] = doc
+		id := procurementFileID(doc.File)
+		fileIDs = append(fileIDs, id)
+		byID[id] = doc
 	}
 	docs := make([]entities.QualificationDocument, 0, len(input.Card.Files)+1)
 	for _, file := range input.Card.Files {
@@ -353,6 +356,14 @@ func (s *Storage) qualificationDocuments(
 		}
 		delete(byID, id)
 		docs = append(docs, doc)
+	}
+	if input.Card.Partial {
+		for _, id := range fileIDs {
+			if doc, present := byID[id]; present {
+				docs = append(docs, doc)
+			}
+		}
+		return docs, nil
 	}
 	if len(byID) > 0 {
 		docs = append(docs, entities.QualificationDocument{State: "unexpected"})

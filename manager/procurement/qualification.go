@@ -88,31 +88,26 @@ func (m *QualificationManager) qualifyUnit(
 
 	facts := qualificationCardFacts(unit)
 	initial := qualification.Decide(facts)
-	if unit.WaitingForImport() || unit.CardUnavailable {
+	if unit.WaitingForImport() {
 		return pendingQualification(unit, initial), false
 	}
-	if unit.Card.Status != entities.ProcurementStatusOpen || facts.StatusConflict ||
-		(len(unit.Documents) == 0 && initial.State != entities.QualificationReview) {
-
-		describeUnknown(&facts, entities.QualificationNotEvaluated, " Разбор остальных источников не выполнялся.")
-		return qualification.Decide(facts), false
+	if facts.Status == entities.ProcurementStatusClosed {
+		return initial, false
+	}
+	if unit.CardUnavailable && unit.CardVersion == "" {
+		return pendingQualification(unit, initial), false
+	}
+	if len(unit.Documents) == 0 && initial.State == entities.QualificationExcluded {
+		return initial, false
 	}
 	docs, ok := m.extractDocuments(ctx, unit, texts)
 	evidence := qualification.BuildEvidence(unit, docs)
-	modelOK := true
-	if evidence.Complete {
-		modelOK = m.assessEvidence(ctx, &facts, evidence)
-	} else {
-		facts = qualification.ApplyFindings(facts, evidence, nil)
+	if !evidence.Complete {
 		describeUnknown(&facts, entities.QualificationIncompleteSource,
 			" Часть источников недоступна или прочитана не полностью.")
 	}
-	result := qualification.Decide(facts)
-	if !evidence.Complete && result.State == entities.QualificationAdmitted {
-		result.State, result.Selection = entities.QualificationReview, entities.QualificationNone
-		result.Reason = "Часть источников недоступна или прочитана не полностью."
-	}
-	return result, !ok || !modelOK
+	modelOK := m.assessEvidence(ctx, &facts, evidence)
+	return qualification.Decide(facts), !ok || !modelOK
 }
 
 func (m *QualificationManager) assessEvidence(
@@ -120,36 +115,44 @@ func (m *QualificationManager) assessEvidence(
 ) bool {
 
 	*facts = qualification.ApplyFindings(*facts, evidence, nil)
-	if qualification.Decide(*facts).State == entities.QualificationExcluded {
-		describeUnknown(
-			facts,
-			entities.QualificationNotEvaluated,
-			" Дополнительная проверка пропущена после подтверждённого отказа.",
-		)
+	if m.model == nil || len(evidence.Fragments) == 0 {
 		return true
 	}
-	var criteria []string
-	for _, check := range facts.Conditions {
-		if check.Verdict == entities.QualificationUnknown && !check.Conflict &&
-			(check.Code != entities.QualificationNMC || !facts.PriceAbsent) {
+	ok := true
+	for i := range facts.Conditions {
+		if ctx.Err() != nil {
+			describeUnknown(facts, entities.QualificationModelError, " Истёкло время на проверку закупки.")
+			return false
+		}
+		if qualification.Decide(*facts).State == entities.QualificationExcluded {
+			describeUnknown(facts, entities.QualificationNotEvaluated,
+				" Дополнительная проверка пропущена после подтверждённого отказа.")
+			break
+		}
+		check := &facts.Conditions[i]
+		if check.Verdict != entities.QualificationUnknown || check.Conflict ||
+			(check.Code == entities.QualificationNMC && facts.PriceAbsent) ||
+			(check.Code == entities.QualificationSoftware && facts.MixedSubject) {
 
-			criteria = append(criteria, check.Code)
+			continue
+		}
+
+		start := time.Now()
+		findings, usage, err := m.model.Assess(ctx, qualification.ModelRequest{
+			Evidence: evidence, Criteria: []string{check.Code}, LotID: facts.LotID,
+		})
+		m.logUsage(ctx, "qualification model usage", time.Since(start), usage)
+		if err != nil {
+			check.ReasonCode = entities.QualificationModelError
+			check.Note += " Модель не смогла проверить условие."
+			ok = false
+			continue
+		}
+		if len(findings) == 1 && findings[0].Code == check.Code {
+			*facts = qualification.ApplyFindings(*facts, evidence, findings)
 		}
 	}
-	if len(criteria) == 0 || len(evidence.Fragments) == 0 {
-		return true
-	}
-	start := time.Now()
-	findings, usage, err := m.model.Assess(ctx, qualification.ModelRequest{
-		Evidence: evidence, Criteria: criteria, LotID: facts.LotID,
-	})
-	m.logUsage(ctx, "qualification model usage", time.Since(start), usage)
-	if err != nil {
-		describeUnknown(facts, entities.QualificationModelError, " Модель не смогла проверить условие.")
-		return false
-	}
-	*facts = qualification.ApplyFindings(*facts, evidence, findings)
-	return true
+	return ok
 }
 
 func describeUnknown(facts *entities.QualificationFacts, reason entities.QualificationReasonCode, note string) {
@@ -237,7 +240,7 @@ func (m *QualificationManager) GetQualification(
 	if err != nil {
 		return nil, err
 	}
-	if len(saved) != 0 {
+	if len(saved) != 0 && !input.Card.SubmissionClosed(time.Now()) {
 		results := make([]entities.QualificationAdmission, len(saved))
 		for i, result := range saved {
 			restored := qualification.CompleteAdmission(result)
@@ -262,7 +265,11 @@ func pendingQualification(
 	input entities.QualificationInput, result entities.QualificationAdmission,
 ) entities.QualificationAdmission {
 
-	if input.Card.Status == entities.ProcurementStatusClosed {
+	result.NeedsReview, result.ComplexSubmission = false, false
+	result.PriorityPenalty, result.ReviewReasons = 0, nil
+	if input.Card.Status == entities.ProcurementStatusClosed ||
+		(!input.CardChanged && input.Card.SubmissionClosed(time.Now())) {
+
 		result.State, result.Selection = entities.QualificationExcluded, entities.QualificationNone
 		result.EvaluationState = entities.QualificationEvaluationCurrent
 		result.Reason = "Приём предложений закрыт."

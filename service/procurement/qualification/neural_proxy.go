@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"git.limits.run/ksg/ai_forge/backend/entities"
 	proxyv1 "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
 )
 
@@ -35,17 +36,18 @@ var prompt string
 
 const findingsSchema = `{
   "type":"object","additionalProperties":false,"required":["findings"],
-  "properties":{"findings":{"type":"array","items":{
+  "properties":{"findings":{"type":"array","minItems":1,"maxItems":1,"items":{
     "type":"object","additionalProperties":false,
-    "required":["code","verdict","lot_id","stage","value","currency","evidence"],
+    "required":["code","verdict","lot_id","reason","stage","value","currency","evidence"],
     "properties":{
       "code":{"type":"string","enum":["software_subject","nmc_limit","simplified_submission","smb_open"]},
-      "verdict":{"type":"string","enum":["yes","no","unknown"]},
+      "verdict":{"type":"string","enum":["yes","no","unclear"]},
       "lot_id":{"type":"string"},
+      "reason":{"type":"string"},
       "stage":{"type":"string","enum":["submission","performance","unknown"]},
       "value":{"type":"string"},
       "currency":{"type":"string"},
-      "evidence":{"type":"array","items":{"type":"object","additionalProperties":false,
+      "evidence":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,
         "required":["id","quote"],"properties":{"id":{"type":"string"},"quote":{"type":"string"}}}}
     }
   }}}
@@ -121,7 +123,7 @@ func PipelineVersion(s NeuralSettings) (string, error) {
 	return qualificationVersion(s, strings.TrimSpace(s.Model), effort), nil
 }
 func qualificationVersion(settings NeuralSettings, model string, effort proxyv1.ReasoningEffort) string {
-	identity := fmt.Sprintf("rules-v6\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
+	identity := fmt.Sprintf("rules-v7\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
 		documentSourceVersion, settings.Provider, model, effort, settings.MaxTokens, prompt, findingsSchema)
 	return fingerprintNeuralSettings(identity)
 }
@@ -153,6 +155,9 @@ func (c *NeuralProxy) Version() string {
 }
 
 func (c *NeuralProxy) Assess(ctx context.Context, input ModelRequest) ([]ModelFinding, ModelUsage, error) {
+	if len(input.Criteria) != 1 {
+		return nil, ModelUsage{}, errors.New("qualification requires exactly one criterion")
+	}
 	first, err := c.acquire(ctx, firstCallWaitLimit)
 	if err != nil {
 		return nil, ModelUsage{}, err
@@ -244,7 +249,7 @@ func (c *NeuralProxy) assess(ctx context.Context, input ModelRequest) ([]ModelFi
 		return nil, usage, errors.New("NeuralProxy did not complete a valid qualification response")
 	}
 
-	findings, err := decodeFindings(response.GetContent())
+	findings, err := decodeFindings(response.GetContent(), input.Criteria[0], input.LotID)
 	return findings, usage, err
 }
 
@@ -261,17 +266,33 @@ func neuralUsage(response *proxyv1.ChatResponse) ModelUsage {
 	return result
 }
 
-func decodeFindings(content string) ([]ModelFinding, error) {
+func decodeFindings(content, criterion, lotID string) ([]ModelFinding, error) {
 	var answer struct {
 		Findings []ModelFinding `json:"findings"`
 	}
 	decoder := json.NewDecoder(strings.NewReader(content))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&answer); err != nil || answer.Findings == nil || len(answer.Findings) > 4 {
+	if err := decoder.Decode(&answer); err != nil || len(answer.Findings) != 1 {
 		return nil, errors.New("invalid qualification response")
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		return nil, errors.New("unexpected data after qualification findings")
+	}
+	finding := &answer.Findings[0]
+	if finding.Code != criterion || finding.LotID != lotID || strings.TrimSpace(finding.Reason) == "" ||
+		len(finding.Evidence) > 2 || finding.Evidence == nil {
+
+		return nil, errors.New("qualification finding does not match requested criterion or lot")
+	}
+	switch string(finding.Verdict) {
+	case string(entities.QualificationYes), string(entities.QualificationNo):
+		if len(finding.Evidence) == 0 {
+			return nil, errors.New("qualification finding is missing its citation")
+		}
+	case "unclear":
+		finding.Verdict = entities.QualificationUnknown
+	default:
+		return nil, errors.New("invalid qualification verdict")
 	}
 	return answer.Findings, nil
 }

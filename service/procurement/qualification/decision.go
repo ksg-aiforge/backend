@@ -9,53 +9,62 @@ import (
 func Decide(facts entities.QualificationFacts) entities.QualificationAdmission {
 	result := entities.QualificationAdmission{
 		LotID: facts.LotID, Conditions: facts.Conditions[:],
-		State: entities.QualificationReview, Selection: entities.QualificationNone,
+		State: entities.QualificationAdmitted, Selection: entities.QualificationFull,
 		EvaluationState: entities.QualificationEvaluationCurrent,
 	}
 	if facts.Status == entities.ProcurementStatusClosed {
-		result.State = entities.QualificationExcluded
+		result.State, result.Selection = entities.QualificationExcluded, entities.QualificationNone
 		result.Reason = "Приём предложений закрыт."
 		return result
 	}
-
-	if facts.StatusConflict {
-		result.Reason = "Статус приёма и срок подачи расходятся."
+	if reason := exclusionReason(result.Conditions); reason != "" {
+		result.State, result.Selection = entities.QualificationExcluded, entities.QualificationNone
+		result.Reason = reason
 		return result
-	}
-
-	var unresolved, confirmed []string
-	for _, condition := range facts.Conditions {
-		switch condition.Verdict {
-		case entities.QualificationNo:
-			result.State, result.Reason = entities.QualificationExcluded, condition.Note
-			return result
-		case entities.QualificationYes:
-			confirmed = append(confirmed, condition.Note)
-		case entities.QualificationUnknown:
-			unresolved = append(unresolved, condition.Note)
-		}
 	}
 
 	if facts.Status != entities.ProcurementStatusOpen {
-		result.Reason = "Открытый приём предложений не подтверждён."
-		return result
+		result.ReviewReasons = append(result.ReviewReasons, "Открытый приём предложений не подтверждён.")
+	}
+	if !facts.EvidenceComplete {
+		result.ReviewReasons = append(result.ReviewReasons, "Часть источников недоступна или прочитана не полностью.")
 	}
 
-	switch {
-	case len(confirmed) == len(facts.Conditions):
-		result.State, result.Selection = entities.QualificationAdmitted, entities.QualificationFull
-		result.Reason = strings.Join(confirmed, " ")
-	case len(confirmed) == len(facts.Conditions)-1 && facts.PriceAbsent && facts.EvidenceComplete &&
-		facts.Conditions[nmcIndex].Verdict == entities.QualificationUnknown:
-		result.Selection = entities.QualificationPreliminary
-		result.Reason = "Заказчик не указал НМЦ. Предварительный подбор разрешён, КП ждёт подтверждения НМЦ."
-	default:
-		result.Reason = strings.TrimSpace(strings.Join(unresolved, " "))
-		if result.Reason == "" {
-			result.Reason = "Данных для допуска недостаточно."
+	var confirmed []string
+	for _, condition := range facts.Conditions {
+		switch condition.Verdict {
+		case entities.QualificationNo:
+			result.ComplexSubmission = true
+			result.PriorityPenalty = 1
+			result.ReviewReasons = append(result.ReviewReasons, condition.Note)
+		case entities.QualificationYes:
+			confirmed = append(confirmed, condition.Note)
+		case entities.QualificationUnknown:
+			result.ReviewReasons = append(result.ReviewReasons, condition.Note)
 		}
 	}
+	result.NeedsReview = len(result.ReviewReasons) > 0
+	if facts.PriceAbsent && facts.Conditions[nmcIndex].Verdict == entities.QualificationUnknown {
+		result.Selection = entities.QualificationPreliminary
+	}
+	result.Reason = strings.Join(confirmed, " ")
+	if result.NeedsReview {
+		result.Reason = strings.Join(result.ReviewReasons, " ")
+	}
 	return result
+}
+
+func exclusionReason(conditions []entities.QualificationCheck) string {
+	for _, condition := range conditions {
+		if condition.Verdict != entities.QualificationNo {
+			continue
+		}
+		switch condition.Code {
+		case entities.QualificationSoftware, entities.QualificationNMC, entities.QualificationSMB:
+			return condition.Note
+		}
+	}
+	return ""
 }
 
 // CompleteAdmission restores the matrix for historical rows written with missing checks.
@@ -85,9 +94,21 @@ func CompleteAdmission(admission entities.QualificationAdmission) entities.Quali
 		admission.Conditions = append(admission.Conditions, result)
 	}
 
+	if admission.State == entities.QualificationAdmitted {
+		if reason := exclusionReason(admission.Conditions); reason != "" {
+			admission.State, admission.Selection = entities.QualificationExcluded, entities.QualificationNone
+			admission.Reason = reason
+			admission.NeedsReview, admission.ComplexSubmission = false, false
+			admission.PriorityPenalty, admission.ReviewReasons = 0, nil
+			return admission
+		}
+		if admission.NeedsReview {
+			return admission
+		}
+	}
 	preliminaryValid := confirmed == len(codes)-1 && recordedPriceAbsence(admission.Conditions[nmcIndex])
-	if (admission.State == entities.QualificationAdmitted || admission.Selection == entities.QualificationFull) &&
-		confirmed != len(codes) || admission.Selection == entities.QualificationPreliminary && !preliminaryValid {
+	if ((admission.State == entities.QualificationAdmitted || admission.Selection == entities.QualificationFull) &&
+		confirmed != len(codes)) || (admission.Selection == entities.QualificationPreliminary && !preliminaryValid) {
 
 		admission.State, admission.Selection = entities.QualificationReview, entities.QualificationNone
 		admission.Reason = "В сохранённой версии отсутствуют подтверждения для допуска."

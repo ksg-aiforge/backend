@@ -35,20 +35,24 @@ type DraftLine struct {
 	Sum       json.Number `json:"sumRub"`
 }
 type QuoteDraft struct {
-	Lines     []DraftLine `json:"lines"`
-	Total     json.Number `json:"totalRub"`
-	CreatedAt time.Time   `json:"createdAt"`
+	Lines            []DraftLine `json:"lines"`
+	Total            json.Number `json:"totalRub"`
+	CreatedAt        time.Time   `json:"createdAt"`
+	NMCUnconfirmed   bool        `json:"nmcUnconfirmed,omitempty"`
+	RequiresApproval bool        `json:"requiresApproval"`
 }
 type MatchingResult struct {
-	Key          entities.ProcurementKey `json:"procurement"`
-	Lot          string                  `json:"lot"`
-	Generation   string                  `json:"catalogGeneration,omitempty"`
-	Version      string                  `json:"version,omitempty"`
-	State        string                  `json:"quotePrep"`
-	Items        []MatchedItem           `json:"items"`
-	QuoteDraft   *QuoteDraft             `json:"quoteDraft,omitempty"`
-	Reasons      []string                `json:"reasons,omitempty"`
-	Requirements matching.RequirementSet `json:"requirements"`
+	Key               entities.ProcurementKey `json:"procurement"`
+	Lot               string                  `json:"lot"`
+	Generation        string                  `json:"catalogGeneration,omitempty"`
+	Version           string                  `json:"version,omitempty"`
+	State             string                  `json:"quotePrep"`
+	Items             []MatchedItem           `json:"items"`
+	QuoteDraft        *QuoteDraft             `json:"quoteDraft,omitempty"`
+	Reasons           []string                `json:"reasons,omitempty"`
+	Requirements      matching.RequirementSet `json:"requirements"`
+	NeedsReview       bool                    `json:"needsReview,omitempty"`
+	ComplexSubmission bool                    `json:"complexSubmission,omitempty"`
 }
 
 func (m *MatchingManager) GetMatching(
@@ -69,10 +73,15 @@ func (m *MatchingManager) GetMatching(
 			return nil
 		}
 		rows, err := m.store.MatchRows(ctx, unit.key)
-		if err != nil || len(rows) == 0 {
+		if err != nil {
 			return err
 		}
-		result, err = assembleMatch(rows, unit.ceiling)
+		if len(rows) != 0 {
+			result, err = assembleMatch(rows, unit.ceiling)
+		}
+		result.NeedsReview = result.NeedsReview || unit.decision.NeedsReview
+		result.ComplexSubmission = unit.decision.ComplexSubmission
+		result.Reasons = append(result.Reasons, unit.decision.ReviewReasons...)
 		result.Version = unit.key.Version
 		result.Key, result.Lot, result.Generation = key, lot, unit.generation
 		return err
@@ -171,7 +180,11 @@ func assembleMatch(rows []entities.MatchState, ceiling *string) (MatchingResult,
 	if err := json.Unmarshal(root.Output, &result.Requirements); err != nil {
 		return result, err
 	}
-	ready := result.Requirements.Complete
+	ready := true
+	if !result.Requirements.Complete {
+		result.NeedsReview = true
+		result.Reasons = append(result.Reasons, "Состав и условия закупки подтверждены не полностью")
+	}
 	partial := partialAllowed(result.Requirements)
 	at := root.RecordedAt
 	for _, row := range rows[1:] {
@@ -199,14 +212,16 @@ func assembleMatch(rows []entities.MatchState, ceiling *string) (MatchingResult,
 		return result, nil
 	}
 	if ceiling == nil {
-		result.Reasons = append(result.Reasons, "Неизвестна НМЦ")
-		return result, nil
+		draft.NMCUnconfirmed = true
+		result.Reasons = append(result.Reasons, "НМЦ не подтверждена")
+	} else {
+		n, ok := new(big.Rat).SetString(strings.ReplaceAll(*ceiling, ",", "."))
+		if !ok || total.Cmp(n) > 0 {
+			result.Reasons = append(result.Reasons, "НМЦ не подтверждена или превышена")
+			return result, nil
+		}
 	}
-	n, ok := new(big.Rat).SetString(strings.ReplaceAll(*ceiling, ",", "."))
-	if !ok || total.Cmp(n) > 0 {
-		result.Reasons = append(result.Reasons, "НМЦ не подтверждена или превышена")
-		return result, nil
-	}
+	draft.RequiresApproval = true
 	result.QuoteDraft = draft
 	result.State = "draft"
 	result.Reasons = append(result.Reasons, "Требуется подтверждение поставки и срока действия цены")

@@ -41,8 +41,26 @@ func (s *Storage) SaveProcurementCard(
 			return s.updateFiles(ctx, claim.Key, card.Files, changed)
 		}
 
+		if card.Partial && changed {
+			return s.mergePartialFiles(ctx, claim.Key, card.Files)
+		}
 		return nil
 	})
+}
+
+func (s *Storage) mergePartialFiles(
+	ctx context.Context,
+	key entities.ProcurementKey,
+	files []entities.ProcurementFile,
+) error {
+
+	for _, file := range files {
+		fileKey := fingerprint([]byte(procurementFileID(file)))
+		if err := s.saveFile(ctx, key, fileKey, file, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func encodeCard(card entities.ProcurementCard) (string, []byte, error) {
@@ -91,11 +109,28 @@ func (s *Storage) saveCardVersion(
 ) (bool, error) {
 
 	db := s.connection(ctx)
-	var previous *string
-	err := db.GetContext(ctx, &previous, "SELECT card_hash FROM procurement WHERE source = $1 AND external_id = $2",
-		key.Source, key.ExternalID)
+	var previous struct {
+		Hash    *string `db:"card_hash"`
+		Partial bool    `db:"partial"`
+	}
+	err := db.GetContext(ctx, &previous, `
+		SELECT p.card_hash, coalesce((v.card->>'partial')::BOOL, false) AS partial
+		FROM procurement p LEFT JOIN procurement_card_version v
+		   ON (v.source,v.external_id,v.hash)=(p.source,p.external_id,p.card_hash)
+		WHERE (p.source,p.external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
 	if err != nil {
 		return false, fmt.Errorf("reading procurement card version: %w", err)
+	}
+	if card.Partial && previous.Hash != nil && !previous.Partial {
+		_, err = db.ExecContext(ctx, `
+			UPDATE procurement SET next_refresh=$3, status=CASE WHEN $4::BOOL THEN 'closed' ELSE status END
+			WHERE (source,external_id)=($1,$2)
+		`, key.Source, key.ExternalID, card.RefreshAt, card.Status == entities.ProcurementStatusClosed)
+		if err != nil {
+			return false, fmt.Errorf("scheduling refresh of partial procurement card: %w", err)
+		}
+		return false, nil
 	}
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO procurement_card_version (source, external_id, hash, card)
@@ -119,7 +154,7 @@ func (s *Storage) saveCardVersion(
 		return false, fmt.Errorf("setting current procurement card: %w", err)
 	}
 
-	return previous == nil || *previous != hash, nil
+	return previous.Hash == nil || *previous.Hash != hash, nil
 }
 
 func (s *Storage) updateFiles(

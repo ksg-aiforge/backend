@@ -4,6 +4,7 @@ import (
 	"math/big"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 )
@@ -23,6 +24,7 @@ type ModelFinding struct {
 	Code     string                        `json:"code"`
 	Verdict  entities.QualificationVerdict `json:"verdict"`
 	LotID    string                        `json:"lot_id"`
+	Reason   string                        `json:"reason"`
 	Stage    string                        `json:"stage"`
 	Value    string                        `json:"value"`
 	Currency string                        `json:"currency"`
@@ -69,9 +71,6 @@ func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, inde
 	if finding.Verdict != entities.QualificationYes && finding.Verdict != entities.QualificationNo {
 		return
 	}
-	if !evidence.Complete && (finding.Verdict == entities.QualificationYes || index == softwareIndex) {
-		return
-	}
 	check := &facts.Conditions[index]
 	if index == nmcIndex || finding.LotID != facts.LotID || (index == softwareIndex && facts.MixedSubject) {
 		markUnverifiedFinding(check)
@@ -103,47 +102,61 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 	var result []entities.QualificationEvidence
 	subjectRequired := finding.Code == entities.QualificationSoftware && finding.Verdict == entities.QualificationNo
 	for _, citation := range finding.Evidence {
-		quote := strings.Join(strings.Fields(citation.Quote), " ")
-		if len(quote) < 12 || len(quote) > 700 {
-			return nil
+		quote := canonicalCitation(citation.Quote)
+		if size := utf8.RuneCountInString(quote); size < 8 || size > 700 {
+			continue
 		}
-		matched := false
 		for _, fragment := range set.Fragments {
 			if fragment.ID != citation.ID || !applicableFragment(fragment, finding.LotID) {
 				continue
 			}
-			position := strings.Index(strings.Join(strings.Fields(fragment.Text), " "), quote)
-			if position < 0 || quoteNegated(fragment.Text, quote) ||
-				(subjectRequired && !isSubjectCitation(fragment, quote)) {
+			for _, line := range fragment.intactLines() {
+				if quoteNegated(canonicalCitation(line), quote) ||
+					(subjectRequired && !isSubjectCitation(fragment.Source, line, quote)) {
 
-				continue
+					continue
+				}
+				result = append(result, entities.QualificationEvidence{
+					Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID,
+					FileID: fragment.FileID, Quote: strings.TrimSpace(line),
+				})
+				break
 			}
-			result = append(result, entities.QualificationEvidence{
-				Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID,
-				FileID: fragment.FileID, Quote: quote,
-			})
-			matched = true
 			break
-		}
-		if !matched {
-			return nil
 		}
 	}
 	return result
 }
 
-func isSubjectCitation(fragment EvidenceFragment, quote string) bool {
-	if fragment.Source == cardTitleSource {
-		return !fragment.startsMidLine && !fragment.endsMidLine &&
-			strings.Join(strings.Fields(fragment.Text), " ") == quote
-	}
-	for _, line := range fragment.intactLines() {
-		subject, label := labeledSubject(normalized(line))
-		if subject != "" && label != "наименование" && strings.Join(strings.Fields(line), " ") == quote {
-			return true
+func canonicalCitation(text string) string {
+	text = strings.Map(func(r rune) rune {
+		switch r {
+		case '–', '—':
+			return '-'
+		case '«', '»', '“', '”', '"':
+			return -1
+		default:
+			return r
 		}
+	}, normalized(text))
+	return strings.TrimRight(strings.Join(strings.Fields(text), " "), ".;")
+}
+
+func isSubjectCitation(source, line, quote string) bool {
+	subject, label := labeledSubject(normalized(line))
+	if source != cardTitleSource && (subject == "" || label == "наименование") {
+		return false
 	}
-	return false
+	if subject == "" {
+		subject = line
+	}
+	if nonSoftwareSubject(subject) {
+		return true
+	}
+	if placeholderSubject(subject) || len(strings.Fields(subject)) < 2 {
+		return false
+	}
+	return canonicalCitation(line) == quote || canonicalCitation(subject) == quote
 }
 
 func applicableFragment(fragment EvidenceFragment, lotID string) bool {
@@ -250,7 +263,9 @@ func submissionNote(verdict entities.QualificationVerdict, proofs []entities.Qua
 	extra := anyProof(proofs, func(text string) bool {
 		for _, line := range strings.Split(text, "\n") {
 			line = strings.TrimSpace(line)
-			if requiresAdditionalDocument(line) || asserted(line, "обеспечение заявки требуется") {
+			if requiresAdditionalDocument(line) || asserted(line, "обеспечение заявки требуется") ||
+				competitiveProcedure(line) {
+
 				return true
 			}
 		}

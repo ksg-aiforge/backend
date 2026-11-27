@@ -11,7 +11,7 @@ type requestRecord struct {
 	Published    string        `json:"published_at"`
 	Updated      string        `json:"updated_at"`
 	Deadline     string        `json:"send_kp_until_at"`
-	WithoutPrice bool          `json:"without_start_price"`
+	WithoutPrice *bool         `json:"without_start_price"`
 	Condition    needCondition `json:"need_condition"`
 	Customer     struct {
 		Name string `json:"short_name"`
@@ -29,9 +29,11 @@ type needCondition struct {
 }
 
 type needFile struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	OriginalName string `json:"original_name"`
+	URL          string `json:"url"`
+	WebPath      string `json:"web_path"`
 }
 
 type needItem struct {

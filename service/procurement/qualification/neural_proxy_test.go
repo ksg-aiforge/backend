@@ -2,7 +2,9 @@ package qualification
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -32,9 +34,7 @@ func TestNeuralProxyChat(t *testing.T) {
 			return nil, status.Error(codes.Unauthenticated, "missing provider key")
 		}
 		requests <- request
-		response := validChatResponse()
-		response.Content = `{"findings":[{"code":"nmc_limit","verdict":"unknown","lot_id":"1","stage":"unknown","value":"","currency":"","evidence":[]}]}`
-		return response, nil
+		return validChatResponse(), nil
 	})
 	settings := testNeuralSettings()
 	settings.Reasoning = reasoningMedium
@@ -42,7 +42,7 @@ func TestNeuralProxyChat(t *testing.T) {
 	model, err := NewNeuralProxy(rpc, testKey, settings)
 	require.NoError(t, err)
 	for _, lot := range []string{"1", "2"} {
-		findings, usage, callErr := model.Assess(t.Context(), ModelRequest{LotID: lot})
+		findings, usage, callErr := model.Assess(t.Context(), ModelRequest{Criteria: []string{"nmc_limit"}, LotID: lot})
 		require.NoError(t, callErr)
 		require.Len(t, findings, 1)
 		require.Equal(t, "nmc_limit", findings[0].Code)
@@ -90,7 +90,7 @@ func TestNeuralProxyRespectsConfiguredCallTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, _, err = model.Assess(ctx, ModelRequest{})
+	_, _, err = model.Assess(ctx, ModelRequest{Criteria: []string{"nmc_limit"}})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NoError(t, ctx.Err())
 }
@@ -115,7 +115,7 @@ func TestNeuralProxyCacheUsage(t *testing.T) {
 			})
 			model, err := NewNeuralProxy(rpc, testKey, testNeuralSettings())
 			require.NoError(t, err)
-			_, usage, err := model.Assess(t.Context(), ModelRequest{})
+			_, usage, err := model.Assess(t.Context(), ModelRequest{Criteria: []string{"nmc_limit"}})
 			require.NoError(t, err)
 			require.Equal(t, test.want, usage.CachedTokens)
 			if test.usage == nil {
@@ -163,7 +163,7 @@ func TestNeuralProxyRejectsInvalidResponse(t *testing.T) {
 			})
 			model, err := NewNeuralProxy(rpc, testKey, testNeuralSettings())
 			require.NoError(t, err)
-			findings, _, err := model.Assess(t.Context(), ModelRequest{})
+			findings, _, err := model.Assess(t.Context(), ModelRequest{Criteria: []string{"nmc_limit"}})
 			require.Error(t, err)
 			require.Empty(t, findings)
 		})
@@ -238,7 +238,7 @@ func blockingChatClient(
 func assessInBackground(ctx context.Context, model *NeuralProxy, lotID string) <-chan error {
 	result := make(chan error, 1)
 	go func() {
-		_, _, err := model.Assess(ctx, ModelRequest{LotID: lotID})
+		_, _, err := model.Assess(ctx, ModelRequest{Criteria: []string{"nmc_limit"}, LotID: lotID})
 		result <- err
 	}()
 	return result
@@ -274,7 +274,19 @@ type testNeuralProxyServer struct {
 }
 
 func (s testNeuralProxyServer) Chat(ctx context.Context, request *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
-	return s.chat(ctx, request)
+	response, err := s.chat(ctx, request)
+	if err == nil && response.GetContent() == "" {
+		var input ModelRequest
+		if err = json.Unmarshal([]byte(request.GetMessages()[1].GetContent()), &input); err != nil {
+			return nil, err
+		}
+		response.Content = fmt.Sprintf(
+			`{"findings":[{"code":%q,"verdict":"unclear","lot_id":%q,"reason":"НМЦ не указана","stage":"unknown","value":"","currency":"","evidence":[]}]}`,
+			input.Criteria[0],
+			input.LotID,
+		)
+	}
+	return response, err
 }
 
 func testChatClient(
@@ -307,7 +319,6 @@ func testChatClient(
 func validChatResponse() *proxyv1.ChatResponse {
 	return &proxyv1.ChatResponse{
 		Model:            testModel,
-		Content:          `{"findings":[]}`,
 		FinishReason:     proxyv1.FinishReason_FINISH_REASON_STOP,
 		StructuredOutput: &proxyv1.StructuredOutputResult{Valid: true},
 	}
@@ -323,7 +334,7 @@ func TestNeuralProxyNormalizesRPCDeadline(t *testing.T) {
 	})
 	model, err := NewNeuralProxy(client, testKey, testNeuralSettings())
 	require.NoError(t, err)
-	_, _, err = model.Assess(t.Context(), ModelRequest{})
+	_, _, err = model.Assess(t.Context(), ModelRequest{Criteria: []string{"nmc_limit"}})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NoError(t, t.Context().Err())
 }

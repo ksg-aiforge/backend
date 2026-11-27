@@ -32,16 +32,20 @@ func TestCheckCard(t *testing.T) {
 	price = "1000000.01"
 	require.Equal(t, entities.QualificationExcluded, Decide(CheckCard(card, at)).State)
 	price = "1000000.00"
-	require.Equal(t, entities.QualificationReview, Decide(CheckCard(card, deadline)).State)
+	require.Equal(t, entities.QualificationExcluded, Decide(CheckCard(card, deadline)).State)
 
 	card.InitialPrice, card.Price = nil, &price
-	facts := CheckCard(card, at)
-	require.Equal(t, entities.QualificationNone, Decide(facts).Selection)
+	result = Decide(CheckCard(card, at))
+	require.Equal(t, entities.QualificationAdmitted, result.State)
+	require.True(t, result.NeedsReview)
+	require.Nil(t, MatchingCeiling(card, result))
+
 	card.Properties["НМЦ"] = "Не указана"
-	facts = CheckCard(card, at)
-	require.Equal(t, entities.QualificationNone, Decide(facts).Selection)
-	facts.EvidenceComplete = true
-	require.Equal(t, entities.QualificationPreliminary, Decide(facts).Selection)
+	result = Decide(CheckCard(card, at))
+	require.Equal(t, entities.QualificationAdmitted, result.State)
+	require.True(t, result.NeedsReview)
+	require.Equal(t, entities.QualificationPreliminary, result.Selection)
+	require.Equal(t, result, CompleteAdmission(result))
 }
 
 func TestCheckCardDistinguishesMixedAndCompatibleEquipment(t *testing.T) {
@@ -98,4 +102,50 @@ func TestMatchingCeilingFromConfirmedDocument(t *testing.T) {
 	got := MatchingCeiling(entities.ProcurementCard{}, d)
 	require.NotNil(t, got)
 	require.Equal(t, "120000.50", *got)
+}
+
+func TestUnknownStatusAndComplexSubmissionAreAdmitted(t *testing.T) {
+	card := entities.ProcurementCard{
+		Kind: "Электронный аукцион",
+	}
+	facts := CheckCard(card, time.Now())
+	facts.Conditions[submissionIndex].Verdict = entities.QualificationNo
+	result := Decide(facts)
+	require.Equal(t, entities.QualificationAdmitted, result.State)
+	require.True(t, result.NeedsReview)
+	require.True(t, result.ComplexSubmission)
+	require.Equal(t, 1, result.PriorityPenalty)
+	require.NotEmpty(t, result.ReviewReasons)
+	require.Equal(t, result, CompleteAdmission(result))
+
+	result.Conditions[softwareIndex].Verdict = entities.QualificationNo
+	require.Equal(t, entities.QualificationExcluded, CompleteAdmission(result).State)
+}
+
+func TestConfirmedNonSoftwareItemWithLicenseDescriptionStaysMixed(t *testing.T) {
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{Title: "Поставка ноутбуков"},
+		Lots: []entities.ProcurementLot{{Items: []entities.ProcurementItem{
+			{Name: "Ноутбук", Description: "В комплект входит лицензия на право использования ПО"},
+		}}},
+	}
+	facts := CheckCard(card, time.Now())
+	require.True(t, facts.MixedSubject)
+	require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict)
+}
+
+func TestPartialItemInventoryDoesNotExcludeProcurement(t *testing.T) {
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{
+			Title:  "Поставка товаров",
+			Status: entities.ProcurementStatusOpen,
+		},
+		Partial: true,
+		Lots:    []entities.ProcurementLot{{Items: []entities.ProcurementItem{{Name: "Ноутбук"}}}},
+	}
+	facts := CheckCard(card, time.Now())
+	require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict)
+	result := Decide(facts)
+	require.Equal(t, entities.QualificationAdmitted, result.State)
+	require.True(t, result.NeedsReview)
 }

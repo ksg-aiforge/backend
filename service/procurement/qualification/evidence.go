@@ -41,7 +41,9 @@ type EvidenceSet struct {
 }
 
 func BuildEvidence(input entities.QualificationInput, texts []DocumentText) EvidenceSet {
-	builder := evidenceBuilder{result: EvidenceSet{Complete: input.CardVersion != ""}}
+	builder := evidenceBuilder{
+		result: EvidenceSet{Complete: input.CardVersion != "" && !input.Card.Partial && !input.CardUnavailable},
+	}
 	builder.add(cardTitleSource, input.CardVersion, "", input.Card.Title)
 	builder.add("card.kind", input.CardVersion, "", input.Card.Kind)
 	names := make([]string, 0, len(input.Card.Properties))
@@ -112,7 +114,8 @@ func (b *evidenceBuilder) add(source, version, lot, text string) {
 }
 
 func evidenceProperty(label string) bool {
-	return label == "description" || label == "deliveryterms" || strings.Contains(label, "заяв") ||
+	return label == "description" || label == "информация о процедуре" || label == "описание" ||
+		label == "предмет закупки" || label == "deliveryterms" || strings.Contains(label, "заяв") ||
 		strings.Contains(label, "процедур") || strings.Contains(label, "цен") ||
 		strings.Contains(label, "нмц") || strings.Contains(label, "мсп") ||
 		strings.Contains(label, "смп") || strings.Contains(label, "способ") ||

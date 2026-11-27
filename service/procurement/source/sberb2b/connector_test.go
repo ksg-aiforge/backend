@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
 )
 
@@ -53,4 +54,74 @@ func TestSberMissingPrice(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Test license", card.Record.Title)
 	require.Nil(t, card.Record.Price)
+	require.Nil(t, card.Record.InitialPrice)
+	require.Equal(t, "без НМЦ", card.Record.Properties["нмц"])
+}
+
+func TestSberMapsStartPriceToInitialPrice(t *testing.T) {
+	handler := http.NewServeMux()
+	handler.HandleFunc("GET /needs/56351263", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<need-for-public-page :need="{&quot;number&quot;:56351263,
+			&quot;name&quot;:&quot;Test license&quot;,&quot;without_start_price&quot;:false,
+			&quot;need_condition&quot;:{&quot;total_price&quot;:491167.50}}"></need-for-public-page>`))
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key: entities.ProcurementKey{Source: ID, ExternalID: "56351263"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, card.Record.Price)
+	require.Equal(t, "491167.50", *card.Record.Price)
+	require.NotNil(t, card.Record.InitialPrice)
+	require.Equal(t, "491167.50", *card.Record.InitialPrice)
+}
+
+func TestSberDoesNotConfirmStartPriceWhenFlagIsMissing(t *testing.T) {
+	handler := http.NewServeMux()
+	handler.HandleFunc("GET /needs/56351264", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<need-for-public-page :need="{&quot;number&quot;:56351264,
+			&quot;name&quot;:&quot;Test license&quot;,&quot;need_condition&quot;:{&quot;total_price&quot;:491167.50}}"></need-for-public-page>`))
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key: entities.ProcurementKey{Source: ID, ExternalID: "56351264"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, card.Record.Price)
+	require.Equal(t, "491167.50", *card.Record.Price)
+	require.Nil(t, card.Record.InitialPrice)
+	require.Empty(t, card.Record.Properties["нмц"])
+}
+
+func TestSberSupportsCurrentAndLegacyAttachmentFields(t *testing.T) {
+	handler := http.NewServeMux()
+	handler.HandleFunc("GET /needs/56351265", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<need-for-public-page :need="{&quot;number&quot;:56351265,
+			&quot;name&quot;:&quot;Test license&quot;,&quot;without_start_price&quot;:true,
+			&quot;need_condition&quot;:{&quot;attachments_files&quot;:[
+				{&quot;id&quot;:&quot;current&quot;,&quot;original_name&quot;:&quot;Specification.docx&quot;,&quot;web_path&quot;:&quot;/public/current&quot;},
+				{&quot;id&quot;:&quot;legacy&quot;,&quot;name&quot;:&quot;Legacy.pdf&quot;,&quot;url&quot;:&quot;/public/legacy&quot;}
+			]}}"></need-for-public-page>`))
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key: entities.ProcurementKey{Source: ID, ExternalID: "56351265"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []entities.ProcurementFile{
+		{ID: "current", Name: "Specification.docx", URL: server.URL + "/public/current"},
+		{ID: "legacy", Name: "Legacy.pdf", URL: server.URL + "/public/legacy"},
+	}, card.Record.Files)
 }
