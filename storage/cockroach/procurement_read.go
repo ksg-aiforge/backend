@@ -919,7 +919,13 @@ func (s *Storage) projectTenderVendorsForKeys(
 	keys []entities.ProcurementKey,
 ) error {
 
-	vendors, err := s.readTenderVendorsForKeys(ctx, keys)
+	var vendors []tenderVendorRow
+	var err error
+	if len(keys) == 0 {
+		vendors, err = s.readTenderVendors(ctx, "", "")
+	} else {
+		vendors, err = s.readTenderVendorsForKeys(ctx, keys)
+	}
 	return projectTenderVendorRows(procedures, settings, generation, vendors, err)
 }
 

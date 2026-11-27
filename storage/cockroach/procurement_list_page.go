@@ -284,11 +284,19 @@ func tenderListOrder(request entities.TenderListPageRequest, cursor *tenderListC
 	}
 	return append(
 		terms,
-		tenderListOrderTerm{"coalesce(score,-1)", "DESC", value(func(c *tenderListCursor) any { return scoreValue(c.Score) })},
+		tenderListOrderTerm{
+			"coalesce(score,-1)", "DESC", value(func(c *tenderListCursor) any { return scoreValue(c.Score) }),
+		},
 		tenderListOrderTerm{"payment_risk", "ASC", value(func(c *tenderListCursor) any { return c.PaymentRisk })},
-		tenderListOrderTerm{"effective_vendor_risk", "ASC", value(func(c *tenderListCursor) any { return c.VendorRisk })},
-		tenderListOrderTerm{"coalesce(nmc,-1)", "DESC", value(func(c *tenderListCursor) any { return nmcValue(c.NMC) })},
-		tenderListOrderTerm{"deadline_unix_nano", "ASC", value(func(c *tenderListCursor) any { return c.DeadlineNano })},
+		tenderListOrderTerm{
+			"effective_vendor_risk", "ASC", value(func(c *tenderListCursor) any { return c.VendorRisk }),
+		},
+		tenderListOrderTerm{
+			"coalesce(nmc,-1)", "DESC", value(func(c *tenderListCursor) any { return nmcValue(c.NMC) }),
+		},
+		tenderListOrderTerm{
+			"deadline_unix_nano", "ASC", value(func(c *tenderListCursor) any { return c.DeadlineNano }),
+		},
 		tenderListOrderTerm{"source", "ASC", value(func(c *tenderListCursor) any { return c.Source })},
 		tenderListOrderTerm{"number", "ASC", value(func(c *tenderListCursor) any { return c.Number })},
 		tenderListOrderTerm{"effective_lot_number", "ASC", value(func(c *tenderListCursor) any { return c.LotNumber })},

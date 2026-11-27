@@ -250,7 +250,7 @@ func NewTenderReadManager(
 	return &TenderReadManager{store: store, settings: settings}
 }
 
-//nolint:gocognit // List keeps count, page hydration, source freshness and one read snapshot together.
+//nolint:gocognit,funlen // List keeps count, page hydration, source freshness and one read snapshot together.
 func (m *TenderReadManager) List(
 	ctx context.Context,
 	now time.Time,

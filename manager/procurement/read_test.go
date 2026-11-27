@@ -437,14 +437,6 @@ func admission(lot string, state entities.QualificationState) entities.Qualifica
 	}
 }
 
-func tenderNumbers(items []TenderSummary) []string {
-	numbers := make([]string, len(items))
-	for i := range items {
-		numbers[i] = items[i].Listings[0].Number
-	}
-	return numbers
-}
-
 func tenderLots(t *testing.T, items []TenderSummary) []string {
 	t.Helper()
 	lots := make([]string, 0, len(items))
@@ -454,14 +446,6 @@ func tenderLots(t *testing.T, items []TenderSummary) []string {
 		lots = append(lots, lot)
 	}
 	return lots
-}
-
-func indexTenders(items []TenderSummary) map[string]TenderSummary {
-	result := make(map[string]TenderSummary, len(items))
-	for _, item := range items {
-		result[item.Listings[0].Number] = item
-	}
-	return result
 }
 
 func marshalRead(t *testing.T, value any) json.RawMessage {
