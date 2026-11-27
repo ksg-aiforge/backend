@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/url"
 	"path"
@@ -116,13 +117,33 @@ func (c *Connector) summary(row *html.Node) entities.ProcurementSummary {
 		summary := entities.ProcurementSummary{
 			Key: entities.ProcurementKey{Source: ID, ExternalID: number}, Number: number,
 			Title: source.Text(link), URL: address.String(), Status: entities.ProcurementStatusUnknown,
-			PublishedAt: publicationDate(source.FirstClass(row, "row-publication_datetime")),
+			PublishedAt:  publicationDate(source.FirstClass(row, "row-publication_datetime")),
+			Deadline:     publicationDate(source.FirstClass(row, "row-request_end_give_datetime")),
+			InitialPrice: parsePrice(source.Text(source.FirstClass(row, "row-contract_start_price"))),
+			CustomerName: source.Text(source.FirstClass(row, "row-customer_name")),
 		}
 		setStatus(&summary, source.Text(source.FirstClass(row, "row-status")))
 		return summary
 	}
 
 	return entities.ProcurementSummary{}
+}
+
+// parsePrice turns "58 410.18 RUB" into "58410.18"; zero or unreadable amounts yield nil.
+func parsePrice(text string) *string {
+	var digits strings.Builder
+	for _, char := range strings.ReplaceAll(text, ",", ".") {
+		if char >= '0' && char <= '9' || char == '.' || char == '-' {
+			digits.WriteRune(char)
+		}
+	}
+	amount, ok := new(big.Rat).SetString(digits.String())
+	if !ok || amount.Sign() <= 0 {
+		return nil
+	}
+	value := digits.String()
+
+	return &value
 }
 
 func publicationDate(cell *html.Node) *time.Time {

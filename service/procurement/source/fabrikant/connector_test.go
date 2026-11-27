@@ -103,3 +103,43 @@ func TestTruncatedListCannotCompletePoll(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, result.End)
 }
+
+func TestSummaryTakesRegistryRowFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<div class="mte-grid"><table><tr id="rowId-2162497" class="odd">
+			<td class="row-type "><span class="label label-primary label-small">ЭА</span></td>
+			<td class="row-procedure_number">0332300108626000005</td>
+			<td class="row-procedure_name"><a href="/44/procedure/ea21/0332300108626000005?&backurl=abc">Поставка сгущенного молока</a></td>
+			<td class="row-contract_start_price sortable">58 410.18 RUB</td>
+			<td class="row-placer_name"><a href="/organization/view/674579">ГКОУ &quot;ШКОЛА № 10&quot;</a> </td>
+			<td class="row-customer_name "><a href="/organization/view/674579">ГКОУ &quot;ШКОЛА № 10&quot;</a> </td>
+			<td class="row-publication_datetime">26.11.2026 23:19:57<span class="tz"><br/>(MSK+00:00)</span></td>
+			<td class="row-request_end_give_datetime">04.12.2026 09:00:00<span class="tz"><br/>(MSK+00:00)</span></td>
+			<td class="row-status ">Прием заявок</td>
+		</tr><tr>
+			<td class="row-procedure_name"><a href="/44/procedure/ea21/0332300108626000006">Без цены</a></td>
+			<td class="row-contract_start_price"></td>
+			<td class="row-request_end_give_datetime">не указано</td>
+		</tr></table><ul class="pagination"><li class="active"><span>1</span></li>
+			<li class="disabled"><span>→</span></li></ul></div>`))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	require.Len(t, page.Observations, 2)
+
+	first := page.Observations[0]
+	require.NotNil(t, first.InitialPrice)
+	require.Equal(t, "58410.18", *first.InitialPrice)
+	require.Equal(t, `ГКОУ "ШКОЛА № 10"`, first.CustomerName)
+	require.NotNil(t, first.Deadline)
+	require.Equal(t, time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC), *first.Deadline)
+
+	second := page.Observations[1]
+	require.Nil(t, second.InitialPrice)
+	require.Nil(t, second.Deadline)
+	require.Empty(t, second.CustomerName)
+}
