@@ -539,3 +539,77 @@ func TestQualificationRequeuesHistoricalTruncatedVerdicts(t *testing.T) {
 		}
 	}
 }
+
+func TestRebuildTenderStateRepairsLegacyCardWithoutChangingQualificationWork(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	source := "qualification-rebuild-" + rand.Text()
+	key := entities.ProcurementKey{Source: source, ExternalID: "1"}
+	pipeline := "qualification-v1"
+	deadline := time.Now().Add(time.Hour)
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key: key, Number: "1", Title: "Old title", Status: entities.ProcurementStatusOpen, Deadline: &deadline,
+	}}
+	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary, time.Time{}))
+	t.Cleanup(func() { cleanupTenderReadData(t, db, source) })
+	_, err := db.db.ExecContext(ctx, `DELETE FROM procurement_work WHERE source=$1`, source)
+	require.NoError(t, err)
+	oldVersion, oldPayload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = db.saveCardVersion(ctx, key, card, oldVersion, oldPayload)
+	require.NoError(t, err)
+	input, err := db.qualificationInput(ctx, key, pipeline)
+	require.NoError(t, err)
+	retryAt := time.Now().Add(5 * time.Minute).UTC().Truncate(time.Microsecond)
+	leaseUntil := retryAt.Add(5 * time.Minute)
+	admission := `[{"state":"admitted","evaluationState":"current"}]`
+	_, err = db.db.ExecContext(ctx, `
+		INSERT INTO procurement_qualification(
+			source,external_id,input_version,pipeline_version,admission,retry_at,attempts,lease_token,lease_until
+		) VALUES ($1,$2,$3,$4,$5::JSONB,$6,2,'legacy-lease',$7)
+	`, key.Source, key.ExternalID, input.Version, pipeline, admission, retryAt, leaseUntil)
+	require.NoError(t, err)
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=false WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+
+	card.Title = "Changed by legacy writer"
+	newVersion, newPayload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = db.db.ExecContext(ctx, `
+		INSERT INTO procurement_card_version(source,external_id,hash,card) VALUES ($1,$2,$3,$4::JSONB)
+	`, key.Source, key.ExternalID, newVersion, string(newPayload))
+	require.NoError(t, err)
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement SET card_hash=$3 WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID, newVersion)
+	require.NoError(t, err)
+
+	require.NoError(t, db.RebuildTenderState(ctx, key, pipeline))
+	requireAnalysisPending(t, db, key, boolPointer(true))
+	var snapshotTitle string
+	require.NoError(t, db.db.GetContext(ctx, &snapshotTitle, `
+		SELECT qualification_summary->'read'->'card'->>'title' FROM procurement
+		WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID))
+	require.Equal(t, card.Title, snapshotTitle)
+	var stored struct {
+		InputVersion string    `db:"input_version"`
+		Admission    string    `db:"admission"`
+		RetryAt      time.Time `db:"retry_at"`
+		Attempts     int       `db:"attempts"`
+		LeaseToken   string    `db:"lease_token"`
+		LeaseUntil   time.Time `db:"lease_until"`
+	}
+	require.NoError(t, db.db.GetContext(ctx, &stored, `
+		SELECT input_version,admission::STRING AS admission,retry_at,attempts,lease_token,lease_until
+		FROM procurement_qualification WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID))
+	require.Equal(t, input.Version, stored.InputVersion)
+	require.JSONEq(t, admission, stored.Admission)
+	require.WithinDuration(t, retryAt, stored.RetryAt, time.Microsecond)
+	require.Equal(t, 2, stored.Attempts)
+	require.Equal(t, "legacy-lease", stored.LeaseToken)
+	require.WithinDuration(t, leaseUntil, stored.LeaseUntil, time.Microsecond)
+}

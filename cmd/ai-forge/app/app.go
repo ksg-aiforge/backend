@@ -22,6 +22,7 @@ func NewCommand(version string) *cobra.Command {
 		initial.NewCommand(version),
 		catalog.NewCommand(version),
 		agent.NewFixtureExportCommand(),
+		agent.NewTenderStateReconcileCommand(),
 		api.NewCommand(version),
 	)
 

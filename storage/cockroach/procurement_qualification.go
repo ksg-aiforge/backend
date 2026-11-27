@@ -246,6 +246,68 @@ func (s *Storage) ReconcileLegacyTenderAnalysis(
 	return processed, remaining, err
 }
 
+func (s *Storage) ListTenderStateKeys(
+	ctx context.Context,
+	after entities.ProcurementKey,
+	limit int,
+) ([]entities.ProcurementKey, error) {
+
+	if limit <= 0 {
+		return nil, errors.New("tender state page size must be positive")
+	}
+	var rows []qualificationKey
+	if err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT source, external_id FROM procurement
+		WHERE status IN ('open', 'unknown') AND (source,external_id) > ($1,$2)
+		ORDER BY source,external_id LIMIT $3
+	`, after.Source, after.ExternalID, limit); err != nil {
+		return nil, fmt.Errorf("listing tender state keys: %w", err)
+	}
+	keys := make([]entities.ProcurementKey, len(rows))
+	for i, row := range rows {
+		keys[i] = row.domain()
+	}
+	return keys, nil
+}
+
+func (s *Storage) RebuildTenderState(
+	ctx context.Context,
+	key entities.ProcurementKey,
+	pipeline string,
+) error {
+
+	if pipeline == "" {
+		return errors.New("qualification pipeline version is required")
+	}
+	return s.RunInTx(ctx, func(ctx context.Context) error {
+		var present bool
+		err := s.connection(ctx).GetContext(ctx, &present, `
+			SELECT true FROM procurement
+			WHERE (source,external_id)=($1,$2) AND status IN ('open', 'unknown') FOR UPDATE
+		`, key.Source, key.ExternalID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("locking tender state: %w", err)
+		}
+		input, err := s.qualificationInput(ctx, key, pipeline)
+		if err != nil {
+			return err
+		}
+		if input.CardVersion != "" {
+			if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card); err != nil {
+				return err
+			}
+		}
+		current, err := s.qualificationResultCurrent(ctx, input)
+		if err != nil {
+			return err
+		}
+		return s.setTenderAnalysisPending(ctx, input.Key, !current)
+	})
+}
+
 func (s *Storage) ClaimQualification(ctx context.Context, version string) (*entities.QualificationInput, error) {
 	token := rand.Text()
 	var input *entities.QualificationInput
