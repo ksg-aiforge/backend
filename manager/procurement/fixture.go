@@ -134,9 +134,9 @@ type FixtureExporter struct {
 }
 
 const (
-	fixtureAbsent      = "absent"
-	fixtureUnknown     = "unknown"
-	fixtureClickmarket = "clickmarket"
+	fixtureAbsent     = "absent"
+	fixtureUnknown    = "unknown"
+	sourceClickmarket = "clickmarket"
 )
 
 func NewFixtureExporter(
@@ -273,7 +273,7 @@ func fixturePublishedAt(card entities.ProcurementCard, observedAt time.Time) tim
 
 func fixtureSource(source string) string {
 	switch source {
-	case fixtureClickmarket:
+	case sourceClickmarket:
 		return "click"
 	case "sberb2b":
 		return "sber"
