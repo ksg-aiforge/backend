@@ -140,7 +140,8 @@ deploy_selectel:
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
       if $restore_writer; then
-        kubectl --namespace "$NAMESPACE" scale deployment/"$PROJECT_NAME" --replicas=1
+        kubectl --namespace "$NAMESPACE" patch deployment "$PROJECT_NAME" \
+          --type=merge --patch '{"spec":{"replicas":1}}'
       fi
       writer_pod="$(bash scripts/deploy/agent_rollout.sh verify "$agent_image")"
       if $reconcile_writer; then

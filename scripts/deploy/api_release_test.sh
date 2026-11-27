@@ -158,7 +158,8 @@ agent_script = '\n'.join(agent_deploy['script'])
 prepare = 'agent_rollout.sh prepare'
 complete = 'agent_rollout.sh verify "$agent_image"'
 upgrade = 'helm upgrade --install "$PROJECT_NAME"'
-restore = 'kubectl --namespace "$NAMESPACE" scale deployment/"$PROJECT_NAME" --replicas=1'
+assert 'kubectl --namespace "$NAMESPACE" patch deployment "$PROJECT_NAME"' in agent_script
+restore = '--type=merge --patch \'{"spec":{"replicas":1}}\''
 reconcile = 'agent_rollout.sh reconcile "$writer_pod"'
 assert agent_script.index(prepare) < agent_script.index(upgrade) < agent_script.index(restore) < agent_script.index(complete) < agent_script.index(reconcile)
 assert 'api_release.sh' in '\n'.join(deploy['script'])
