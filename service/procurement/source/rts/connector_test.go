@@ -92,7 +92,7 @@ func newSearchServer(t *testing.T, respond func(w http.ResponseWriter, skip int)
 	srv := &searchServer{respond: respond}
 	srv.token.Store("token-1")
 	handler := http.NewServeMux()
-	handler.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+	handler.HandleFunc("GET /search/etps/rts-tender/", func(w http.ResponseWriter, _ *http.Request) {
 		srv.homeHits.Add(1)
 		http.SetCookie(w, &http.Cookie{Name: "XSRF-TOKEN", Value: srv.token.Load().(string), Path: "/"})
 		http.SetCookie(w, &http.Cookie{Name: "session", Value: "abc", Path: "/"})

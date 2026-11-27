@@ -134,7 +134,7 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	return result, nil
 }
 
-// search posts the filter of the aggregator page. The service accepts it only with the XSRF cookie of the home page,
+// search posts the filter of the aggregator page. The service accepts it only with the XSRF cookie of the search page,
 // echoed in a header. The session is kept between pages and refreshed once when the service rejects it.
 func (c *Connector) search(ctx context.Context, skip int) (source.RawResponse, error) {
 	body, marshalErr := json.Marshal(searchBody(skip))
@@ -155,7 +155,7 @@ func (c *Connector) search(ctx context.Context, skip int) (source.RawResponse, e
 				"Cookie":           {session.cookie},
 				"X-Xsrf-Token":     {session.token},
 				"X-Requested-With": {"XMLHttpRequest"},
-				"Referer":          {c.endpoint.JoinPath("search/etps/rts-tender").String() + "/"},
+				"Referer":          {c.searchPage().String()},
 			},
 		})
 		var response *source.HTTPError
@@ -200,7 +200,16 @@ type xsrfSession struct {
 	token  string
 }
 
-// session returns the cached XSRF session, or reads a new one from the home page.
+// searchPage is the page of the aggregator search. It hands out the XSRF cookie to clients of any kind,
+// while the home page answers 403 to a client that is not a browser.
+func (c *Connector) searchPage() *url.URL {
+	address := c.endpoint.JoinPath("search/etps/rts-tender")
+	address.Path += "/"
+
+	return address
+}
+
+// session returns the cached XSRF session, or reads a new one from the search page.
 // cached tells whether the returned session was not fetched by this call.
 func (c *Connector) session(ctx context.Context, refresh bool) (xsrfSession, bool, error) {
 	c.mu.Lock()
@@ -209,9 +218,7 @@ func (c *Connector) session(ctx context.Context, refresh bool) (xsrfSession, boo
 		return *c.xsrf, true, nil
 	}
 	c.xsrf = nil
-	_, headers, err := source.Fetch(
-		ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: c.endpoint.JoinPath("/")},
-	)
+	_, headers, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: c.searchPage()})
 	if err != nil {
 		return xsrfSession{}, false, fmt.Errorf("reading RTS aggregator session: %w", err)
 	}
