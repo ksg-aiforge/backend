@@ -168,6 +168,8 @@ func (s *Storage) saveSummary(
 		), '{}'::JSONB) || $4::JSONB, $5
 		WHERE $6 OR EXISTS (SELECT 1 FROM procurement WHERE source = $1 AND external_id = $2)
 		ON CONFLICT (source, external_id) DO UPDATE SET
+			qualification_summary = coalesce(procurement.qualification_summary,
+				jsonb_build_object('observed', procurement.summary, 'fingerprint', procurement.summary)),
 			summary = excluded.summary, number = excluded.number, last_seen = now()
 		WHERE procurement.summary IS DISTINCT FROM excluded.summary
 	`, dbKey.Source, dbKey.ExternalID, summary.Number, string(data), string(summary.Status), allowNew)

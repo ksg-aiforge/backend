@@ -2,7 +2,9 @@ package cockroach
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -105,7 +107,12 @@ func (s *Storage) saveCardVersion(
 	}
 
 	_, err = db.ExecContext(ctx, `
-		UPDATE procurement SET card_hash = $3, next_refresh = $4, status = $5, last_seen = now()
+		UPDATE procurement SET card_hash = $3, next_refresh = $4, status = $5, last_seen = now(),
+		    qualification_summary = CASE
+		        WHEN ((qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (summary - 'updatedAt')
+		        THEN jsonb_build_object('observed', summary,
+		            'fingerprint', coalesce(qualification_summary->'fingerprint', summary))
+		        ELSE qualification_summary END
 		WHERE source = $1 AND external_id = $2
 	`, key.Source, key.ExternalID, hash, card.RefreshAt, card.Status)
 	if err != nil {
@@ -119,16 +126,21 @@ func (s *Storage) updateFiles(
 	ctx context.Context, key entities.ProcurementKey, files []entities.ProcurementFile, changed bool,
 ) error {
 
-	db := s.connection(ctx)
-	_, err := db.ExecContext(ctx, "UPDATE procurement_file SET active = false WHERE source = $1 AND external_id = $2",
-		key.Source, key.ExternalID)
-	if err != nil {
-		return fmt.Errorf("clearing inactive procurement attachments: %w", err)
-	}
+	fileKeys := make([]string, 0, len(files))
 	for _, file := range files {
-		if err = s.saveFile(ctx, key, file, changed); err != nil {
+		fileKey := fingerprint([]byte(procurementFileID(file)))
+		if err := s.saveFile(ctx, key, fileKey, file, changed); err != nil {
 			return err
 		}
+		fileKeys = append(fileKeys, fileKey)
+	}
+	db := s.connection(ctx)
+	_, err := db.ExecContext(ctx, `
+		UPDATE procurement_file SET active = false
+		WHERE (source, external_id) = ($1, $2) AND active AND file_key <> ALL($3::STRING[])
+	`, key.Source, key.ExternalID, fileKeys)
+	if err != nil {
+		return fmt.Errorf("clearing inactive procurement attachments: %w", err)
 	}
 	_, err = db.ExecContext(ctx, `
 		DELETE FROM procurement_work w WHERE w.source = $1 AND w.external_id = $2 AND w.stage = 'attachment'
@@ -143,31 +155,56 @@ func (s *Storage) updateFiles(
 }
 
 func (s *Storage) saveFile(
-	ctx context.Context, key entities.ProcurementKey, file entities.ProcurementFile, reset bool,
+	ctx context.Context, key entities.ProcurementKey, fileKey string, file entities.ProcurementFile, reset bool,
 ) error {
 
-	identity := file.ID
-	if identity == "" {
-		identity = unsignedURL(file.URL)
-	}
-	fileKey := fingerprint([]byte(file.LotID + "\x00" + identity))
 	data, err := json.Marshal(file)
 	if err != nil {
 		return fmt.Errorf("encoding procurement attachment: %w", err)
 	}
-	_, err = s.connection(ctx).ExecContext(ctx, `
+	db := s.connection(ctx)
+	var stored struct {
+		File   []byte `db:"file"`
+		Active bool   `db:"active"`
+	}
+	err = db.GetContext(ctx, &stored, `
+		SELECT file, active FROM procurement_file
+		WHERE (source, external_id, file_key) = ($1, $2, $3) AND content_hash IS NOT NULL
+	`, key.Source, key.ExternalID, fileKey)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("reading stored procurement attachment: %w", err)
+	}
+	changed := false
+	if err == nil {
+		var previous entities.ProcurementFile
+		if err = json.Unmarshal(stored.File, &previous); err != nil {
+			return fmt.Errorf("decoding stored procurement attachment: %w", err)
+		}
+		changed = !stored.Active || file.Name != previous.Name || unsignedURL(file.URL) != unsignedURL(previous.URL) ||
+			!samePublication(file, previous)
+	}
+
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO procurement_file (source, external_id, file_key, file, active)
 		VALUES ($1, $2, $3, $4::JSONB, true)
 		ON CONFLICT (source, external_id, file_key) DO UPDATE SET
 			file = excluded.file, active = true, last_seen = now(),
+			content_hash = CASE WHEN $6 THEN NULL ELSE procurement_file.content_hash END,
 			etag = CASE WHEN $5 THEN '' ELSE procurement_file.etag END,
 			last_modified = CASE WHEN $5 THEN '' ELSE procurement_file.last_modified END
-	`, key.Source, key.ExternalID, fileKey, string(data), reset)
+	`, key.Source, key.ExternalID, fileKey, string(data), reset || changed, changed)
 	if err != nil {
 		return fmt.Errorf("saving procurement attachment: %w", err)
 	}
 
-	return s.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, reset)
+	return s.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, reset || changed)
+}
+
+func samePublication(a, b entities.ProcurementFile) bool {
+	if a.PublishedAt == nil || b.PublishedAt == nil {
+		return a.PublishedAt == b.PublishedAt
+	}
+	return a.PublishedAt.Equal(*b.PublishedAt)
 }
 
 func (s *Storage) SaveProcurementAttachment(

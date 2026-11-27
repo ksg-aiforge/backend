@@ -92,14 +92,13 @@ type QualificationDocument struct {
 	File             ProcurementFile    `json:"file"`
 	Object           *ProcurementObject `json:"object,omitempty"`
 	State            string             `json:"state"`
-	Refreshing       bool               `json:"-"`
 }
 
 type QualificationInput struct {
 	Key             ProcurementKey          `json:"key"`
 	Card            ProcurementCard         `json:"card"`
 	CardVersion     string                  `json:"cardVersion"`
-	CardRefreshing  bool                    `json:"-"`
+	CardChanged     bool                    `json:"-"`
 	CardUnavailable bool                    `json:"cardUnavailable,omitempty"`
 	Documents       []QualificationDocument `json:"documents"`
 	Version         string                  `json:"-"`
@@ -113,10 +112,10 @@ func (i QualificationInput) WaitingForImport() bool {
 	if i.Card.Status == ProcurementStatusClosed || i.CardUnavailable {
 		return false
 	}
-	if i.CardRefreshing || i.CardVersion == "" {
+	if i.CardChanged || i.CardVersion == "" {
 		return true
 	}
 	return slices.ContainsFunc(i.Documents, func(doc QualificationDocument) bool {
-		return doc.Refreshing || doc.State == "pending" || doc.State == "missing"
+		return doc.State == "pending" || doc.State == "missing"
 	})
 }

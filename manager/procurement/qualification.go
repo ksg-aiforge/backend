@@ -283,7 +283,7 @@ func pendingQualification(
 		reason = entities.QualificationIncompleteSource
 	case input.CardVersion == "":
 		result.Reason = "Полная карточка закупки ещё не загружена."
-	case input.CardRefreshing:
+	case input.CardChanged:
 		result.Reason = "Карточка закупки ожидает обновления с площадки."
 	case input.WaitingForImport():
 		result.Reason = "Ожидается загрузка или обновление вложений закупки."

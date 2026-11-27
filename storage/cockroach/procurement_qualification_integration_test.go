@@ -129,6 +129,7 @@ func TestQualificationInvalidatedWhileCardRefreshes(t *testing.T) {
 	}
 	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary, time.Time{}))
 	t.Cleanup(func() {
+		_, _ = db.db.ExecContext(context.Background(), "DELETE FROM procurement_work WHERE source = $1", key.Source)
 		_, _ = db.db.ExecContext(context.Background(), "DELETE FROM procurement WHERE source=$1 AND external_id=$2",
 			key.Source, key.ExternalID)
 	})
@@ -140,10 +141,20 @@ func TestQualificationInvalidatedWhileCardRefreshes(t *testing.T) {
 	require.NoError(t, err)
 
 	pipeline := "v1-" + rand.Text()
+	schedule := func() {
+		t.Helper()
+		_, cursorErr := db.db.ExecContext(ctx, `
+			UPDATE procurement_qualification_cursor SET source = $1, external_id = '' WHERE singleton
+		`, key.Source)
+		require.NoError(t, cursorErr)
+		require.NoError(t, db.ScheduleQualification(ctx, pipeline, 1))
+	}
+	require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageCard, "", false))
 	snapshot, err := db.qualificationInput(ctx, key, pipeline)
 	require.NoError(t, err)
+	require.False(t, snapshot.WaitingForImport())
 	require.Equal(t, version, snapshot.CardVersion)
-	require.NoError(t, db.scheduleQualificationInput(ctx, snapshot))
+	schedule()
 	abandoned, err := db.ClaimQualification(ctx, pipeline)
 	require.NoError(t, err)
 	require.NotNil(t, abandoned)
@@ -161,7 +172,7 @@ func TestQualificationInvalidatedWhileCardRefreshes(t *testing.T) {
 	}
 	require.ErrorIs(t, db.SaveQualification(ctx, *abandoned, saved, nil), storage.ErrStaleQualification)
 	require.NoError(t, db.SaveQualification(ctx, *lease, saved, nil))
-	require.NoError(t, db.scheduleQualificationInput(ctx, snapshot))
+	schedule()
 	unchecked, err := db.ClaimQualification(ctx, pipeline)
 	require.NoError(t, err)
 	require.Nil(t, unchecked)
@@ -172,13 +183,96 @@ func TestQualificationInvalidatedWhileCardRefreshes(t *testing.T) {
 	require.Equal(t, snapshot.Version, refreshing.Version)
 	require.Equal(t, saved, admissions, "routine refresh must preserve the last complete result")
 
+	observed := card.ProcurementSummary
+	updated := time.Now().UTC()
+	observed.UpdatedAt = &updated
+	require.NoError(t, db.saveSummary(ctx, observed, time.Time{}))
+	same, admissions, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.Equal(t, snapshot.Version, same.Version)
+	require.Equal(t, saved, admissions)
+	schedule()
+	unchecked, err = db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.Nil(t, unchecked)
+
+	saveRefreshedCard := func(card entities.ProcurementCard) {
+		t.Helper()
+		token := rand.Text()
+		_, claimErr := db.db.ExecContext(ctx, `
+			UPDATE procurement_work SET lease_token = $3, lease_until = now() + INTERVAL '1 minute'
+			WHERE (source, external_id, stage, file_key) = ($1, $2, 'card', '')
+		`, key.Source, key.ExternalID, token)
+		require.NoError(t, claimErr)
+		require.NoError(t, db.SaveProcurementCard(ctx, entities.ProcurementClaim{
+			Key: key, Stage: entities.ProcurementStageCard, Token: token,
+		}, card))
+	}
+
+	tentative := observed
+	tentative.Title = "Предварительное название"
+	require.NoError(t, db.saveSummary(ctx, tentative, time.Time{}))
+	tentativeSnapshot, _, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.True(t, tentativeSnapshot.WaitingForImport())
+	saveRefreshedCard(card)
+	confirmedUnchanged, admissions, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.Equal(t, snapshot.Version, confirmedUnchanged.Version)
+	require.Equal(t, saved, admissions)
+	schedule()
+	unchecked, err = db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.Nil(t, unchecked)
+
+	// Simulate a scheduled retry still in flight when the listing changes.
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET retry_at = now() WHERE (source, external_id) = ($1, $2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	inFlight, err := db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.NotNil(t, inFlight)
+
 	card.Title = "Изменённая закупка"
 	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary, time.Time{}))
 	pending, admissions, err := db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
 	require.Empty(t, admissions)
 	require.Equal(t, version, pending.CardVersion)
-	require.NotEqual(t, snapshot.Version, pending.Version)
+	require.True(t, pending.WaitingForImport())
+	require.ErrorIs(t, db.SaveQualification(ctx, *inFlight, saved, nil), storage.ErrStaleQualification)
+	schedule()
+	unchecked, err = db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.Nil(t, unchecked)
+
+	saveRefreshedCard(card)
+	schedule()
+	recalculated, err := db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.NotNil(t, recalculated)
+	require.Equal(t, card.Title, recalculated.Card.Title)
+	require.NoError(t, db.SaveQualification(ctx, *recalculated, saved, nil))
+
+	// Rows left by the old importer have no listing snapshot.
+	require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageCard, "", false))
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement SET qualification_summary = NULL, next_refresh = now() + INTERVAL '1 hour'
+		WHERE (source, external_id) = ($1, $2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	legacyPending, _, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.True(t, legacyPending.WaitingForImport())
+
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement SET next_refresh = NULL WHERE (source, external_id) = ($1, $2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	legacyRoutine, _, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.False(t, legacyRoutine.WaitingForImport())
 }
 
 func TestQualificationRetainsVerdictDuringAttachmentRecheck(t *testing.T) {
@@ -243,12 +337,34 @@ func TestQualificationRetainsVerdictDuringAttachmentRecheck(t *testing.T) {
 	require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, false))
 	refreshing, admissions, err := db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
-	require.True(t, refreshing.WaitingForImport())
+	require.False(t, refreshing.WaitingForImport())
 	require.Equal(t, ready.Version, refreshing.Version)
 	require.Equal(t, saved, admissions)
 	got, err = db.ClaimQualification(ctx, pipeline)
 	require.NoError(t, err)
-	require.Nil(t, got)
+	require.NotNil(t, got)
+	require.Equal(t, "first-body", got.Documents[0].Object.SHA256)
+
+	file.URL = "https://example.test/spec.txt?X-Amz-Signature=rotated"
+	card.Files[0] = file
+	require.NoError(t, db.updateFiles(ctx, key, card.Files, false))
+	resigned, admissions, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.Equal(t, ready.Version, resigned.Version)
+	require.Equal(t, saved, admissions)
+
+	file.URL = "https://example.test/spec-revised.txt"
+	card.Files[0] = file
+	cardVersion, payload, err = encodeCard(card)
+	require.NoError(t, err)
+	_, err = db.saveCardVersion(ctx, key, card, cardVersion, payload)
+	require.NoError(t, err)
+	require.NoError(t, db.updateFiles(ctx, key, card.Files, true))
+	changedFile, admissions, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.True(t, changedFile.WaitingForImport())
+	require.Empty(t, admissions)
+	require.ErrorIs(t, db.SaveQualification(ctx, *got, saved, nil), storage.ErrStaleQualification)
 
 	storeAttachment("replacement-body")
 	changed, admissions, err := db.ReadQualification(ctx, key, pipeline)
@@ -260,4 +376,35 @@ func TestQualificationRetainsVerdictDuringAttachmentRecheck(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "replacement-body", got.Documents[0].Object.SHA256)
+	require.NoError(t, db.SaveQualification(ctx, *got, saved, nil))
+	require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, false))
+	storeAttachment("replacement-body")
+	unchanged, admissions, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.Equal(t, changed.Version, unchanged.Version)
+	require.Equal(t, saved, admissions)
+	require.NoError(t, db.scheduleQualificationInput(ctx, unchanged))
+	got, err = db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, false))
+	storeAttachment("new-content-with-same-url")
+	changed, admissions, err = db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.Empty(t, admissions)
+	require.NoError(t, db.scheduleQualificationInput(ctx, changed))
+	got, err = db.ClaimQualification(ctx, pipeline)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, "new-content-with-same-url", got.Documents[0].Object.SHA256)
+	require.NoError(t, db.SaveQualification(ctx, *got, saved, nil))
+
+	require.NoError(t, db.updateFiles(ctx, key, nil, true))
+	require.NoError(t, db.updateFiles(ctx, key, card.Files, true))
+	returned, admissions, err := db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.True(t, returned.WaitingForImport())
+	require.Nil(t, returned.Documents[0].Object)
+	require.Empty(t, admissions)
 }

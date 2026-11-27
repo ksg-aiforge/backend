@@ -102,17 +102,8 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 		err := s.connection(ctx).GetContext(ctx, &row, `
 			WITH due AS (
 				SELECT q.source, q.external_id FROM procurement_qualification q
-				JOIN procurement p USING (source, external_id)
 				WHERE q.pipeline_version = $1 AND q.retry_at <= now() AND q.attempts < 3
 				  AND (q.lease_until IS NULL OR q.lease_until <= now())
-				  AND (p.status = 'closed' OR NOT EXISTS (
-				    SELECT 1 FROM procurement_work w
-				    WHERE (w.source,w.external_id)=(q.source,q.external_id) AND w.retry_at IS NOT NULL
-				      AND (w.stage='card' OR (w.stage='attachment' AND EXISTS (
-				        SELECT 1 FROM procurement_file f
-				        WHERE (f.source,f.external_id,f.file_key)=(w.source,w.external_id,w.file_key) AND f.active
-				      )))
-				  ))
 				ORDER BY q.retry_at, q.source, q.external_id LIMIT 1
 			)
 			UPDATE procurement_qualification q SET
@@ -156,7 +147,9 @@ func (s *Storage) SaveQualification(
 		if err != nil {
 			return err
 		}
-		if current.Version != input.Version || permitsExpired(current.Card.Deadline, decisions, time.Now()) {
+		if current.WaitingForImport() || current.Version != input.Version ||
+			permitsExpired(current.Card.Deadline, decisions, time.Now()) {
+
 			return storage.ErrStaleQualification
 		}
 		result, err := s.connection(ctx).ExecContext(ctx, `
@@ -204,6 +197,9 @@ func (s *Storage) ReadQualification(
 		if err != nil {
 			return err
 		}
+		if current.WaitingForImport() {
+			return nil
+		}
 		if current.Card.Status == entities.ProcurementStatusOpen && current.Card.Deadline != nil &&
 			!current.Card.Deadline.After(time.Now()) {
 
@@ -238,12 +234,21 @@ func (s *Storage) qualificationInput(
 		CardVersion     string                     `db:"card_version"`
 		Card            []byte                     `db:"card"`
 		Summary         []byte                     `db:"summary"`
-		CardRefreshing  bool                       `db:"card_refreshing"`
+		CardChanged     bool                       `db:"card_changed"`
 		CardUnavailable bool                       `db:"card_unavailable"`
 	}
 	err := s.connection(ctx).GetContext(ctx, &row, `
 		SELECT p.status, coalesce(v.hash, '') AS card_version, coalesce(v.card, p.summary) AS card,
-			p.summary, w.retry_at IS NOT NULL AS card_refreshing,
+			coalesce(p.qualification_summary->'fingerprint', p.summary) AS summary,
+			CASE WHEN p.qualification_summary IS NOT NULL THEN
+			    ((p.qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (p.summary - 'updatedAt')
+			ELSE (w.retry_at IS NOT NULL OR w.last_error IS NOT NULL) AND (
+				p.next_refresh IS NOT NULL OR coalesce(p.summary->>'status' <> p.status, false)
+				OR coalesce(p.summary->>'title' <> v.card->>'title', false)
+				OR coalesce(p.summary->>'deadline' <> v.card->>'deadline', false)
+				OR coalesce(p.summary->>'initialPrice' <> v.card->>'initialPrice', false)
+				OR coalesce(p.summary->>'smallBusinessesOnly' <> v.card->>'smallBusinessesOnly', false)
+			) END AS card_changed,
 			(w.source IS NOT NULL AND w.retry_at IS NULL AND w.last_error IS NOT NULL) AS card_unavailable
 		FROM procurement p
 		LEFT JOIN procurement_card_version v
@@ -257,7 +262,8 @@ func (s *Storage) qualificationInput(
 	}
 	input := entities.QualificationInput{
 		Key: key, CardVersion: row.CardVersion, PipelineVersion: pipeline,
-		CardRefreshing: row.CardRefreshing, CardUnavailable: row.CardUnavailable,
+		CardChanged:     row.CardChanged,
+		CardUnavailable: row.CardUnavailable && (row.CardVersion == "" || row.CardChanged),
 	}
 	if err = json.Unmarshal(row.Card, &input.Card); err != nil {
 		return input, fmt.Errorf("decoding qualification card: %w", err)
@@ -278,7 +284,7 @@ func (s *Storage) qualificationInput(
 	for i := range stable.Documents {
 		stable.Documents[i].File.URL = unsignedURL(stable.Documents[i].File.URL)
 	}
-	// A changed listing invalidates results immediately. Periodic refresh leases are not evidence changes.
+	// Retain the original listing in the fingerprint so identical confirmed cards keep existing verdicts.
 	payload, err := json.Marshal(struct {
 		Input   entities.QualificationInput `json:"input"`
 		Summary json.RawMessage             `json:"summary"`
@@ -300,16 +306,15 @@ func (s *Storage) qualificationDocuments(
 ) ([]entities.QualificationDocument, error) {
 
 	var rows []struct {
-		File       []byte `db:"file"`
-		Object     []byte `db:"object"`
-		State      string `db:"state"`
-		Refreshing bool   `db:"refreshing"`
+		File   []byte `db:"file"`
+		Object []byte `db:"object"`
+		State  string `db:"state"`
 	}
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
-		SELECT f.file, coalesce(v.object, '{}'::JSONB) AS object, w.retry_at IS NOT NULL AS refreshing,
+		SELECT f.file, coalesce(v.object, '{}'::JSONB) AS object,
 			CASE
-				WHEN w.file_key IS NOT NULL AND w.retry_at IS NULL THEN 'unavailable'
 				WHEN v.hash IS NOT NULL THEN 'ready'
+				WHEN w.file_key IS NOT NULL AND w.retry_at IS NULL THEN 'unavailable'
 				WHEN w.retry_at IS NOT NULL THEN 'pending'
 				ELSE 'missing'
 			END AS state
@@ -325,7 +330,7 @@ func (s *Storage) qualificationDocuments(
 	}
 	byID := make(map[string]entities.QualificationDocument, len(rows))
 	for _, row := range rows {
-		doc := entities.QualificationDocument{State: row.State, Refreshing: row.Refreshing}
+		doc := entities.QualificationDocument{State: row.State}
 		if err = json.Unmarshal(row.File, &doc.File); err != nil {
 			return nil, fmt.Errorf("decoding attachment metadata: %w", err)
 		}
@@ -335,11 +340,11 @@ func (s *Storage) qualificationDocuments(
 				return nil, fmt.Errorf("decoding attachment version: %w", err)
 			}
 		}
-		byID[qualificationFileID(doc.File)] = doc
+		byID[procurementFileID(doc.File)] = doc
 	}
 	docs := make([]entities.QualificationDocument, 0, len(input.Card.Files)+1)
 	for _, file := range input.Card.Files {
-		id := qualificationFileID(file)
+		id := procurementFileID(file)
 		doc, present := byID[id]
 		if !present {
 			doc = entities.QualificationDocument{File: file, State: "missing"}
@@ -353,7 +358,7 @@ func (s *Storage) qualificationDocuments(
 	return docs, nil
 }
 
-func qualificationFileID(file entities.ProcurementFile) string {
+func procurementFileID(file entities.ProcurementFile) string {
 	if file.ID != "" {
 		return file.LotID + "\x00" + file.ID
 	}
