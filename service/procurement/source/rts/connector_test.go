@@ -1,12 +1,15 @@
 package rts
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -137,6 +140,13 @@ func fixturePage(t *testing.T) []byte {
 	return data
 }
 
+// pageAt makes the fixture look like a different page: the aggregator never repeats a card on another page.
+func pageAt(page []byte, skip int) []byte {
+	return bytes.ReplaceAll(
+		page, []byte("l15472751-3-9-1"), []byte("l15472751-3-9-1-skip"+strconv.Itoa(skip)),
+	)
+}
+
 func TestListSearchesSmallProcurementsOpenForSubmissions(t *testing.T) {
 	page := fixturePage(t)
 	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) { _, _ = w.Write(page) })
@@ -176,7 +186,7 @@ func TestListSearchesSmallProcurementsOpenForSubmissions(t *testing.T) {
 
 func TestListPagesBySkipAndStopsAtLastPage(t *testing.T) {
 	page := fixturePage(t) // reports 89 results in total
-	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) { _, _ = w.Write(page) })
+	srv := newSearchServer(t, func(w http.ResponseWriter, skip int) { _, _ = w.Write(pageAt(page, skip)) })
 	connector := srv.connector(t)
 
 	result, err := connector.List(t.Context(), source.ListQuery{Cursor: "3"})
@@ -196,7 +206,7 @@ func TestListPagesBySkipAndStopsAtLastPage(t *testing.T) {
 
 func TestListReusesSessionAndRefreshesRejectedToken(t *testing.T) {
 	page := fixturePage(t)
-	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) { _, _ = w.Write(page) })
+	srv := newSearchServer(t, func(w http.ResponseWriter, skip int) { _, _ = w.Write(pageAt(page, skip)) })
 	connector := srv.connector(t)
 
 	_, err := connector.List(t.Context(), source.ListQuery{})
@@ -330,4 +340,69 @@ func TestParsePositionsSkipsRowsWithoutName(t *testing.T) {
 	require.Contains(t, items[0].Description, "ограничение")
 	require.Equal(t, "Поддержка", items[1].Name)
 	require.Empty(t, items[1].OKPD2)
+}
+
+func TestListEmptyFirstPageIsNotEndOfResults(t *testing.T) {
+	tests := map[string]string{
+		"no_cards":   `<input id="AllCount" name="AllCount" value="89">`,
+		"zero_total": `<input id="AllCount" name="AllCount" value="0">`,
+	}
+	for name, body := range tests {
+		t.Run(name, func(t *testing.T) {
+			srv := newSearchServer(t, func(w http.ResponseWriter, _ int) { _, _ = io.WriteString(w, body) })
+
+			result, err := srv.connector(t).List(t.Context(), source.ListQuery{})
+			require.ErrorContains(t, err, "first page")
+			require.False(t, result.End)
+			require.Empty(t, result.NextCursor)
+			require.Empty(t, result.Observations)
+		})
+	}
+}
+
+func TestListDropsSessionAfterUnexpectedResponse(t *testing.T) {
+	page := fixturePage(t)
+	var calls atomic.Int32
+	srv := newSearchServer(t, func(w http.ResponseWriter, skip int) {
+		if calls.Add(1) == 1 {
+			_, _ = io.WriteString(w, "<html>captcha</html>")
+			return
+		}
+		_, _ = w.Write(pageAt(page, skip))
+	})
+	connector := srv.connector(t)
+
+	_, err := connector.List(t.Context(), source.ListQuery{})
+	require.Error(t, err)
+	result, err := connector.List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	require.NotEmpty(t, result.Observations)
+	require.Equal(t, int32(2), srv.homeHits.Load(), "the session is read again after an unexpected response")
+}
+
+func TestListRejectsRepeatedPage(t *testing.T) {
+	page := fixturePage(t)
+	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) { _, _ = w.Write(page) })
+	connector := srv.connector(t)
+
+	_, err := connector.List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	result, err := connector.List(t.Context(), source.ListQuery{Cursor: "2"})
+	require.ErrorContains(t, err, "same first card")
+	require.False(t, result.End)
+	require.Empty(t, result.NextCursor)
+	require.Empty(t, result.Observations)
+}
+
+func TestListLogsSkippedCards(t *testing.T) {
+	page := fixturePage(t)
+	var logs bytes.Buffer
+	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) { _, _ = w.Write(page) })
+	connector := srv.connector(t)
+	connector.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	_, err := connector.List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	require.Contains(t, logs.String(), "skipped=3")
+	require.Contains(t, logs.String(), "cards=10")
 }

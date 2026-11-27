@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -30,18 +31,28 @@ const (
 	notificationStatusOpen = 1
 	openOriginalStatus     = "Прием заявок"
 	xsrfCookie             = "XSRF-TOKEN"
+
+	// The case is small procurements (ZMO) only. Federal-law 44 and 223 procurements and commercial ones (COM)
+	// are other scopes with their own flows and are left out of this source on purpose.
+	searchZMO    = true
+	searchLaw44  = false
+	searchLaw223 = false
+	searchCOM    = false
 )
 
 type Connector struct {
 	client   *http.Client
 	endpoint *url.URL
+	logger   *slog.Logger
 
 	mu   sync.Mutex
 	xsrf *xsrfSession
+	// previous is the last page read, to notice a service that ignores skip.
+	previous listPosition
 }
 
 func New(client *http.Client, endpoint *url.URL) *Connector {
-	return &Connector{client: client, endpoint: endpoint}
+	return &Connector{client: client, endpoint: endpoint, logger: slog.Default()}
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
@@ -73,18 +84,27 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	}
 	root, err := source.ParseHTML(raw.Data)
 	if err != nil {
+		c.resetSession()
 		return result, err
 	}
 
 	seen := make(map[string]bool)
-	cards := 0
+	cards, skipped := 0, 0
+	firstCard := ""
 	for node := range source.Elements(root, "div") {
 		if !source.HasClass(node, cardClass) {
 			continue
 		}
 		cards++
 		record := c.summary(node)
-		if record.Key.ExternalID == "" || seen[record.Key.ExternalID] {
+		if cards == 1 {
+			firstCard = record.CardURL
+		}
+		if record.Key.ExternalID == "" {
+			skipped++
+			continue
+		}
+		if seen[record.Key.ExternalID] {
 			continue
 		}
 		seen[record.Key.ExternalID] = true
@@ -94,9 +114,19 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		result.Observations = append(result.Observations, record)
 	}
 	last, err := endOfResults(root, page, cards)
+	if err == nil {
+		err = c.checkProgress(page, firstCard)
+	}
 	if err != nil {
+		// The response is not what the search returns for a valid session: ask for a new one next time.
+		c.resetSession()
 		result.Observations = nil
 		return result, err
+	}
+	if skipped > 0 {
+		c.logger.InfoContext(
+			ctx, "RTS list cards without a market-lk link skipped", "page", page, "skipped", skipped, "cards", cards,
+		)
 	}
 
 	result.SetPageBoundary(page, last)
@@ -139,6 +169,30 @@ func (c *Connector) search(ctx context.Context, skip int) (source.RawResponse, e
 
 		return raw, err
 	}
+}
+
+// checkProgress detects a service that ignores skip: two consecutive pages must not start with the same card.
+func (c *Connector) checkProgress(page int, firstCard string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if firstCard != "" && c.previous.page == page-1 && c.previous.firstCard == firstCard {
+		c.previous = listPosition{}
+		return fmt.Errorf("RTS aggregator returned the same first card for pages %d and %d", page-1, page)
+	}
+	c.previous = listPosition{page: page, firstCard: firstCard}
+
+	return nil
+}
+
+func (c *Connector) resetSession() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.xsrf = nil
+}
+
+type listPosition struct {
+	page      int
+	firstCard string
 }
 
 type xsrfSession struct {
@@ -185,11 +239,11 @@ func searchBody(skip int) map[string]any {
 		"filter": map[string]any{
 			"contractStatuses":     empty,
 			"notificationStatuses": []int{notificationStatusOpen},
-			"isSearch223":          false,
-			"isSearch44":           false,
+			"isSearch223":          searchLaw223,
+			"isSearch44":           searchLaw44,
 			"isSearch615":          false,
-			"isSearchCOM":          false,
-			"isSearchZMO":          true,
+			"isSearchCOM":          searchCOM,
+			"isSearchZMO":          searchZMO,
 			"isSearchSP":           false,
 			"isSearchRFP":          false,
 			"customerIds":          empty,
@@ -237,6 +291,10 @@ func endOfResults(root *html.Node, page, cards int) (bool, error) {
 	}
 	if !found {
 		return false, errors.New("RTS aggregator result count is missing")
+	}
+	if page == 1 && (total == 0 || cards == 0) {
+		// An empty first page is more likely a captcha or a rejected session than an empty search.
+		return false, errors.New("RTS aggregator returned no cards for the first page")
 	}
 	last := page*pageSize >= total
 	expected := min(pageSize, max(0, total-(page-1)*pageSize))
