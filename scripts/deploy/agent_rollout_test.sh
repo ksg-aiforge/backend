@@ -19,8 +19,19 @@ printf '%s\n' "$*" >>"$AGENT_ROLLOUT_TEST_FIXTURE/calls"
 shift 2
 case "$1 $2" in
   'get configmap')
-    [[ ${CUTOVER_PENDING:-false} == true ]] || exit 0
-    jq -n --arg state "${CUTOVER_STATE:-pending}" '{metadata:{name:"ai-forge-agent-status-writer-cutover"},data:{state:$state}}'
+    case $3 in
+      ai-forge-agent-status-writer-cutover)
+        [[ ${CUTOVER_PENDING:-false} == true ]] || exit 0
+        jq -n --arg state "${CUTOVER_STATE:-pending}" --arg name "$3" \
+          '{metadata:{name:$name},data:{state:$state}}'
+        ;;
+      ai-forge-agent-tender-state-000012)
+        [[ ${TENDER_STATE_COMPLETE:-true} == true ]] || exit 0
+        jq -n --arg state "${TENDER_STATE_STATE:-complete}" --arg name "$3" \
+          '{metadata:{name:$name},data:{state:$state}}'
+        ;;
+      *) exit 1;;
+    esac
     ;;
   'get deployment')
     [[ ${DEPLOYMENT_PRESENT:-true} == true ]] || exit 0
@@ -69,8 +80,17 @@ case "$1 $2" in
     printf 'deployment.apps/ai-forge-agent patched\n'
     ;;
   'create configmap')
-    [[ $3 == ai-forge-agent-status-writer-cutover && $4 == --from-literal=state=pending ]]
-    printf 'configmap/ai-forge-agent-status-writer-cutover created\n'
+    case $3 in
+      ai-forge-agent-status-writer-cutover)
+        [[ $4 == --from-literal=state=pending ]]
+        ;;
+      ai-forge-agent-tender-state-000012)
+        [[ $4 == --from-literal=state=complete ]]
+        [[ ${TENDER_STATE_CREATE_READY:-true} == true ]]
+        ;;
+      *) exit 1;;
+    esac
+    printf 'configmap/%s created\n' "$3"
     ;;
   'delete configmap')
     [[ $3 == ai-forge-agent-status-writer-cutover ]]
@@ -112,6 +132,20 @@ if grep -Fq 'pod/migration-hook' "$fixture/calls"; then exit 1; fi
 reset_calls
 [[ $(CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready ]]
 if grep -Fq ' patch deployment ' "$fixture/calls"; then exit 1; fi
+
+# Migration 000012 requires one backfill even when the event-writer cutover completed long ago.
+reset_calls
+[[ $(TENDER_STATE_COMPLETE=false CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready-reconcile ]]
+grep -Fqx -- '--namespace ai-forge get configmap ai-forge-agent-tender-state-000012 --ignore-not-found -o json' "$fixture/calls"
+if grep -Eq ' (create configmap|patch deployment) ' "$fixture/calls"; then exit 1; fi
+
+# The tiny complete marker makes normal releases skip the full backfill.
+reset_calls
+[[ $(TENDER_STATE_COMPLETE=true CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready ]]
+if grep -Fq 'create configmap ai-forge-agent-tender-state-000012' "$fixture/calls"; then exit 1; fi
+
+reset_calls
+if TENDER_STATE_COMPLETE=true TENDER_STATE_STATE=broken prepare; then exit 1; fi
 
 reset_calls
 [[ $(DEPLOYMENT_PRESENT=false prepare) == restore ]]
@@ -155,6 +189,33 @@ CUTOVER_PENDING=true reconcile
 exec_line=$(grep -Fn 'exec pod/current-writer -c ai-forge-agent -- ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml' "$fixture/calls" | cut -d: -f1)
 delete_line=$(grep -Fn 'delete configmap ai-forge-agent-status-writer-cutover' "$fixture/calls" | cut -d: -f1)
 (( exec_line < delete_line ))
+
+# When both cutovers are pending the expensive command runs once and completes both markers.
+reset_calls
+CUTOVER_PENDING=true TENDER_STATE_COMPLETE=false reconcile
+[[ $(grep -Fc 'exec pod/current-writer' "$fixture/calls") == 1 ]]
+state_exec_line=$(grep -Fn 'exec pod/current-writer' "$fixture/calls" | cut -d: -f1)
+state_complete_line=$(grep -Fn 'create configmap ai-forge-agent-tender-state-000012 --from-literal=state=complete' "$fixture/calls" | cut -d: -f1)
+writer_delete_line=$(grep -Fn 'delete configmap ai-forge-agent-status-writer-cutover' "$fixture/calls" | cut -d: -f1)
+(( state_exec_line < state_complete_line && state_exec_line < writer_delete_line ))
+
+# A standalone 000012 transition needs no legacy marker or writer drain.
+reset_calls
+CUTOVER_PENDING=false TENDER_STATE_COMPLETE=false reconcile
+grep -Fq 'exec pod/current-writer' "$fixture/calls"
+grep -Fq 'create configmap ai-forge-agent-tender-state-000012 --from-literal=state=complete' "$fixture/calls"
+if grep -Fq 'delete configmap ai-forge-agent-status-writer-cutover' "$fixture/calls"; then exit 1; fi
+
+reset_calls
+if CUTOVER_PENDING=false TENDER_STATE_COMPLETE=false TENDER_STATE_CREATE_READY=false reconcile; then exit 1; fi
+grep -Fq 'exec pod/current-writer' "$fixture/calls"
+
+reset_calls
+if CUTOVER_PENDING=false TENDER_STATE_COMPLETE=false RECONCILE_READY=false reconcile; then exit 1; fi
+if grep -Fq 'create configmap ai-forge-agent-tender-state-000012' "$fixture/calls"; then exit 1; fi
+
+reset_calls
+if CUTOVER_PENDING=false TENDER_STATE_COMPLETE=true reconcile; then exit 1; fi
 
 reset_calls
 if CUTOVER_PENDING=true RECONCILE_READY=false reconcile; then exit 1; fi
