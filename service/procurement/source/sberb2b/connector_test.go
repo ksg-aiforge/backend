@@ -164,3 +164,35 @@ func TestSberOmitsEmptyCategories(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, card.Record.Properties, "categories")
 }
+
+func TestSberToleratesUnusualCategories(t *testing.T) {
+	cases := map[string]string{
+		`[{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot; B &quot;}]`: "A; B",
+		`[&quot;A&quot;,{&quot;name&quot;:&quot;B&quot;},7,null,{&quot;name&quot;:5}]`:                           "A; B",
+		`{&quot;name&quot;:&quot;A&quot;}`: "",
+		`&quot;A&quot;`:                    "",
+		`null`:                             "",
+	}
+	for categories, want := range cases {
+		handler := http.NewServeMux()
+		handler.HandleFunc("GET /needs/9", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`<need-for-public-page :need="{&quot;number&quot;:9,&quot;name&quot;:&quot;T&quot;,` +
+				`&quot;categories&quot;:` + categories + `,&quot;need_condition&quot;:{}}"></need-for-public-page>`))
+		})
+		server := httptest.NewServer(handler)
+		endpoint, err := url.Parse(server.URL)
+		require.NoError(t, err)
+
+		card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+			Key: entities.ProcurementKey{Source: ID, ExternalID: "9"},
+		})
+		server.Close()
+		require.NoError(t, err, categories)
+		require.Equal(t, "T", card.Record.Title)
+		if want == "" {
+			require.NotContains(t, card.Record.Properties, "categories", categories)
+		} else {
+			require.Equal(t, want, card.Record.Properties["categories"], categories)
+		}
+	}
+}
