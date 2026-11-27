@@ -16,4 +16,3 @@ ALTER TABLE procurement_list_unit
     DROP COLUMN list_published_unix_nano,
     DROP COLUMN list_lot_number,
     DROP COLUMN list_settings_fingerprint;
-

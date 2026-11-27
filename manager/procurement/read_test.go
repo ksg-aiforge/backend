@@ -13,12 +13,14 @@ import (
 )
 
 type tenderReadStore struct {
-	procedures []entities.ProcurementReadProcedure
-	sources    []entities.ProcurementSourceReadState
-	matches    map[entities.MatchKey][]entities.MatchState
-	generation string
-	page       *entities.TenderListPage
-	request    entities.TenderListPageRequest
+	procedures   []entities.ProcurementReadProcedure
+	sources      []entities.ProcurementSourceReadState
+	matches      map[entities.MatchKey][]entities.MatchState
+	generation   string
+	page         *entities.TenderListPage
+	request      entities.TenderListPageRequest
+	listSettings *entities.ProcurementFixtureSettings
+	listScope    string
 }
 
 func (s *tenderReadStore) RunInReadTx(ctx context.Context, fn func(context.Context) error) error {
@@ -73,6 +75,36 @@ func (s *tenderReadStore) ReadTenderListPage(
 		}
 	}
 	return result, nil
+}
+
+func (s *tenderReadStore) ReadTenderListSettings(
+	context.Context,
+) (entities.ProcurementFixtureSettings, string, error) {
+
+	version := "qualification-v1"
+	if s.listSettings != nil {
+		return *s.listSettings, s.listScope, nil
+	}
+	if len(s.procedures) > 0 && s.procedures[0].QualificationVersion != "" {
+		version = s.procedures[0].QualificationVersion
+	}
+	return entities.ProcurementFixtureSettings{QualificationVersion: version}, "", nil
+}
+
+func TestTenderReadManagerUsesPublishedQualificationVersionForHydration(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	procedure := readProcedure("stale-list", now.Add(4*time.Hour), admission("", entities.QualificationAdmitted))
+	procedure.QualificationVersion = "stale-version"
+	current := entities.ProcurementFixtureSettings{QualificationVersion: "current-version"}
+	store := &tenderReadStore{
+		procedures: []entities.ProcurementReadProcedure{procedure},
+		page:       tenderReadPage(procedure.Key, ""), listSettings: &current,
+	}
+	manager := NewTenderReadManager(store, entities.ProcurementFixtureSettings{QualificationVersion: "configured-version"})
+	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Len(t, result.Items, 1)
+	require.Equal(t, "processing", result.Items[0].Status)
 }
 
 func (s *tenderReadStore) ReadTenderListPageProcedures(

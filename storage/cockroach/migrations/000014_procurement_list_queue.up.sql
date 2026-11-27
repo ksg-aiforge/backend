@@ -56,4 +56,3 @@ CREATE INDEX procurement_list_default_queue_idx
 
 CREATE INVERTED INDEX procurement_list_vendor_product_idx
     ON procurement_list_unit (vendor_product_ids);
-

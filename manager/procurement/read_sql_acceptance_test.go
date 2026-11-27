@@ -215,6 +215,35 @@ func TestTenderListSQLMigrationKeepsLegacyProjectionQueryValid(t *testing.T) {
 	require.Zero(t, count)
 }
 
+func TestTenderListSQLPublishesChangedSettingsAtomically(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	store := storecockroach.New(slog.Default(), db)
+	changed := tenderListSQLSettings()
+	changed.QualificationVersion = "qualification-v2"
+
+	needed, err := store.PrepareTenderListProjection(t.Context(), changed, false)
+	require.NoError(t, err)
+	require.False(t, needed, "an existing projection must switch in one transaction")
+
+	manager := NewTenderReadManager(store, tenderListSQLSettings())
+	result, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{Page: 1, PageSize: 50})
+	require.NoError(t, err)
+	require.NotEmpty(t, result.Items)
+	for _, item := range result.Items {
+		require.Equal(t, "processing", item.Status)
+	}
+	var row struct {
+		Version  string `db:"qualification_version"`
+		Prepared bool   `db:"prepared"`
+	}
+	require.NoError(t, db.GetContext(t.Context(), &row, `
+		SELECT qualification_version,prepared FROM procurement_list_projection WHERE singleton
+	`))
+	require.Equal(t, changed.QualificationVersion, row.Version)
+	require.True(t, row.Prepared)
+}
+
 func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) {
 	db := tenderListSQLDatabase(t)
 	seedTenderListSQLFixtures(t, db)
