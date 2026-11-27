@@ -194,9 +194,13 @@ func (s *Storage) ReconcileLegacyTenderAnalysis(
 	err := s.RunInTx(ctx, func(ctx context.Context) error {
 		processed = 0
 		remaining = false
-		var keys []qualificationKey
+		var keys []struct {
+			qualificationKey
+
+			AnalysisPending *bool `db:"analysis_pending"`
+		}
 		if err := s.connection(ctx).SelectContext(ctx, &keys, `
-			SELECT source, external_id FROM procurement
+			SELECT source, external_id, analysis_pending FROM procurement
 			WHERE status IN ('open', 'unknown') AND (
 				analysis_pending IS NULL OR
 				(coalesce(card_hash, '') <> '' AND qualification_summary->'read' IS NULL)
@@ -215,12 +219,14 @@ func (s *Storage) ReconcileLegacyTenderAnalysis(
 					return err
 				}
 			}
-			current, err := s.qualificationResultCurrent(ctx, input)
-			if err != nil {
-				return err
-			}
-			if err = s.setTenderAnalysisPending(ctx, input.Key, !current); err != nil {
-				return err
+			if key.AnalysisPending == nil {
+				current, currentErr := s.qualificationResultCurrent(ctx, input)
+				if currentErr != nil {
+					return currentErr
+				}
+				if err = s.setTenderAnalysisPending(ctx, input.Key, !current); err != nil {
+					return err
+				}
 			}
 			processed++
 		}
