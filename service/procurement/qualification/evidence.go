@@ -30,21 +30,25 @@ type EvidenceFragment struct {
 	Text    string `json:"text"`
 	FileID  string `json:"-"`
 
-	ambiguousLot  bool
-	startsMidLine bool
-	endsMidLine   bool
+	procedureSubject bool
+	document         bool
+	ambiguousLot     bool
+	startsMidLine    bool
+	endsMidLine      bool
 }
 
 type EvidenceSet struct {
 	Fragments []EvidenceFragment `json:"fragments"`
 	Complete  bool               `json:"complete"`
+
+	incompleteDocumentLots []string
 }
 
 func BuildEvidence(input entities.QualificationInput, texts []DocumentText) EvidenceSet {
 	builder := evidenceBuilder{
 		result: EvidenceSet{Complete: input.CardVersion != "" && !input.Card.Partial && !input.CardUnavailable},
 	}
-	builder.add(cardTitleSource, input.CardVersion, "", input.Card.Title)
+	builder.addSubjectTitles(input.Card, input.CardVersion)
 	builder.add("card.kind", input.CardVersion, "", input.Card.Kind)
 	names := make([]string, 0, len(input.Card.Properties))
 	for key := range input.Card.Properties {
@@ -62,26 +66,46 @@ func BuildEvidence(input entities.QualificationInput, texts []DocumentText) Evid
 			builder.add("card.lots.items", input.CardVersion, lot.ID, item.Name+"\n"+item.Description)
 		}
 	}
-	for _, doc := range texts {
-		if doc.File.Object == nil || doc.Limited || strings.TrimSpace(doc.Text) == "" {
-			builder.result.Complete = false
-		}
-		if doc.File.Object != nil {
-			from := len(builder.result.Fragments)
-			builder.add(doc.File.File.Name, doc.File.Object.SHA256, doc.File.File.LotID, doc.Text)
-			for i := from; i < len(builder.result.Fragments); i++ {
-				builder.result.Fragments[i].FileID = doc.File.File.ID
-			}
-		}
-	}
-	if len(texts) != len(input.Documents) {
-		builder.result.Complete = false
-	}
+	builder.addDocuments(input.Documents, texts)
 	return builder.result
 }
 
 type evidenceBuilder struct {
 	result EvidenceSet
+}
+
+func (b *evidenceBuilder) addSubjectTitles(card entities.ProcurementCard, version string) {
+	b.add(cardTitleSource, version, "", card.Title)
+	if title, source := cardSubject(card); source == roseltorgProcedureSubjectSource {
+		from := len(b.result.Fragments)
+		b.add(source, version, card.Lots[0].ID, title)
+		for i := from; i < len(b.result.Fragments); i++ {
+			b.result.Fragments[i].procedureSubject = true
+		}
+	}
+}
+
+func (b *evidenceBuilder) addDocuments(documents []entities.QualificationDocument, texts []DocumentText) {
+	for _, doc := range texts {
+		if doc.File.Object == nil || doc.Limited || strings.TrimSpace(doc.Text) == "" {
+			b.result.Complete = false
+			b.result.incompleteDocumentLots = append(b.result.incompleteDocumentLots, doc.File.File.LotID)
+		}
+		if doc.File.Object != nil {
+			from := len(b.result.Fragments)
+			b.add(doc.File.File.Name, doc.File.Object.SHA256, doc.File.File.LotID, doc.Text)
+			for i := from; i < len(b.result.Fragments); i++ {
+				b.result.Fragments[i].FileID = doc.File.File.ID
+				b.result.Fragments[i].document = true
+			}
+		}
+	}
+	if len(texts) != len(documents) {
+		b.result.Complete = false
+		for _, doc := range documents {
+			b.result.incompleteDocumentLots = append(b.result.incompleteDocumentLots, doc.File.LotID)
+		}
+	}
 }
 
 func (b *evidenceBuilder) add(source, version, lot, text string) {

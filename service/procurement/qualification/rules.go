@@ -56,9 +56,13 @@ func CheckCard(card entities.ProcurementCard, at time.Time) entities.Qualificati
 }
 
 func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, bool) {
+	title, field := cardSubject(card)
 	var software, other, uncertain, clues bool
 	for _, lot := range card.Lots {
 		for _, item := range lot.Items {
+			if isDuplicateLocationItem(item, card.Title, field) {
+				continue
+			}
 			clues = clues || hasSoftwareClues(item.Name) || hasSoftwareClues(item.Description)
 			switch {
 			case strings.HasPrefix(item.OKPD2, "58.29.") || softwareSubject(item.Name):
@@ -70,7 +74,6 @@ func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, b
 			}
 		}
 	}
-	title, field := cardSubject(card)
 	if other && (software || clues || hasSoftwareClues(title)) {
 		return check(entities.QualificationSoftware, entities.QualificationUnknown,
 			"В составе закупки есть позиции ПО и другие товары. Состав требует проверки.", "", ""), true
@@ -86,10 +89,10 @@ func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, b
 		return check(entities.QualificationSoftware, entities.QualificationNo,
 			"Позиции закупки относятся к товарам вне категории ПО.", "card.lots.items", ""), false
 	case !software && !clues && nonSoftwareSubject(title):
-		return check(entities.QualificationSoftware, entities.QualificationNo,
+		return subjectCheckFromTitle(card, entities.QualificationNo,
 			"В названии указан предмет закупки вне категории ПО.", field, title), false
 	case !other && !uncertain && softwareSubject(title):
-		return check(entities.QualificationSoftware, entities.QualificationYes,
+		return subjectCheckFromTitle(card, entities.QualificationYes,
 			"В названии прямо указана закупка ПО или права его использования.", field, title), false
 	default:
 		return check(entities.QualificationSoftware, entities.QualificationUnknown,
@@ -97,25 +100,11 @@ func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, b
 	}
 }
 
-var procedureSubject = regexp.MustCompile(
-	`(?i)наименование процедуры (.+?)(?: описание процедуры | торговая секция |$)`,
-)
-
 var genericLotTitle = regexp.MustCompile(`^(?:лот(?: [№#]?\s*[0-9]+)?|г[.] [^,]+|[^,]+ д[.]\s*[0-9].*)$`)
 
 func placeholderSubject(title string) bool {
 	title = normalized(title)
 	return title == "" || genericLotTitle.MatchString(title)
-}
-
-func cardSubject(card entities.ProcurementCard) (string, string) {
-	if card.Key.Source == "roseltorg" && placeholderSubject(card.Title) {
-		info, _ := property(card.Properties, "информация о процедуре")
-		if match := procedureSubject.FindStringSubmatch(info); len(match) == 2 {
-			return match[1], "card.Информация о процедуре"
-		}
-	}
-	return card.Title, cardTitleSource
 }
 
 func softwareSubject(value string) bool {
@@ -145,6 +134,7 @@ var outsideSoftware = regexp.MustCompile(
 		`манжета|подножка|автовышка|подшипник|рулетк|ленты [0-9]|` +
 		`лекарственн|медицинских издели|изделий медицинского назначения|термометр|` +
 		`перевозок грузов|доставк[аеи] автомобилей|силовых верхних приводов|` +
+		`ремонт[ау]? (?:и сервис[ау]? )?разливного оборудования|` +
 		`пенного пожаротушения|систем пожарной сигнализации|вакуумной очистки|защиты глаз|холодильного оборудования|` +
 		`охране объектов недвижимости|утилизации выведенных из эксплуатации|светодиодного неона|` +
 		`строительных материалов|проектно-сметной документации|проектной документации объекта|` +
@@ -164,11 +154,13 @@ func hasSoftwareClues(value string) bool {
 		softwareRightsSubject.MatchString(text) || softwareProductMention.MatchString(text)
 }
 
+const genericNameLabel = "наименование"
+
 func labeledSubject(line string) (string, string) {
 	label, subject, _ := strings.Cut(line, ":")
 	label = strings.TrimSpace(label)
 	switch label {
-	case "предмет закупки", "наименование закупки", "наименование":
+	case "предмет закупки", "наименование закупки", genericNameLabel:
 		return strings.TrimSpace(subject), label
 	default:
 		return "", ""
