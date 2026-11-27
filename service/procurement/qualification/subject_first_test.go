@@ -331,3 +331,12 @@ func TestSubjectFirstDoesNotChangePipelineVersion(t *testing.T) {
 	require.Equal(t, before, proxy.Version())
 	require.NotContains(t, subjectPrompt, "rules-v8")
 }
+
+func TestMarkSubjectFirstOnlyFlagsSoftwareSubject(t *testing.T) {
+	in := []ModelFinding{{Code: entities.QualificationSoftware}, {Code: entities.QualificationSMB}}
+	out := MarkSubjectFirst(in)
+	require.True(t, out[0].subjectFirst)
+	require.False(t, out[1].subjectFirst)
+	require.False(t, in[0].subjectFirst, "input is not modified")
+	require.Empty(t, MarkSubjectFirst(nil))
+}

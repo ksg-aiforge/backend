@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -373,5 +375,190 @@ func TestQualificationChecksLotDocumentAgainstRoseltorgProcedureSubject(t *testi
 				require.Equal(t, "spec", check.Evidence[1].FileID)
 			}
 		})
+	}
+}
+
+type subjectClassifierFunc func(
+	context.Context, qualification.ModelRequest,
+) ([]qualification.ModelFinding, qualification.ModelUsage, error)
+
+func (f subjectClassifierFunc) Classify(
+	ctx context.Context, req qualification.ModelRequest,
+) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+	return f(ctx, req)
+}
+
+func subjectFirstInput(source, id string) entities.QualificationInput {
+	return entities.QualificationInput{
+		Key:         entities.ProcurementKey{Source: source, ExternalID: id},
+		CardVersion: "card-v1",
+		Card: entities.ProcurementCard{
+			ProcurementSummary: entities.ProcurementSummary{
+				Title: "Оказание услуг", Status: entities.ProcurementStatusOpen,
+			},
+			Lots: []entities.ProcurementLot{{ID: "1", Items: []entities.ProcurementItem{
+				{Name: "Сопровождение комплекса «Альфа-Учёт»"},
+			}}},
+		},
+	}
+}
+
+type subjectFirstCalls struct{ model, subject []string }
+
+func subjectFirstManager(
+	calls *subjectFirstCalls, answer func(qualification.ModelRequest) ([]qualification.ModelFinding, error),
+) *QualificationManager {
+
+	model := qualificationModelFunc(func(
+		_ context.Context, req qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		calls.model = append(calls.model, req.Criteria[0])
+		return nil, qualification.ModelUsage{}, nil
+	})
+	subject := subjectClassifierFunc(func(
+		_ context.Context, req qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		calls.subject = append(calls.subject, req.Criteria[0])
+		findings, err := answer(req)
+		return findings, qualification.ModelUsage{}, err
+	})
+	return NewQualificationManager(
+		nil, nil, model, "test", slog.New(slog.DiscardHandler), WithSubjectFirst(subject, 100),
+	)
+}
+
+func subjectFinding(
+	req qualification.ModelRequest, verdict entities.QualificationVerdict, quote string,
+) []qualification.ModelFinding {
+
+	return []qualification.ModelFinding{{
+		Code: entities.QualificationSoftware, Verdict: verdict, LotID: req.LotID, Reason: "тест",
+		Evidence: []qualification.ModelCitation{{ID: "e2", Quote: quote}},
+	}}
+}
+
+func TestSubjectFirstDisabledKeepsPreviousPath(t *testing.T) {
+	input := subjectFirstInput("tektorg", "1")
+	var baseline subjectFirstCalls
+	base := NewQualificationManager(nil, nil, qualificationModelFunc(func(
+		_ context.Context, req qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		baseline.model = append(baseline.model, req.Criteria[0])
+		return nil, qualification.ModelUsage{}, nil
+	}), "test", slog.New(slog.DiscardHandler))
+	want, wantRetry := base.qualifyUnit(t.Context(), input, nil)
+
+	for name, option := range map[string]QualificationOption{
+		"percent zero":   WithSubjectFirst(subjectClassifierFunc(nil), 0),
+		"nil classifier": WithSubjectFirst(nil, 100),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls subjectFirstCalls
+			model := qualificationModelFunc(func(
+				_ context.Context, req qualification.ModelRequest,
+			) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+				calls.model = append(calls.model, req.Criteria[0])
+				return nil, qualification.ModelUsage{}, nil
+			})
+			m := NewQualificationManager(nil, nil, model, "test", slog.New(slog.DiscardHandler), option)
+			got, retry := m.qualifyUnit(t.Context(), input, nil)
+			require.Equal(t, want, got)
+			require.Equal(t, wantRetry, retry)
+			require.Equal(t, baseline.model, calls.model)
+			require.Contains(t, calls.model, entities.QualificationSoftware)
+			require.Equal(t, "test", m.version)
+		})
+	}
+}
+
+func TestSubjectFirstCanaryUsesSubjectPathForSoftwareOnly(t *testing.T) {
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return subjectFinding(req, entities.QualificationYes, "Сопровождение комплекса «Альфа-Учёт»"), nil
+	})
+	got, retry := m.qualifyUnit(t.Context(), subjectFirstInput("tektorg", "1"), nil)
+	require.False(t, retry)
+	require.Equal(t, []string{entities.QualificationSoftware}, calls.subject)
+	require.NotContains(t, calls.model, entities.QualificationSoftware)
+	require.Len(t, calls.model, 3)
+	require.Equal(t, entities.QualificationYes, got.Conditions[0].Verdict)
+	require.Contains(t, got.Conditions[0].Note, "Модель определила предмет как ПО")
+}
+
+func TestSubjectFirstNoNeedsVerbatimQuote(t *testing.T) {
+	input := subjectFirstInput("tektorg", "2")
+	input.Card.Lots[0].Items[0].Name = "Кровельные работы на здании"
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return subjectFinding(req, entities.QualificationNo, "Кровельные работы на здании"), nil
+	})
+	got, _ := m.qualifyUnit(t.Context(), input, nil)
+	require.Equal(t, entities.QualificationExcluded, got.State)
+	require.Equal(t, entities.QualificationNo, got.Conditions[0].Verdict)
+	require.Empty(t, calls.model, "other criteria are skipped after a confirmed refusal")
+
+	calls = subjectFirstCalls{}
+	m = subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return subjectFinding(req, entities.QualificationNo, "Поставка канцелярских товаров"), nil
+	})
+	got, retry := m.qualifyUnit(t.Context(), input, nil)
+	require.False(t, retry)
+	require.NotEqual(t, entities.QualificationExcluded, got.State)
+	require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
+	require.Equal(t, entities.QualificationUnverifiedFinding, got.Conditions[0].ReasonCode)
+}
+
+func TestSubjectFirstErrorIsModelErrorWithRetry(t *testing.T) {
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return nil, errors.New("subject classifier failure")
+	})
+	got, retry := m.qualifyUnit(t.Context(), subjectFirstInput("tektorg", "3"), nil)
+	require.True(t, retry)
+	require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
+	require.Equal(t, entities.QualificationModelError, got.Conditions[0].ReasonCode)
+	require.Len(t, calls.model, 3, "other criteria are still checked")
+}
+
+func TestSubjectFirstCanaryIsSelectedByKeyHash(t *testing.T) {
+	var inside, outside entities.ProcurementKey
+	for i := range 100 {
+		key := entities.ProcurementKey{Source: "tektorg", ExternalID: strconv.Itoa(i)}
+		if qualification.InCanary(key, 50) && inside.Source == "" {
+			inside = key
+		}
+		if !qualification.InCanary(key, 50) && outside.Source == "" {
+			outside = key
+		}
+	}
+	require.NotEmpty(t, inside.Source)
+	require.NotEmpty(t, outside.Source)
+	for key, wantSubject := range map[entities.ProcurementKey]bool{inside: true, outside: false} {
+		var calls subjectFirstCalls
+		subject := subjectClassifierFunc(func(
+			_ context.Context, req qualification.ModelRequest,
+		) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+			calls.subject = append(calls.subject, req.Criteria[0])
+			return nil, qualification.ModelUsage{}, nil
+		})
+		model := qualificationModelFunc(func(
+			_ context.Context, req qualification.ModelRequest,
+		) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+			calls.model = append(calls.model, req.Criteria[0])
+			return nil, qualification.ModelUsage{}, nil
+		})
+		m := NewQualificationManager(
+			nil, nil, model, "test", slog.New(slog.DiscardHandler), WithSubjectFirst(subject, 50),
+		)
+		m.qualifyUnit(t.Context(), subjectFirstInput(key.Source, key.ExternalID), nil)
+		require.Equal(t, wantSubject, len(calls.subject) == 1, key)
+		require.Equal(t, !wantSubject, slices.Contains(calls.model, entities.QualificationSoftware), key)
 	}
 }

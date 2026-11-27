@@ -216,6 +216,18 @@ func subjectFinding(content, lotID string, fragments []EvidenceFragment) (ModelF
 	return finding, nil
 }
 
+// MarkSubjectFirst flags software_subject findings that came from the subject-first path so
+// that their citation is checked as a verbatim substring of the lot text. The manager applies
+// it to everything the subject classifier returns; other criteria are left untouched.
+func MarkSubjectFirst(findings []ModelFinding) []ModelFinding {
+	marked := make([]ModelFinding, len(findings))
+	copy(marked, findings)
+	for i := range marked {
+		marked[i].subjectFirst = marked[i].Code == entities.QualificationSoftware
+	}
+	return marked
+}
+
 func quoteFragmentID(quote string, fragments []EvidenceFragment) string {
 	quote = canonicalCitation(quote)
 	if quote == "" {

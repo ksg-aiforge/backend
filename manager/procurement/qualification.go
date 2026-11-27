@@ -22,20 +22,49 @@ type QualificationModel interface {
 	Assess(context.Context, qualification.ModelRequest) ([]qualification.ModelFinding, qualification.ModelUsage, error)
 }
 
+// SubjectClassifier decides the software_subject criterion from the short lot text.
+// It has the same contract as QualificationModel.Assess.
+type SubjectClassifier interface {
+	Classify(
+		context.Context, qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error)
+}
+
 type QualificationManager struct {
 	store     storage.ProcurementQualification
 	documents DocumentExtractor
 	model     QualificationModel
 	version   string
 	log       *slog.Logger
+
+	subject        SubjectClassifier
+	subjectPercent int
+}
+
+// QualificationOption configures optional manager behaviour.
+type QualificationOption func(*QualificationManager)
+
+// WithSubjectFirst sends the software_subject criterion of percent per cent of procurements
+// (by hash of source and external id) to the subject classifier instead of the common model.
+// Zero percent or a nil classifier leaves the previous path untouched.
+func WithSubjectFirst(classifier SubjectClassifier, percent int) QualificationOption {
+	return func(m *QualificationManager) {
+		if classifier != nil && percent > 0 {
+			m.subject, m.subjectPercent = classifier, percent
+		}
+	}
 }
 
 func NewQualificationManager(
 	store storage.ProcurementQualification, documents DocumentExtractor, model QualificationModel,
-	version string, log *slog.Logger,
+	version string, log *slog.Logger, options ...QualificationOption,
 ) *QualificationManager {
 
-	return &QualificationManager{store: store, documents: documents, model: model, version: version, log: log}
+	m := &QualificationManager{store: store, documents: documents, model: model, version: version, log: log}
+	for _, option := range options {
+		option(m)
+	}
+	return m
 }
 
 func (m *QualificationManager) Schedule(ctx context.Context) error {
@@ -106,12 +135,13 @@ func (m *QualificationManager) qualifyUnit(
 		describeUnknown(&facts, entities.QualificationIncompleteSource,
 			" Часть источников недоступна или прочитана не полностью.")
 	}
-	modelOK := m.assessEvidence(ctx, &facts, evidence)
+	modelOK := m.assessEvidence(ctx, &facts, evidence, unit.Key)
 	return qualification.Decide(facts), !ok || !modelOK
 }
 
 func (m *QualificationManager) assessEvidence(
 	ctx context.Context, facts *entities.QualificationFacts, evidence qualification.EvidenceSet,
+	key entities.ProcurementKey,
 ) bool {
 
 	*facts = qualification.ApplyFindings(*facts, evidence, nil)
@@ -119,6 +149,7 @@ func (m *QualificationManager) assessEvidence(
 		return true
 	}
 	ok := true
+	subjectFirst := m.subject != nil && qualification.InCanary(key, m.subjectPercent)
 	for i := range facts.Conditions {
 		if ctx.Err() != nil {
 			describeUnknown(facts, entities.QualificationModelError, " Истёкло время на проверку закупки.")
@@ -137,11 +168,10 @@ func (m *QualificationManager) assessEvidence(
 			continue
 		}
 
-		start := time.Now()
-		findings, usage, err := m.model.Assess(ctx, qualification.ModelRequest{
-			Evidence: evidence, Criteria: []string{check.Code}, LotID: facts.LotID,
-		})
-		m.logUsage(ctx, "qualification model usage", time.Since(start), usage)
+		findings, err := m.assessCriterion(
+			ctx, qualification.ModelRequest{Evidence: evidence, Criteria: []string{check.Code}, LotID: facts.LotID},
+			subjectFirst && check.Code == entities.QualificationSoftware,
+		)
 		if err != nil {
 			check.ReasonCode = entities.QualificationModelError
 			check.Note += " Модель не смогла проверить условие."
@@ -153,6 +183,22 @@ func (m *QualificationManager) assessEvidence(
 		}
 	}
 	return ok
+}
+
+// assessCriterion asks the subject classifier for the canary subject criterion and the common model otherwise.
+func (m *QualificationManager) assessCriterion(
+	ctx context.Context, request qualification.ModelRequest, subject bool,
+) ([]qualification.ModelFinding, error) {
+
+	start := time.Now()
+	if subject {
+		findings, usage, err := m.subject.Classify(ctx, request)
+		m.logUsage(ctx, "qualification subject usage", time.Since(start), usage)
+		return qualification.MarkSubjectFirst(findings), err
+	}
+	findings, usage, err := m.model.Assess(ctx, request)
+	m.logUsage(ctx, "qualification model usage", time.Since(start), usage)
+	return findings, err
 }
 
 func describeUnknown(facts *entities.QualificationFacts, reason entities.QualificationReasonCode, note string) {
