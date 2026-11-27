@@ -291,6 +291,7 @@ func tenderListOrder(request entities.TenderListPageRequest, cursor *tenderListC
 		tenderListOrderTerm{"number", "ASC", value(func(c *tenderListCursor) any { return c.Number })},
 		tenderListOrderTerm{"list_lot_number", "ASC", value(func(c *tenderListCursor) any { return c.LotNumber })},
 		tenderListOrderTerm{"external_id", "ASC", value(func(c *tenderListCursor) any { return c.ExternalID })},
+		tenderListOrderTerm{"lot", "ASC", value(func(c *tenderListCursor) any { return c.Lot })},
 	)
 }
 

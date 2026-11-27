@@ -32,6 +32,23 @@ func TestTenderListOrderUsesAllowlistedExpressionsAndNoOrdinals(t *testing.T) {
 	require.NotContains(t, tenderListOrderSQL(tenderListOrder(request, nil)), "DROP")
 }
 
+func TestTenderListCustomOrdersEndWithUniqueLotKey(t *testing.T) {
+	t.Parallel()
+
+	cursor := &tenderListCursor{Source: "tektorg", ExternalID: "same", Lot: "lot-b"}
+	for _, key := range []string{
+		"score", "deadline", "nmc", "offer", "published", "title", "vendor", "customer", "source", "status",
+	} {
+		for _, direction := range []string{"asc", "desc"} {
+			terms := tenderListOrder(entities.TenderListPageRequest{
+				Sort: entities.TenderListSort{Key: key, Direction: direction},
+			}, cursor)
+			require.Equal(t, "lot", terms[len(terms)-1].expression, key+":"+direction)
+			require.Equal(t, "lot-b", terms[len(terms)-1].value, key+":"+direction)
+		}
+	}
+}
+
 func TestTenderListCursorBindsFilterAndContainsOnlyActiveSortKeys(t *testing.T) {
 	t.Parallel()
 

@@ -12,9 +12,11 @@ fail() {
 : "${HELM_TIMEOUT:?Missing rollout timeout}"
 
 readonly capability_key=ai-forge/status-writer capability_value=events-v1
-readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000014
+readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000015
 readonly cutover_marker=ai-forge-agent-status-writer-cutover
-readonly tender_state_marker=ai-forge-agent-tender-state-000014
+readonly tender_state_marker=ai-forge-agent-tender-state-000015
+readonly base_state_marker=ai-forge-agent-tender-state-000013
+readonly full_reconcile_marker=ai-forge-agent-tender-state-000015-full
 
 kube() {
   kubectl --namespace "$NAMESPACE" "$@"
@@ -50,8 +52,21 @@ wait_for_deletion() {
   done
 }
 
+record_full_reconcile() {
+  local marker_json
+  marker_json="$(kube get configmap "$full_reconcile_marker" --ignore-not-found -o json)" ||
+    fail 'Full tender-state reconciliation marker is unavailable'
+  if [[ -n $marker_json ]]; then
+    [[ $(jq -r '.data.state // ""' <<<"$marker_json") == pending ]] ||
+      fail 'Full tender-state reconciliation marker is invalid'
+    return 0
+  fi
+  kube create configmap "$full_reconcile_marker" --from-literal=state=pending >/dev/null ||
+    fail 'Cannot record the pending full tender-state reconciliation'
+}
+
 prepare() {
-  local marker_json pending=false reconcile_needed=true tender_state_json tender_state_complete=false
+  local marker_json pending=false reconcile_needed=true tender_state_json tender_state_complete=false base_state_json
   local deployment uid marker tender_state_capability replicas replica_sets replica_set_uids pods state
   marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
     fail 'Status-writer cutover marker is unavailable'
@@ -70,6 +85,11 @@ prepare() {
     tender_state_complete=true
   else
     reconcile_needed=true
+  fi
+  base_state_json="$(kube get configmap "$base_state_marker" --ignore-not-found -o json)" ||
+    fail 'Base tender-state migration marker is unavailable'
+  if ! $tender_state_complete && [[ -z $base_state_json ]]; then
+    record_full_reconcile
   fi
 
   deployment="$(kube get deployment "$PROJECT_NAME" --ignore-not-found -o json)" ||
@@ -93,6 +113,9 @@ prepare() {
     kube delete configmap "$tender_state_marker" >/dev/null ||
       fail 'Cannot invalidate the stale tender-state migration marker'
     reconcile_needed=true
+  fi
+  if [[ $tender_state_capability != "$tender_state_capability_value" && $tender_state_capability != 000013 ]]; then
+    record_full_reconcile
   fi
   replicas="$(jq -er '.spec.replicas | numbers | select(. >= 0)' <<<"$deployment")" ||
     fail 'Agent replica count is unavailable'
@@ -170,6 +193,7 @@ verify() {
 reconcile() {
   local pod=$1 marker_json tender_state_json writer_pending=false tender_state_pending=false
   local -a reconcile_args=()
+  local full_reconcile_json
   [[ $pod == pod/* ]] || fail 'Current writer pod identity is invalid'
   marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
     fail 'Status-writer cutover marker is unavailable'
@@ -187,6 +211,13 @@ reconcile() {
     tender_state_pending=true
     reconcile_args+=(--force)
   fi
+  full_reconcile_json="$(kube get configmap "$full_reconcile_marker" --ignore-not-found -o json)" ||
+    fail 'Full tender-state reconciliation marker is unavailable'
+  if [[ -n $full_reconcile_json ]]; then
+    [[ $(jq -r '.data.state // ""' <<<"$full_reconcile_json") == pending ]] ||
+      fail 'Full tender-state reconciliation marker is invalid'
+    reconcile_args+=(--full)
+  fi
   kube exec "$pod" -c "$PROJECT_NAME" -- \
     ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml "${reconcile_args[@]}" ||
     fail 'Tender state reconciliation failed; the transition remains pending'
@@ -197,6 +228,10 @@ reconcile() {
   if $writer_pending; then
     kube delete configmap "$cutover_marker" >/dev/null ||
       fail 'Cannot clear the completed status-writer cutover marker; rerun the deploy'
+  fi
+  if [[ -n $full_reconcile_json ]]; then
+    kube delete configmap "$full_reconcile_marker" >/dev/null ||
+      fail 'Cannot clear the completed full tender-state reconciliation marker; rerun the deploy'
   fi
 }
 

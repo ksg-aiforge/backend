@@ -222,7 +222,7 @@ func TestTenderListSQLPublishesChangedSettingsAtomically(t *testing.T) {
 	changed := tenderListSQLSettings()
 	changed.QualificationVersion = "qualification-v2"
 
-	needed, err := store.PrepareTenderListProjection(t.Context(), changed, false)
+	needed, err := store.PrepareTenderListProjection(t.Context(), changed, false, false)
 	require.NoError(t, err)
 	require.False(t, needed, "an existing projection must switch in one transaction")
 
@@ -242,6 +242,48 @@ func TestTenderListSQLPublishesChangedSettingsAtomically(t *testing.T) {
 	`))
 	require.Equal(t, changed.QualificationVersion, row.Version)
 	require.True(t, row.Prepared)
+}
+
+func TestTenderListSQLIgnoresOldScopeCompletionDuringIndexBuild(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	store := storecockroach.New(slog.Default(), db)
+	key := entities.ProcurementKey{Source: "tektorg", ExternalID: "prepay"}
+	var match struct {
+		Version string `db:"version"`
+		Scope   string `db:"scope"`
+	}
+	require.NoError(t, db.GetContext(t.Context(), &match, `
+		SELECT version,scope FROM procurement_match WHERE (source,external_id,lot)=($1,$2,'')
+	`, key.Source, key.ExternalID))
+	leaseUntil := time.Now().Add(time.Minute)
+	_, err := db.ExecContext(t.Context(), `
+		UPDATE procurement_match_work SET done=false,reason='',token='old-scope',lease_until=$3
+		WHERE (source,external_id,lot,unit)=($1,$2,'','')
+	`, key.Source, key.ExternalID, leaseUntil)
+	require.NoError(t, err)
+	require.NoError(t, store.BeginIndex(t.Context(), tenderListSQLSettings().Index, "next", leaseUntil))
+
+	output := mustJSON(t, matching.RequirementSet{Complete: true, LotFacts: []matching.Fact{{
+		Target: "lot", Field: "payment", Value: "Предоплата 5 дней",
+	}}})
+	require.NoError(t, store.CompleteMatch(t.Context(), entities.MatchClaim{
+		MatchKey: entities.MatchKey{ProcurementKey: key, Version: match.Version, Scope: match.Scope},
+		Token:    "old-scope", Until: leaseUntil,
+	}, json.RawMessage(output), nil))
+
+	var row struct {
+		PaymentRisk int             `db:"list_payment_risk"`
+		Vendors     json.RawMessage `db:"list_vendors"`
+		Score       *int            `db:"list_score"`
+	}
+	require.NoError(t, db.GetContext(t.Context(), &row, `
+		SELECT list_payment_risk,to_jsonb(list_vendors) AS list_vendors,list_score FROM procurement_list_unit
+		WHERE (source,external_id,lot)=($1,$2,'')
+	`, key.Source, key.ExternalID))
+	require.Equal(t, 3, row.PaymentRisk)
+	require.JSONEq(t, `[]`, string(row.Vendors))
+	require.Equal(t, intPtr(1), row.Score, "only the contract-format score remains current")
 }
 
 func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) {
@@ -401,7 +443,7 @@ func seedTenderListSQLFixtures(t *testing.T, db *sqlx.DB) {
 	`, settings.Index)
 	require.NoError(t, err)
 	store := storecockroach.New(slog.Default(), db)
-	needed, err := store.PrepareTenderListProjection(t.Context(), settings, false)
+	needed, err := store.PrepareTenderListProjection(t.Context(), settings, false, false)
 	require.NoError(t, err)
 	require.True(t, needed)
 	now := tenderListSQLFixedNow()

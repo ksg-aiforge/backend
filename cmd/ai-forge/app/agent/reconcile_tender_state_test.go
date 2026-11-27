@@ -10,20 +10,48 @@ import (
 )
 
 type tenderStateReconcilerStub struct {
-	keys      []entities.ProcurementKey
-	rebuilt   []entities.ProcurementKey
-	needed    bool
-	prepared  bool
-	completed bool
+	keys       []entities.ProcurementKey
+	rebuilt    []entities.ProcurementKey
+	needed     bool
+	prepared   bool
+	completed  bool
+	full       []entities.ProcurementKey
+	forceBatch bool
 }
 
 func (s *tenderStateReconcilerStub) PrepareTenderListProjection(
 	_ context.Context,
 	_ entities.ProcurementFixtureSettings,
 	_ bool,
+	forceBatch bool,
 ) (bool, error) {
 	s.prepared = true
+	s.forceBatch = forceBatch
 	return s.needed, nil
+}
+
+func TestReconcileTenderStatesUsesFullLegacyRebuildWhenRequested(t *testing.T) {
+	store := &tenderStateReconcilerStub{needed: true, keys: []entities.ProcurementKey{
+		{Source: "legacy", ExternalID: "1"},
+	}}
+	count, err := reconcileTenderStates(t.Context(), store, entities.ProcurementFixtureSettings{
+		QualificationVersion: "qualification-v1",
+	}, 100, true, true)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	require.True(t, store.forceBatch)
+	require.Equal(t, store.keys, store.full)
+	require.Empty(t, store.rebuilt)
+	require.True(t, store.completed)
+}
+
+func (s *tenderStateReconcilerStub) RebuildTenderState(
+	_ context.Context,
+	key entities.ProcurementKey,
+	_ entities.ProcurementFixtureSettings,
+) error {
+	s.full = append(s.full, key)
+	return nil
 }
 
 func (s *tenderStateReconcilerStub) CompleteTenderListProjection(
@@ -70,7 +98,7 @@ func TestReconcileTenderStatesRebuildsEveryVisibleKeyOnce(t *testing.T) {
 
 	count, err := reconcileTenderStates(t.Context(), store, entities.ProcurementFixtureSettings{
 		QualificationVersion: "qualification-v1",
-	}, 2, false)
+	}, 2, false, false)
 
 	require.NoError(t, err)
 	require.Equal(t, 3, count)
@@ -83,7 +111,7 @@ func TestReconcileTenderStatesSkipsPreparedProjection(t *testing.T) {
 	store := &tenderStateReconcilerStub{}
 	count, err := reconcileTenderStates(t.Context(), store, entities.ProcurementFixtureSettings{
 		QualificationVersion: "qualification-v1",
-	}, 100, false)
+	}, 100, false, false)
 	require.NoError(t, err)
 	require.Zero(t, count)
 	require.True(t, store.prepared)

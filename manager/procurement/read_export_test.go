@@ -129,7 +129,7 @@ func TestTenderExportSQLExceedsListPageLimit(t *testing.T) {
 	`, settings.Index)
 	require.NoError(t, err)
 	store := storecockroach.New(slog.Default(), db)
-	needed, err := store.PrepareTenderListProjection(t.Context(), settings, false)
+	needed, err := store.PrepareTenderListProjection(t.Context(), settings, false, false)
 	require.NoError(t, err)
 	require.True(t, needed)
 	seedTenderListSQLFixture(t, db, seed, store, settings)

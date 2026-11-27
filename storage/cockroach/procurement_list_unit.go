@@ -206,6 +206,7 @@ func (s *Storage) PrepareTenderListProjection(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
 	force bool,
+	forceBatch bool,
 ) (bool, error) {
 
 	if settings.QualificationVersion == "" {
@@ -233,7 +234,7 @@ func (s *Storage) PrepareTenderListProjection(
 			SELECT fingerprint,qualification_version,index_name,matching_pipeline,matching_scope,prepared
 			FROM procurement_list_projection WHERE singleton FOR UPDATE
 		`)
-		if !force && err == nil && current.Prepared && current.Fingerprint == fingerprint &&
+		if !force && !forceBatch && err == nil && current.Prepared && current.Fingerprint == fingerprint &&
 			current.QualificationVersion == settings.QualificationVersion && current.Index == settings.Index &&
 			current.MatchingPipeline == settings.MatchingPipeline && current.MatchingScope == scope {
 
@@ -246,7 +247,7 @@ func (s *Storage) PrepareTenderListProjection(
 			Fingerprint: fingerprint, QualificationVersion: settings.QualificationVersion,
 			Index: settings.Index, MatchingPipeline: settings.MatchingPipeline, MatchingScope: scope, Prepared: true,
 		}
-		if err == nil && current.Prepared {
+		if !forceBatch && err == nil && current.Prepared {
 			if refreshErr := s.refreshTenderListProjectionRows(ctx, desired, nil); refreshErr != nil {
 				return refreshErr
 			}

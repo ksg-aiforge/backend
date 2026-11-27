@@ -25,10 +25,18 @@ case "$1 $2" in
         jq -n --arg state "${CUTOVER_STATE:-pending}" --arg name "$3" \
           '{metadata:{name:$name},data:{state:$state}}'
         ;;
-      ai-forge-agent-tender-state-000014)
+      ai-forge-agent-tender-state-000015)
         [[ ${TENDER_STATE_COMPLETE:-true} == true ]] || exit 0
         jq -n --arg state "${TENDER_STATE_STATE:-complete}" --arg name "$3" \
           '{metadata:{name:$name},data:{state:$state}}'
+        ;;
+      ai-forge-agent-tender-state-000013)
+        [[ ${BASE_STATE_COMPLETE:-true} == true ]] || exit 0
+        jq -n --arg name "$3" '{metadata:{name:$name},data:{state:"complete"}}'
+        ;;
+      ai-forge-agent-tender-state-000015-full)
+        [[ ${FULL_RECONCILE_PENDING:-false} == true ]] || exit 0
+        jq -n --arg name "$3" '{metadata:{name:$name},data:{state:"pending"}}'
         ;;
       *) exit 1;;
     esac
@@ -36,7 +44,7 @@ case "$1 $2" in
   'get deployment')
     [[ ${DEPLOYMENT_PRESENT:-true} == true ]] || exit 0
     jq -n --arg image "${CURRENT_IMAGE:-registry.example.invalid/ai-forge-backend:old}" \
-      --arg capability "${CAPABILITY:-}" --arg list_capability "${LIST_CAPABILITY-000014}" \
+      --arg capability "${CAPABILITY:-}" --arg list_capability "${LIST_CAPABILITY-000015}" \
       --argjson replicas "${CURRENT_REPLICAS:-1}" \
       '{metadata:{name:"ai-forge-agent",uid:"deployment-uid",
         labels:{"app.kubernetes.io/instance":"ai-forge-agent"},
@@ -86,9 +94,12 @@ case "$1 $2" in
       ai-forge-agent-status-writer-cutover)
         [[ $4 == --from-literal=state=pending ]]
         ;;
-      ai-forge-agent-tender-state-000014)
+      ai-forge-agent-tender-state-000015)
         [[ $4 == --from-literal=state=complete ]]
         [[ ${TENDER_STATE_CREATE_READY:-true} == true ]]
+        ;;
+      ai-forge-agent-tender-state-000015-full)
+        [[ $4 == --from-literal=state=pending ]]
         ;;
       *) exit 1;;
     esac
@@ -97,7 +108,8 @@ case "$1 $2" in
   'delete configmap')
     case $3 in
       ai-forge-agent-status-writer-cutover) [[ ${MARKER_DELETE_READY:-true} == true ]] ;;
-      ai-forge-agent-tender-state-000014) [[ ${TENDER_STATE_DELETE_READY:-true} == true ]] ;;
+      ai-forge-agent-tender-state-000015) [[ ${TENDER_STATE_DELETE_READY:-true} == true ]] ;;
+      ai-forge-agent-tender-state-000015-full) [[ ${FULL_RECONCILE_DELETE_READY:-true} == true ]] ;;
       *) exit 1;;
     esac
     printf 'configmap/%s deleted\n' "$3"
@@ -138,27 +150,40 @@ reset_calls
 [[ $(CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready ]]
 if grep -Fq ' patch deployment ' "$fixture/calls"; then exit 1; fi
 
-# Migration 000014 requires one backfill even when the event-writer cutover completed long ago.
+# Migration 000015 requires one backfill even when the event-writer cutover completed long ago.
 reset_calls
 [[ $(TENDER_STATE_COMPLETE=false CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready-reconcile ]]
-grep -Fqx -- '--namespace ai-forge get configmap ai-forge-agent-tender-state-000014 --ignore-not-found -o json' "$fixture/calls"
+grep -Fqx -- '--namespace ai-forge get configmap ai-forge-agent-tender-state-000015 --ignore-not-found -o json' "$fixture/calls"
 if grep -Eq ' (create configmap|patch deployment) ' "$fixture/calls"; then exit 1; fi
 
 # The tiny complete marker makes normal releases skip the full backfill.
 reset_calls
 [[ $(TENDER_STATE_COMPLETE=true CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready ]]
-if grep -Fq 'create configmap ai-forge-agent-tender-state-000014' "$fixture/calls"; then exit 1; fi
+if grep -Fq 'create configmap ai-forge-agent-tender-state-000015' "$fixture/calls"; then exit 1; fi
 
-# Rollback to a writer without the 000014 capability invalidates the old completion proof.
+# Rollback to a writer without the 000015 capability invalidates the old completion proof.
 reset_calls
 [[ $(TENDER_STATE_COMPLETE=true CURRENT_IMAGE=$old_image CAPABILITY=events-v1 LIST_CAPABILITY= prepare) == ready-reconcile ]]
-grep -Fqx -- '--namespace ai-forge delete configmap ai-forge-agent-tender-state-000014' "$fixture/calls"
+grep -Fqx -- '--namespace ai-forge delete configmap ai-forge-agent-tender-state-000015' "$fixture/calls"
 if grep -Fq ' patch deployment ' "$fixture/calls"; then exit 1; fi
+
+# A predecessor without the 000013 base projection records a retry-safe full rebuild.
+reset_calls
+[[ $(TENDER_STATE_COMPLETE=false BASE_STATE_COMPLETE=false CURRENT_IMAGE=$old_image \
+  CAPABILITY=events-v1 LIST_CAPABILITY= prepare) == ready-reconcile ]]
+grep -Fqx -- '--namespace ai-forge create configmap ai-forge-agent-tender-state-000015-full --from-literal=state=pending' \
+  "$fixture/calls"
+
+reset_calls
+TENDER_STATE_COMPLETE=false FULL_RECONCILE_PENDING=true reconcile
+grep -Fq 'exec pod/current-writer -c ai-forge-agent -- ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml --force --full' \
+  "$fixture/calls"
+grep -Fqx -- '--namespace ai-forge delete configmap ai-forge-agent-tender-state-000015-full' "$fixture/calls"
 
 # If that forward rollout is interrupted, the absent marker keeps the next attempt pending without another delete.
 reset_calls
 [[ $(TENDER_STATE_COMPLETE=false CURRENT_IMAGE=$old_image CAPABILITY=events-v1 LIST_CAPABILITY= prepare) == ready-reconcile ]]
-if grep -Fq 'delete configmap ai-forge-agent-tender-state-000014' "$fixture/calls"; then exit 1; fi
+if grep -Fq 'delete configmap ai-forge-agent-tender-state-000015' "$fixture/calls"; then exit 1; fi
 
 reset_calls
 if TENDER_STATE_COMPLETE=true CURRENT_IMAGE=$old_image CAPABILITY=events-v1 LIST_CAPABILITY= \
@@ -169,7 +194,7 @@ if TENDER_STATE_COMPLETE=true TENDER_STATE_STATE=broken prepare; then exit 1; fi
 
 reset_calls
 [[ $(DEPLOYMENT_PRESENT=false prepare) == restore-reconcile ]]
-grep -Fqx -- '--namespace ai-forge delete configmap ai-forge-agent-tender-state-000014' "$fixture/calls"
+grep -Fqx -- '--namespace ai-forge delete configmap ai-forge-agent-tender-state-000015' "$fixture/calls"
 if grep -Fq ' patch deployment ' "$fixture/calls"; then exit 1; fi
 
 # A retry after a failed rollout remains safe: scale-to-zero is idempotent and there are no old pods left.
@@ -217,15 +242,15 @@ reset_calls
 CUTOVER_PENDING=true TENDER_STATE_COMPLETE=false reconcile
 [[ $(grep -Fc 'exec pod/current-writer' "$fixture/calls") == 1 ]]
 state_exec_line=$(grep -Fn 'exec pod/current-writer' "$fixture/calls" | cut -d: -f1)
-state_complete_line=$(grep -Fn 'create configmap ai-forge-agent-tender-state-000014 --from-literal=state=complete' "$fixture/calls" | cut -d: -f1)
+state_complete_line=$(grep -Fn 'create configmap ai-forge-agent-tender-state-000015 --from-literal=state=complete' "$fixture/calls" | cut -d: -f1)
 writer_delete_line=$(grep -Fn 'delete configmap ai-forge-agent-status-writer-cutover' "$fixture/calls" | cut -d: -f1)
 (( state_exec_line < state_complete_line && state_exec_line < writer_delete_line ))
 
-# A standalone 000014 transition needs no legacy marker or writer drain.
+# A standalone 000015 transition needs no legacy marker or writer drain.
 reset_calls
 CUTOVER_PENDING=false TENDER_STATE_COMPLETE=false reconcile
 grep -Fq 'exec pod/current-writer' "$fixture/calls"
-grep -Fq 'create configmap ai-forge-agent-tender-state-000014 --from-literal=state=complete' "$fixture/calls"
+grep -Fq 'create configmap ai-forge-agent-tender-state-000015 --from-literal=state=complete' "$fixture/calls"
 if grep -Fq 'delete configmap ai-forge-agent-status-writer-cutover' "$fixture/calls"; then exit 1; fi
 
 reset_calls
@@ -234,7 +259,7 @@ grep -Fq 'exec pod/current-writer' "$fixture/calls"
 
 reset_calls
 if CUTOVER_PENDING=false TENDER_STATE_COMPLETE=false RECONCILE_READY=false reconcile; then exit 1; fi
-if grep -Fq 'create configmap ai-forge-agent-tender-state-000014' "$fixture/calls"; then exit 1; fi
+if grep -Fq 'create configmap ai-forge-agent-tender-state-000015' "$fixture/calls"; then exit 1; fi
 
 reset_calls
 if CUTOVER_PENDING=false TENDER_STATE_COMPLETE=true reconcile; then exit 1; fi
@@ -259,7 +284,7 @@ import sys, yaml
 values = yaml.safe_load(open(sys.argv[1], encoding='utf-8'))
 assert values['podAnnotations'] == {
     'ai-forge/status-writer': 'events-v1',
-    'ai-forge/list-unit-writer': '000014',
+    'ai-forge/list-unit-writer': '000015',
 }
 PYTHON
 
