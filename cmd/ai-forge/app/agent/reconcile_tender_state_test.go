@@ -10,8 +10,28 @@ import (
 )
 
 type tenderStateReconcilerStub struct {
-	keys    []entities.ProcurementKey
-	rebuilt []entities.ProcurementKey
+	keys      []entities.ProcurementKey
+	rebuilt   []entities.ProcurementKey
+	needed    bool
+	prepared  bool
+	completed bool
+}
+
+func (s *tenderStateReconcilerStub) PrepareTenderListProjection(
+	_ context.Context,
+	_ entities.ProcurementFixtureSettings,
+	_ bool,
+) (bool, error) {
+	s.prepared = true
+	return s.needed, nil
+}
+
+func (s *tenderStateReconcilerStub) CompleteTenderListProjection(
+	_ context.Context,
+	_ entities.ProcurementFixtureSettings,
+) error {
+	s.completed = true
+	return nil
 }
 
 func (s *tenderStateReconcilerStub) ListTenderStateKeys(
@@ -32,10 +52,9 @@ func (s *tenderStateReconcilerStub) ListTenderStateKeys(
 	return s.keys[start:min(start+limit, len(s.keys))], nil
 }
 
-func (s *tenderStateReconcilerStub) RebuildTenderState(
+func (s *tenderStateReconcilerStub) RebuildTenderListProjection(
 	_ context.Context,
 	key entities.ProcurementKey,
-	_ entities.ProcurementFixtureSettings,
 ) error {
 
 	s.rebuilt = append(s.rebuilt, key)
@@ -43,7 +62,7 @@ func (s *tenderStateReconcilerStub) RebuildTenderState(
 }
 
 func TestReconcileTenderStatesRebuildsEveryVisibleKeyOnce(t *testing.T) {
-	store := &tenderStateReconcilerStub{keys: []entities.ProcurementKey{
+	store := &tenderStateReconcilerStub{needed: true, keys: []entities.ProcurementKey{
 		{Source: "a", ExternalID: "1"},
 		{Source: "a", ExternalID: "2"},
 		{Source: "b", ExternalID: "1"},
@@ -51,9 +70,23 @@ func TestReconcileTenderStatesRebuildsEveryVisibleKeyOnce(t *testing.T) {
 
 	count, err := reconcileTenderStates(t.Context(), store, entities.ProcurementFixtureSettings{
 		QualificationVersion: "qualification-v1",
-	}, 2)
+	}, 2, false)
 
 	require.NoError(t, err)
 	require.Equal(t, 3, count)
 	require.Equal(t, store.keys, store.rebuilt)
+	require.True(t, store.prepared)
+	require.True(t, store.completed)
+}
+
+func TestReconcileTenderStatesSkipsPreparedProjection(t *testing.T) {
+	store := &tenderStateReconcilerStub{}
+	count, err := reconcileTenderStates(t.Context(), store, entities.ProcurementFixtureSettings{
+		QualificationVersion: "qualification-v1",
+	}, 100, false)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.True(t, store.prepared)
+	require.False(t, store.completed)
+	require.Empty(t, store.rebuilt)
 }

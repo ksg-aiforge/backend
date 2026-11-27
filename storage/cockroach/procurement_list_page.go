@@ -106,7 +106,7 @@ func (s *Storage) ReadTenderListPage(
 		return entities.TenderListPage{}, fmt.Errorf("reading tender list freshness: %w", err)
 	}
 
-	query, pageArgs := buildTenderListPageSQL(request, cursor, projectionFingerprint)
+	query, pageArgs := buildTenderListPageSQL(request, cursor)
 	var rows []tenderListPageRow
 	if err = s.connection(ctx).SelectContext(
 		ctx, &rows, sqlx.Rebind(sqlx.DOLLAR, query), pageArgs...,
@@ -131,28 +131,27 @@ func (s *Storage) ReadTenderListPage(
 }
 
 func tenderListPageSQL(request entities.TenderListPageRequest) (string, []any) {
-	fingerprint := tenderListSettingsFingerprint(request.QualificationVersion, request.MatchingScope)
-	return buildTenderListPageSQL(request, nil, fingerprint)
+	return buildTenderListPageSQL(request, nil)
 }
 
 func buildTenderListPageSQL(
 	request entities.TenderListPageRequest,
 	cursor *tenderListCursor,
-	projectionFingerprint string,
 ) (string, []any) {
 
-	query := `SELECT source,external_id,lot,score,deadline_unix_nano,nmc,
-		effective_published_unix_nano AS published_unix_nano,title_sort,vendor_sort,customer_sort,
-		source_sort,status_rank,payment_risk,vendor_risk,number,effective_lot_number AS lot_number
-		FROM procurement_list_unit WHERE list_visible AND settings_fingerprint=?`
-	args := []any{projectionFingerprint}
+	query := `SELECT source,external_id,lot,list_score AS score,deadline_unix_nano,nmc,
+		list_published_unix_nano AS published_unix_nano,title_sort,list_vendor_sort AS vendor_sort,customer_sort,
+		source_sort,list_status_rank AS status_rank,list_payment_risk AS payment_risk,
+		list_vendor_risk AS vendor_risk,number,list_lot_number AS lot_number
+		FROM procurement_list_unit WHERE list_visible`
+	args := make([]any, 0, 16)
 	filters, filterArgs := tenderListProjectionFiltersSQL(request)
 	query += filters
 	args = append(args, filterArgs...)
 	order := tenderListOrder(request, cursor)
 	if cursor != nil && request.Sort.Key == "" {
-		query += ` AND (queue_score,payment_risk,vendor_risk,queue_nmc,deadline_unix_nano,
-			source,number,effective_lot_number,external_id,lot)>(?,?,?,?,?,?,?,?,?,?)`
+		query += ` AND (list_queue_score,list_payment_risk,list_vendor_risk,list_queue_nmc,deadline_unix_nano,
+			source,number,list_lot_number,external_id,lot)>(?,?,?,?,?,?,?,?,?,?)`
 		args = append(args, queueScoreValue(cursor.Score), cursor.PaymentRisk, cursor.VendorRisk,
 			queueNMCValue(cursor.NMC), cursor.DeadlineNano, cursor.Source, cursor.Number,
 			cursor.LotNumber, cursor.ExternalID, cursor.Lot)
@@ -180,7 +179,7 @@ func tenderListProjectionFiltersSQL(request entities.TenderListPageRequest) (str
 		conditions, args = append(conditions, "public_source=ANY(?::STRING[])"), append(args, request.Sources)
 	}
 	if len(request.Statuses) > 0 {
-		conditions, args = append(conditions, "public_status=ANY(?::STRING[])"), append(args, request.Statuses)
+		conditions, args = append(conditions, "list_public_status=ANY(?::STRING[])"), append(args, request.Statuses)
 	}
 	if !request.IncludeArchived {
 		conditions = append(conditions, "deadline_unix_nano + ? > ?")
@@ -199,10 +198,10 @@ func tenderListProjectionFiltersSQL(request entities.TenderListPageRequest) (str
 		conditions, args = append(conditions, "nmc<=?"), append(args, *request.NMCMax)
 	}
 	if len(request.Vendors) > 0 {
-		conditions, args = append(conditions, "vendors && ?::STRING[]"), append(args, request.Vendors)
+		conditions, args = append(conditions, "list_vendors && ?::STRING[]"), append(args, request.Vendors)
 	}
 	if len(request.Scores) > 0 {
-		conditions = append(conditions, "coalesce(score::STRING,'none')=ANY(?::STRING[])")
+		conditions = append(conditions, "coalesce(list_score::STRING,'none')=ANY(?::STRING[])")
 		args = append(args, request.Scores)
 	}
 	if len(conditions) == 0 {
@@ -243,30 +242,29 @@ func tenderListOrder(request entities.TenderListPageRequest, cursor *tenderListC
 	return append(
 		terms,
 		tenderListOrderTerm{
-			"queue_score", "ASC", value(func(c *tenderListCursor) any { return queueScoreValue(c.Score) }),
+			"list_queue_score", "ASC", value(func(c *tenderListCursor) any { return queueScoreValue(c.Score) }),
 		},
-		tenderListOrderTerm{"payment_risk", "ASC", value(func(c *tenderListCursor) any { return c.PaymentRisk })},
+		tenderListOrderTerm{"list_payment_risk", "ASC", value(func(c *tenderListCursor) any { return c.PaymentRisk })},
 		tenderListOrderTerm{
-			"vendor_risk", "ASC", value(func(c *tenderListCursor) any { return c.VendorRisk }),
+			"list_vendor_risk", "ASC", value(func(c *tenderListCursor) any { return c.VendorRisk }),
 		},
 		tenderListOrderTerm{
-			"queue_nmc", "ASC", value(func(c *tenderListCursor) any { return queueNMCValue(c.NMC) }),
+			"list_queue_nmc", "ASC", value(func(c *tenderListCursor) any { return queueNMCValue(c.NMC) }),
 		},
 		tenderListOrderTerm{
 			"deadline_unix_nano", "ASC", value(func(c *tenderListCursor) any { return c.DeadlineNano }),
 		},
 		tenderListOrderTerm{"source", "ASC", value(func(c *tenderListCursor) any { return c.Source })},
 		tenderListOrderTerm{"number", "ASC", value(func(c *tenderListCursor) any { return c.Number })},
-		tenderListOrderTerm{"effective_lot_number", "ASC", value(func(c *tenderListCursor) any { return c.LotNumber })},
+		tenderListOrderTerm{"list_lot_number", "ASC", value(func(c *tenderListCursor) any { return c.LotNumber })},
 		tenderListOrderTerm{"external_id", "ASC", value(func(c *tenderListCursor) any { return c.ExternalID })},
-		tenderListOrderTerm{"lot", "ASC", value(func(c *tenderListCursor) any { return c.Lot })},
 	)
 }
 
 func tenderListSortExpression(key string) (string, bool) {
 	switch key {
 	case "score":
-		return "score", true
+		return "list_score", true
 	case "deadline":
 		return "deadline_unix_nano", false
 	case "nmc":
@@ -274,17 +272,17 @@ func tenderListSortExpression(key string) (string, bool) {
 	case "offer":
 		return "0", false
 	case "published":
-		return "effective_published_unix_nano", false
+		return "list_published_unix_nano", false
 	case "title":
 		return "title_sort", false
 	case "vendor":
-		return "vendor_sort", true
+		return "list_vendor_sort", true
 	case "customer":
 		return "customer_sort", false
 	case "source":
 		return "source_sort", false
 	case "status":
-		return "status_rank", false
+		return "list_status_rank", false
 	default:
 		return "source", false
 	}

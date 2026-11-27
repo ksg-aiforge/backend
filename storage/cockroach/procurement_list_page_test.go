@@ -112,7 +112,8 @@ func TestTenderListDefaultPageUsesPreparedRangeWithoutCountOrDomainJoins(t *test
 	require.NotContains(t, normalized, "with candidates")
 	require.Contains(t, normalized, "from procurement_list_unit")
 	require.Contains(t, normalized, "where list_visible")
-	require.Contains(t, normalized, "order by queue_score asc,payment_risk asc,vendor_risk asc,queue_nmc asc")
+	require.Contains(t, normalized,
+		"order by list_queue_score asc,list_payment_risk asc,list_vendor_risk asc,list_queue_nmc asc")
 	require.Contains(t, normalized, "limit ?")
 	require.Equal(t, 51, args[len(args)-1])
 }

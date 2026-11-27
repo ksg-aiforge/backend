@@ -2,8 +2,11 @@ package cockroach
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -89,17 +92,28 @@ func (s *Storage) Complete(ctx context.Context, claim entities.CatalogClaim, pro
 
 // markRemoved keeps the stored fields of a known product and creates an empty row for an unknown one.
 func (s *Storage) markRemoved(ctx context.Context, product entities.CatalogProduct) error {
-	_, err := s.connection(ctx).ExecContext(ctx, `
+	previous, present, err := s.currentTenderListVendor(ctx, product.ProductID)
+	if err != nil {
+		return err
+	}
+	_, err = s.connection(ctx).ExecContext(ctx, `
 		INSERT INTO catalog_products (product_id, url, fetched_at, removed_at) VALUES ($1, $2, $3, $4)
 		ON CONFLICT (product_id) DO UPDATE SET fetched_at = excluded.fetched_at, removed_at = excluded.removed_at
 	`, product.ProductID, product.URL, product.FetchedAt, product.RemovedAt)
 	if err != nil {
 		return fmt.Errorf("marking catalog product %d removed: %w", product.ProductID, err)
 	}
+	if !present || previous == "" {
+		return nil
+	}
 	return s.refreshTenderListProjectionsForProduct(ctx, product.ProductID)
 }
 
 func (s *Storage) upsertProduct(ctx context.Context, product entities.CatalogProduct) error {
+	previous, present, err := s.currentTenderListVendor(ctx, product.ProductID)
+	if err != nil {
+		return err
+	}
 	params := make([]catalogParamJSON, 0, len(product.Params))
 	for _, param := range product.Params {
 		params = append(params, catalogParamJSON(param))
@@ -132,14 +146,48 @@ func (s *Storage) upsertProduct(ctx context.Context, product entities.CatalogPro
 	if err != nil {
 		return fmt.Errorf("storing catalog product %d: %w", product.ProductID, err)
 	}
+	if !present || previous == publicTenderListVendor(product.VendorSlug) {
+		return nil
+	}
 	return s.refreshTenderListProjectionsForProduct(ctx, product.ProductID)
+}
+
+func (s *Storage) currentTenderListVendor(ctx context.Context, productID int64) (string, bool, error) {
+	var row struct {
+		VendorSlug string     `db:"vendor_slug"`
+		RemovedAt  *time.Time `db:"removed_at"`
+	}
+	err := s.connection(ctx).GetContext(ctx, &row, `
+		SELECT vendor_slug,removed_at FROM catalog_products WHERE product_id=$1
+	`, productID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("reading catalog product %d vendor: %w", productID, err)
+	}
+	if row.RemovedAt != nil {
+		return "", true, nil
+	}
+	return publicTenderListVendor(row.VendorSlug), true, nil
+}
+
+func publicTenderListVendor(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if _, ok := tenderListKnownVendors[value]; ok {
+		return value
+	}
+	return "other"
 }
 
 func (s *Storage) refreshTenderListProjectionsForProduct(ctx context.Context, productID int64) error {
 	var keys []qualificationKey
 	if err := s.connection(ctx).SelectContext(ctx, &keys, `
 		SELECT DISTINCT source,external_id FROM procurement_list_unit
-		WHERE $1=ANY(vendor_product_ids)
+		WHERE vendor_product_ids @> ARRAY[$1]::INT8[]
 	`, productID); err != nil {
 		return fmt.Errorf("listing tender projections for catalog product %d: %w", productID, err)
 	}

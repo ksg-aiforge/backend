@@ -78,7 +78,7 @@ func TestTenderListSQLAcceptance(t *testing.T) {
 
 	manager := NewTenderReadManager(
 		storecockroach.New(slog.Default(), db),
-		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+		tenderListSQLSettings(),
 	)
 	queries := tenderListSQLQueries()
 	actual := make([]tenderListSQLExpected, 0, len(queries))
@@ -118,7 +118,7 @@ func TestTenderListSQLCursorWalkMatchesOneShot(t *testing.T) {
 	seedTenderListSQLFixtures(t, db)
 	manager := NewTenderReadManager(
 		storecockroach.New(slog.Default(), db),
-		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+		tenderListSQLSettings(),
 	)
 
 	for _, test := range tenderListSQLSortCases() {
@@ -168,7 +168,7 @@ func TestTenderListSQLRejectsMalformedAndForeignPageTokens(t *testing.T) {
 	seedTenderListSQLFixtures(t, db)
 	manager := NewTenderReadManager(
 		storecockroach.New(slog.Default(), db),
-		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+		tenderListSQLSettings(),
 	)
 
 	_, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
@@ -189,12 +189,39 @@ func TestTenderListSQLRejectsMalformedAndForeignPageTokens(t *testing.T) {
 	}
 }
 
+func TestTenderListSQLMigrationKeepsLegacyProjectionQueryValid(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	var count int
+	err := db.GetContext(t.Context(), &count, `
+		WITH state AS (
+			SELECT u.*,p.last_seen FROM procurement_list_unit u
+			JOIN procurement p USING(source,external_id)
+		), projected AS (
+			SELECT state.*,'processing'::STRING AS public_status,NULL::INT8 AS score,
+				3::INT8 AS payment_risk,1::INT8 AS effective_vendor_risk,
+				NULL::INT8 AS effective_vendor_sort
+			FROM state
+		), candidates AS (
+			SELECT projected.*,0::INT8 AS status_rank,''::STRING AS effective_lot_number,
+				0::INT8 AS effective_published_unix_nano
+			FROM projected
+		)
+		SELECT count(*) FROM candidates
+		WHERE public_status='processing' AND score IS NULL AND payment_risk=3
+		  AND effective_vendor_risk=1 AND effective_vendor_sort IS NULL
+		  AND effective_lot_number='' AND effective_published_unix_nano=0 AND status_rank=0
+	`)
+	require.NoError(t, err)
+	require.Zero(t, count)
+}
+
 func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) {
 	db := tenderListSQLDatabase(t)
 	seedTenderListSQLFixtures(t, db)
+	store := storecockroach.New(slog.Default(), db)
 	manager := NewTenderReadManager(
-		storecockroach.New(slog.Default(), db),
-		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+		store,
+		tenderListSQLSettings(),
 	)
 
 	before, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
@@ -207,6 +234,9 @@ func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) 
 		UPDATE catalog_products SET vendor_slug='changed-vendor' WHERE vendor_slug='kaspersky'
 	`)
 	require.NoError(t, err)
+	require.NoError(t, store.RebuildTenderState(t.Context(), entities.ProcurementKey{
+		Source: "tektorg", ExternalID: "prepay",
+	}, tenderListSQLSettings()))
 	after, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
 		Vendors: []string{"kaspersky"}, Page: 1, PageSize: 50,
 	})
@@ -221,6 +251,9 @@ func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) 
 		UPDATE catalog_products SET vendor_slug='' WHERE vendor_slug='changed-vendor'
 	`)
 	require.NoError(t, err)
+	require.NoError(t, store.RebuildTenderState(t.Context(), entities.ProcurementKey{
+		Source: "tektorg", ExternalID: "prepay",
+	}, tenderListSQLSettings()))
 	withoutEmpty, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
 		Vendors: []string{"other"}, Page: 1, PageSize: 50,
 	})
@@ -332,6 +365,16 @@ func tenderListSQLSortCases() []tenderListSQLSortCase {
 
 func seedTenderListSQLFixtures(t *testing.T, db *sqlx.DB) {
 	t.Helper()
+	settings := tenderListSQLSettings()
+	_, err := db.ExecContext(t.Context(), `
+		INSERT INTO catalog_search_index(name,attempt,lease_until,generation,document_count,completed_at)
+		VALUES($1,'seed',now(),'g1',1,now())
+	`, settings.Index)
+	require.NoError(t, err)
+	store := storecockroach.New(slog.Default(), db)
+	needed, err := store.PrepareTenderListProjection(t.Context(), settings, false)
+	require.NoError(t, err)
+	require.True(t, needed)
 	now := tenderListSQLFixedNow()
 	fixtures := []tenderListSQLFixture{
 		fixtureSQL("tektorg", "tie-2", "Закупка Елка 2", "Заказчик 2", now.Add(12*time.Hour), "900"),
@@ -430,7 +473,14 @@ func seedTenderListSQLFixtures(t *testing.T, db *sqlx.DB) {
 	fixtures = append(fixtures, closed)
 
 	for _, fixture := range fixtures {
-		seedTenderListSQLFixture(t, db, fixture)
+		seedTenderListSQLFixture(t, db, fixture, store, settings)
+	}
+	require.NoError(t, store.CompleteTenderListProjection(t.Context(), settings))
+}
+
+func tenderListSQLSettings() entities.ProcurementFixtureSettings {
+	return entities.ProcurementFixtureSettings{
+		QualificationVersion: "qualification-v1", Index: "catalog", MatchingPipeline: "matching-v1",
 	}
 }
 
@@ -471,7 +521,13 @@ func tenderListSQLAdmission(lot string, state entities.QualificationState) entit
 	}
 }
 
-func seedTenderListSQLFixture(t *testing.T, db *sqlx.DB, fixture tenderListSQLFixture) {
+func seedTenderListSQLFixture(
+	t *testing.T,
+	db *sqlx.DB,
+	fixture tenderListSQLFixture,
+	store *storecockroach.Storage,
+	settings entities.ProcurementFixtureSettings,
+) {
 	t.Helper()
 	card := entities.ProcurementCard{
 		ProcurementSummary: entities.ProcurementSummary{
@@ -499,7 +555,8 @@ func seedTenderListSQLFixture(t *testing.T, db *sqlx.DB, fixture tenderListSQLFi
 		"separateLots": fixture.SeparateLots, "techSpecLots": fixture.TechSpecLots,
 	}
 	summary := mustJSON(t, card.ProcurementSummary)
-	snapshot := mustJSON(t, map[string]any{"read": read})
+	snapshot := mustJSON(t, map[string]any{"observed": card.ProcurementSummary,
+		"fingerprint": card.ProcurementSummary, "read": read})
 	_, err := db.ExecContext(t.Context(), `
 		INSERT INTO procurement(
 			source, external_id, number, summary, last_seen, status, card_hash,
@@ -514,21 +571,28 @@ func seedTenderListSQLFixture(t *testing.T, db *sqlx.DB, fixture tenderListSQLFi
 	`, fixture.Source, fixture.ExternalID, mustJSON(t, card))
 	require.NoError(t, err)
 
+	inputVersion := ""
 	if !fixture.Pending {
+		input, _, readErr := store.ReadQualification(
+			t.Context(), entities.ProcurementKey{Source: fixture.Source, ExternalID: fixture.ExternalID},
+			settings.QualificationVersion,
+		)
+		require.NoError(t, readErr)
+		inputVersion = input.Version
 		_, err = db.ExecContext(t.Context(), `
 			INSERT INTO procurement_qualification(
 				source, external_id, input_version, pipeline_version, admission
-			) VALUES ($1,$2,'input-v1','qualification-v1',$3::JSONB)
-		`, fixture.Source, fixture.ExternalID, mustJSON(t, fixture.Admissions))
+			) VALUES ($1,$2,$3,$4,$5::JSONB)
+		`, fixture.Source, fixture.ExternalID, inputVersion, settings.QualificationVersion,
+			mustJSON(t, fixture.Admissions))
 		require.NoError(t, err)
 	}
 	for lot, match := range fixture.Matches {
-		seedTenderListSQLMatch(t, db, fixture, lot, match)
+		seedTenderListSQLMatch(t, db, fixture, lot, match, settings, inputVersion)
 	}
-	store := storecockroach.New(slog.Default(), db)
 	require.NoError(t, store.RebuildTenderState(
 		t.Context(), entities.ProcurementKey{Source: fixture.Source, ExternalID: fixture.ExternalID},
-		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+		settings,
 	))
 	_, err = db.ExecContext(t.Context(), `
 		UPDATE procurement SET analysis_pending=$3,
@@ -545,23 +609,6 @@ func seedTenderListSQLFixture(t *testing.T, db *sqlx.DB, fixture tenderListSQLFi
 		`, fixture.Source, fixture.ExternalID, fixture.TechSpecLots)
 		require.NoError(t, err)
 	}
-	for lot, match := range fixture.Matches {
-		facts := matching.CommercialFacts([]matching.Fact{{Target: "lot", Field: "payment", Value: match.Payment}})
-		productIDs := []int64{}
-		if match.Ready {
-			require.NoError(t, db.SelectContext(t.Context(), &productIDs, `
-				SELECT product_id FROM catalog_products WHERE sku=$1 ORDER BY product_id
-			`, "SKU-"+fixture.ExternalID))
-		}
-		_, err = db.ExecContext(t.Context(), `
-			UPDATE procurement_list_unit SET match_input_version='input-v1',
-				payment_kind=$4,payment_days=$5,required_delivery_days=$6,
-				offer_validity_days=$7,payment_terms=$8,vendor_product_ids=$9
-			WHERE (source,external_id,lot)=($1,$2,$3)
-		`, fixture.Source, fixture.ExternalID, lot, facts.PaymentKind, facts.PaymentDays,
-			facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms, productIDs)
-		require.NoError(t, err)
-	}
 }
 
 func seedTenderListSQLMatch(
@@ -570,10 +617,13 @@ func seedTenderListSQLMatch(
 	fixture tenderListSQLFixture,
 	lot string,
 	match tenderListSQLMatch,
+	settings entities.ProcurementFixtureSettings,
+	inputVersion string,
 ) {
 
 	t.Helper()
-	version, scope := "match-v1", "scope-v1"
+	version := matching.Digest(inputVersion, settings.QualificationVersion, "g1", settings.MatchingPipeline)
+	scope := matching.Digest(settings.MatchingPipeline, settings.QualificationVersion, "g1")
 	_, err := db.ExecContext(t.Context(), `
 		INSERT INTO procurement_match(source,external_id,lot,version,scope) VALUES($1,$2,$3,$4,$5)
 	`, fixture.Source, fixture.ExternalID, lot, version, scope)

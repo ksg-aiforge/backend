@@ -67,6 +67,9 @@ func (s *Storage) updateTenderListMatchingScope(ctx context.Context, index, gene
 			settings.MatchingPipeline, settings.QualificationVersion, generation,
 		)
 	}
+	if settings.MatchingScope == scope {
+		return nil
+	}
 	fingerprint := tenderListSettingsFingerprint(settings.QualificationVersion, scope)
 	if _, err = db.ExecContext(ctx, `
 		UPDATE procurement_list_projection SET matching_scope=$1,fingerprint=$2,updated_at=now()
@@ -77,14 +80,17 @@ func (s *Storage) updateTenderListMatchingScope(ctx context.Context, index, gene
 	if _, err = db.ExecContext(ctx, `
 		UPDATE procurement_list_unit SET match_input_version=NULL,payment_kind=$1,payment_days=NULL,
 			required_delivery_days=NULL,offer_validity_days=NULL,payment_terms=NULL,vendor_product_ids='{}',
-			payment_risk=3,vendor_risk=1,vendors='{}',vendor_sort=NULL,
-			score=CASE WHEN public_status='new' AND admission_state='admitted' THEN
+			list_payment_risk=3,list_vendor_risk=1,list_vendors='{}',list_vendor_sort=NULL,
+			list_score=CASE WHEN list_public_status='new' AND admission_state='admitted' THEN
 				(CASE WHEN contract_format='by_invoice' THEN 1 ELSE 0 END +
 				 CASE WHEN has_tech_spec=false THEN 1 ELSE 0 END) END,
-			queue_score=-coalesce(CASE WHEN public_status='new' AND admission_state='admitted' THEN
+			list_queue_score=-coalesce(CASE WHEN list_public_status='new' AND admission_state='admitted' THEN
 				(CASE WHEN contract_format='by_invoice' THEN 1 ELSE 0 END +
 				 CASE WHEN has_tech_spec=false THEN 1 ELSE 0 END) END,-1),
-			settings_fingerprint=$2
+			list_settings_fingerprint=$2
+		WHERE match_input_version IS NOT NULL OR cardinality(vendor_product_ids)>0
+		   OR payment_kind<>$1 OR payment_days IS NOT NULL OR required_delivery_days IS NOT NULL
+		   OR offer_validity_days IS NOT NULL OR payment_terms IS NOT NULL
 	`, tenderListUnknownPayment, fingerprint); err != nil {
 		return fmt.Errorf("invalidating tender list matching projection: %w", err)
 	}

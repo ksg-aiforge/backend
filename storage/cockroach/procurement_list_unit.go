@@ -14,6 +14,7 @@ import (
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/listing"
+	procurementmatching "git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 )
 
@@ -117,18 +118,18 @@ func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection
 	if processing || input.AdmissionState != string(entities.QualificationAdmitted) {
 		return result
 	}
-	score := 0
+	list_score := 0
 	if input.ContractFormat == "by_invoice" {
-		score++
+		list_score++
 	}
 	if input.HasTechSpec != nil && !*input.HasTechSpec {
-		score++
+		list_score++
 	}
 	if input.MatchCurrent && input.PaymentKind == "prepay" {
-		score++
+		list_score++
 	}
-	result.Score = &score
-	result.QueueScore = -score
+	result.Score = &list_score
+	result.QueueScore = -list_score
 	return result
 }
 
@@ -176,6 +177,132 @@ func tenderListSettingsFingerprint(qualificationVersion, matchingScope string) s
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(qualificationVersion+"\x00"+matchingScope)))
 }
 
+func (s *Storage) PrepareTenderListProjection(
+	ctx context.Context,
+	settings entities.ProcurementFixtureSettings,
+	force bool,
+) (bool, error) {
+
+	if settings.QualificationVersion == "" {
+		return false, errors.New("qualification pipeline version is required")
+	}
+	needed := false
+	err := s.RunInTx(ctx, func(ctx context.Context) error {
+		generation := ""
+		var err error
+		if settings.Index != "" {
+			generation, err = s.IndexGeneration(ctx, settings.Index)
+			if err != nil {
+				return fmt.Errorf("reading tender list catalog generation: %w", err)
+			}
+		}
+		scope := ""
+		if generation != "" && settings.MatchingPipeline != "" {
+			scope = procurementmatching.Digest(
+				settings.MatchingPipeline, settings.QualificationVersion, generation,
+			)
+		}
+		fingerprint := tenderListSettingsFingerprint(settings.QualificationVersion, scope)
+		var current tenderListProjectionSettings
+		err = s.connection(ctx).GetContext(ctx, &current, `
+			SELECT fingerprint,qualification_version,index_name,matching_pipeline,matching_scope,prepared
+			FROM procurement_list_projection WHERE singleton FOR UPDATE
+		`)
+		if !force && err == nil && current.Prepared && current.Fingerprint == fingerprint &&
+			current.QualificationVersion == settings.QualificationVersion && current.Index == settings.Index &&
+			current.MatchingPipeline == settings.MatchingPipeline && current.MatchingScope == scope {
+
+			return nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("locking tender list projection settings: %w", err)
+		}
+		needed = true
+		_, err = s.connection(ctx).ExecContext(ctx, `
+			UPSERT INTO procurement_list_projection (
+				singleton,fingerprint,qualification_version,index_name,matching_pipeline,matching_scope,prepared,updated_at
+			) VALUES (true,$1,$2,$3,$4,$5,false,now())
+		`, fingerprint, settings.QualificationVersion, settings.Index, settings.MatchingPipeline, scope)
+		if err != nil {
+			return fmt.Errorf("preparing tender list projection settings: %w", err)
+		}
+		if _, err = s.connection(ctx).ExecContext(ctx, `
+			UPDATE procurement_list_unit u SET list_visible=false
+			WHERE EXISTS (SELECT 1 FROM procurement p
+				WHERE (p.source,p.external_id)=(u.source,u.external_id)
+				  AND p.status NOT IN ('open','unknown'))
+		`); err != nil {
+			return fmt.Errorf("hiding terminal tender list units: %w", err)
+		}
+		return nil
+	})
+	return needed, err
+}
+
+func (s *Storage) CompleteTenderListProjection(
+	ctx context.Context,
+	settings entities.ProcurementFixtureSettings,
+) error {
+
+	return s.RunInTx(ctx, func(ctx context.Context) error {
+		var current tenderListProjectionSettings
+		if err := s.connection(ctx).GetContext(ctx, &current, `
+			SELECT fingerprint,qualification_version,index_name,matching_pipeline,matching_scope,prepared
+			FROM procurement_list_projection WHERE singleton FOR UPDATE
+		`); err != nil {
+			return fmt.Errorf("locking prepared tender list settings: %w", err)
+		}
+		if current.QualificationVersion != settings.QualificationVersion || current.Index != settings.Index ||
+			current.MatchingPipeline != settings.MatchingPipeline {
+
+			return errors.New("tender list projection settings changed during preparation")
+		}
+		var invalid bool
+		if err := s.connection(ctx).GetContext(ctx, &invalid, `
+			SELECT EXISTS (
+				SELECT 1 FROM procurement_list_unit u JOIN procurement p USING(source,external_id)
+				WHERE p.status IN ('open','unknown') AND u.list_settings_fingerprint<>$1
+			) OR EXISTS (
+				SELECT 1 FROM procurement p WHERE p.status IN ('open','unknown')
+				  AND coalesce(p.summary->>'deadline','')<>''
+				  AND NOT EXISTS (SELECT 1 FROM procurement_list_unit u
+					WHERE (u.source,u.external_id)=(p.source,p.external_id))
+			)
+		`, current.Fingerprint); err != nil {
+			return fmt.Errorf("validating tender list projection: %w", err)
+		}
+		if invalid {
+			return errors.New("tender list projection preparation is incomplete")
+		}
+		if _, err := s.connection(ctx).ExecContext(ctx, `
+			UPDATE procurement_list_projection SET prepared=true,updated_at=now()
+			WHERE singleton AND fingerprint=$1
+		`, current.Fingerprint); err != nil {
+			return fmt.Errorf("completing tender list projection: %w", err)
+		}
+		return nil
+	})
+}
+
+// RebuildTenderListProjection updates only list scalars already owned by the
+// event-maintained procurement, qualification, matching, and catalog state.
+func (s *Storage) RebuildTenderListProjection(ctx context.Context, key entities.ProcurementKey) error {
+	return s.RunInTx(ctx, func(ctx context.Context) error {
+		var present bool
+		err := s.connection(ctx).GetContext(ctx, &present, `
+			SELECT true FROM procurement
+			WHERE (source,external_id)=($1,$2) AND status IN ('open','unknown') FOR UPDATE
+		`, key.Source, key.ExternalID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("locking tender list projection: %w", err)
+		}
+		return s.refreshTenderListProjection(ctx, key)
+	})
+}
+
 func normalizeTenderListVendors(values []string) []string {
 	result := make([]string, 0, len(values))
 	for _, value := range values {
@@ -206,7 +333,7 @@ type tenderListProjectionRow struct {
 	PaymentKind          string          `db:"payment_kind"`
 	PaymentDays          *int            `db:"payment_days"`
 	MatchCurrent         bool            `db:"match_current"`
-	VendorsJSON          json.RawMessage `db:"vendors"`
+	VendorsJSON          json.RawMessage `db:"list_vendors"`
 	ContractFormat       string          `db:"contract_format"`
 	HasTechSpec          *bool           `db:"has_tech_spec"`
 	PublishedNano        *int64          `db:"published_unix_nano"`
@@ -223,7 +350,7 @@ func (s *Storage) refreshTenderListProjection(ctx context.Context, key entities.
 	`)
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err = db.ExecContext(ctx, `
-			UPDATE procurement_list_unit SET list_visible=false,settings_fingerprint=''
+			UPDATE procurement_list_unit SET list_visible=false,list_settings_fingerprint=''
 			WHERE (source,external_id)=($1,$2)
 		`, key.Source, key.ExternalID)
 		return err
@@ -240,12 +367,12 @@ func (s *Storage) refreshTenderListProjection(ctx context.Context, key entities.
 			 AND q.retry_at IS NULL AND coalesce(jsonb_array_length(q.admission),0)>0) AS qualification_current,
 			coalesce(u.admission_state,'') AS admission_state,
 			coalesce(u.evaluation_state,'') AS evaluation_state,u.nmc,u.payment_kind,u.payment_days,
-			(u.match_input_version=q.input_version AND m.source IS NOT NULL
-			 AND coalesce(root.done,false) AND coalesce(root.reason,'')='') AS match_current,
-			coalesce((SELECT jsonb_agg(DISTINCT product.vendor_slug ORDER BY product.vendor_slug)
+			coalesce(u.match_input_version=q.input_version AND m.source IS NOT NULL
+			 AND coalesce(root.done,false) AND coalesce(root.reason,'')='',false) AS match_current,
+			to_jsonb(ARRAY(SELECT DISTINCT product.vendor_slug
 				FROM unnest(u.vendor_product_ids) ids(product_id)
 				JOIN catalog_products product ON product.product_id=ids.product_id
-				WHERE product.vendor_slug<>''),'[]'::JSONB) AS vendors,
+				WHERE product.vendor_slug<>'' ORDER BY product.vendor_slug)) AS list_vendors,
 			u.contract_format,u.has_tech_spec,u.published_unix_nano,p.last_seen,u.lot_number
 		FROM procurement_list_unit u
 		JOIN procurement p USING(source,external_id)
@@ -259,16 +386,16 @@ func (s *Storage) refreshTenderListProjection(ctx context.Context, key entities.
 		return fmt.Errorf("reading tender list projection facts: %w", err)
 	}
 	for _, row := range rows {
-		var vendors []string
-		if err = json.Unmarshal(row.VendorsJSON, &vendors); err != nil {
-			return fmt.Errorf("decoding tender list vendors: %w", err)
+		var list_vendors []string
+		if err = json.Unmarshal(row.VendorsJSON, &list_vendors); err != nil {
+			return fmt.Errorf("decoding tender list list_vendors: %w", err)
 		}
 		projection := projectTenderListUnit(tenderListProjectionInput{
 			ProcurementStatus: row.ProcurementStatus, AnalysisPending: row.AnalysisPending,
 			QualificationPresent: row.QualificationPresent, QualificationCurrent: row.QualificationCurrent,
 			AdmissionState: row.AdmissionState, EvaluationState: row.EvaluationState, NMC: row.NMC,
 			PaymentKind: row.PaymentKind, PaymentDays: row.PaymentDays, MatchCurrent: row.MatchCurrent,
-			Vendors: normalizeTenderListVendors(vendors), ContractFormat: row.ContractFormat,
+			Vendors: normalizeTenderListVendors(list_vendors), ContractFormat: row.ContractFormat,
 			HasTechSpec: row.HasTechSpec,
 		})
 		published := row.LastSeen.UnixNano()
@@ -280,10 +407,10 @@ func (s *Storage) refreshTenderListProjection(ctx context.Context, key entities.
 			lotNumber = *row.LotNumber
 		}
 		if _, err = db.ExecContext(ctx, `
-			UPDATE procurement_list_unit SET list_visible=$4,public_status=$5,status_rank=$6,
-				score=$7,queue_score=$8,queue_nmc=$9,payment_risk=$10,vendor_risk=$11,
-				vendors=$12,vendor_sort=$13,effective_published_unix_nano=$14,
-				effective_lot_number=$15,settings_fingerprint=$16
+			UPDATE procurement_list_unit SET list_visible=$4,list_public_status=$5,list_status_rank=$6,
+				list_score=$7,list_queue_score=$8,list_queue_nmc=$9,list_payment_risk=$10,list_vendor_risk=$11,
+				list_vendors=$12,list_vendor_sort=$13,list_published_unix_nano=$14,
+				list_lot_number=$15,list_settings_fingerprint=$16
 			WHERE (source,external_id,lot)=($1,$2,$3)
 		`, key.Source, key.ExternalID, row.Lot, projection.Visible, projection.PublicStatus,
 			projection.StatusRank, projection.Score, projection.QueueScore, projection.QueueNMC,

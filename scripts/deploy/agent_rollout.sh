@@ -12,9 +12,9 @@ fail() {
 : "${HELM_TIMEOUT:?Missing rollout timeout}"
 
 readonly capability_key=ai-forge/status-writer capability_value=events-v1
-readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000013
+readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000014
 readonly cutover_marker=ai-forge-agent-status-writer-cutover
-readonly tender_state_marker=ai-forge-agent-tender-state-000013
+readonly tender_state_marker=ai-forge-agent-tender-state-000014
 
 kube() {
   kubectl --namespace "$NAMESPACE" "$@"
@@ -51,7 +51,7 @@ wait_for_deletion() {
 }
 
 prepare() {
-  local marker_json pending=false reconcile_needed=false tender_state_json tender_state_complete=false
+  local marker_json pending=false reconcile_needed=true tender_state_json tender_state_complete=false
   local deployment uid marker tender_state_capability replicas replica_sets replica_set_uids pods state
   marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
     fail 'Status-writer cutover marker is unavailable'
@@ -169,6 +169,7 @@ verify() {
 
 reconcile() {
   local pod=$1 marker_json tender_state_json writer_pending=false tender_state_pending=false
+  local -a reconcile_args=()
   [[ $pod == pod/* ]] || fail 'Current writer pod identity is invalid'
   marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
     fail 'Status-writer cutover marker is unavailable'
@@ -184,12 +185,10 @@ reconcile() {
       fail 'Tender-state migration marker is invalid'
   else
     tender_state_pending=true
-  fi
-  if ! $writer_pending && ! $tender_state_pending; then
-    fail 'No pending tender-state reconciliation is recorded'
+    reconcile_args+=(--force)
   fi
   kube exec "$pod" -c "$PROJECT_NAME" -- \
-    ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml ||
+    ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml "${reconcile_args[@]}" ||
     fail 'Tender state reconciliation failed; the transition remains pending'
   if $tender_state_pending; then
     kube create configmap "$tender_state_marker" --from-literal=state=complete >/dev/null ||
