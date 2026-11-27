@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -282,6 +283,7 @@ func parseCard(
 			record.Deadline = date
 		}
 	}
+	applyCardFields(&record, root)
 	for link := range source.Elements(root, "a") {
 		ref := source.Attr(link, "href")
 		if strings.HasSuffix(ref, "/documentation") && strings.Contains(ref, query.Key.ExternalID) {
@@ -293,6 +295,131 @@ func parseCard(
 	}
 
 	return record, nil, nil
+}
+
+const (
+	fieldTitle    = "Наименование закупки"
+	fieldMethod   = "Способ определения поставщика"
+	fieldPrice    = "Начальная (максимальная) цена"
+	fieldDeadline = "Дата и время окончания срока подачи заявок"
+	fieldOrg      = "Наименование организации"
+	fieldIKZ      = "Идентификационный код закупки"
+	genericTitle  = "Сведения о закупке"
+	ikzLength     = 36
+	// personal data of a responsible officer is never copied into card properties.
+	fieldContact = "Ответственный сотрудник"
+)
+
+var cardZone = regexp.MustCompile(`\((?:МСК|MSK)([+-]\d{2}:\d{2})\)`)
+
+// applyCardFields reads the label/value pairs of the current card markup and the
+// ОКПД2 class encoded in the IKZ.
+func applyCardFields(record *entities.ProcurementCard, root *html.Node) {
+	fields := make(map[string]string)
+	for node := range source.Elements(root, "") {
+		if source.Attr(node, "data-slot") != "field-root" {
+			continue
+		}
+		var label *html.Node
+		for child := range source.Elements(node, "label") {
+			if source.Attr(child, "data-slot") == "field-label" {
+				label = child
+				break
+			}
+		}
+		if label == nil {
+			continue
+		}
+		name := source.Text(label)
+		value := strings.TrimSpace(strings.TrimPrefix(source.Text(node), name))
+		if _, exists := fields[name]; name == "" || value == "" || name == fieldContact || exists {
+			continue
+		}
+		fields[name] = value
+	}
+	if len(fields) > 0 && record.Properties == nil {
+		record.Properties = make(map[string]string, len(fields)+2)
+	}
+	for name, value := range fields {
+		record.Properties[name] = value
+	}
+
+	if title := fields[fieldTitle]; title != "" && (record.Title == "" || strings.HasPrefix(record.Title, genericTitle)) {
+		record.Title = title
+	}
+	if method := fields[fieldMethod]; method != "" {
+		record.Kind = method
+	}
+	if price := parsePrice(fields[fieldPrice]); price != nil {
+		record.Price, record.InitialPrice = price, price
+	}
+	if deadline := cardDate(fields[fieldDeadline]); deadline != nil {
+		record.Deadline = deadline
+	}
+	if org := fields[fieldOrg]; org != "" {
+		name, inn, _ := strings.Cut(org, "•")
+		record.Organizer.Name = strings.TrimSpace(name)
+		record.Organizer.INN = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(inn), "ИНН"))
+	}
+	if ikz := cardIKZ(root); ikz != "" {
+		if record.Properties == nil {
+			record.Properties = make(map[string]string, 2)
+		}
+		record.Properties["ikz"] = ikz
+		if class := ikzOKPD2Class(ikz); class != "" {
+			record.Properties["okpd2Class"] = class
+		}
+	}
+}
+
+// cardDate parses "07.12.2026 • 09:00 (МСК+00:00)" where the offset is relative to Moscow time.
+func cardDate(value string) *time.Time {
+	value = strings.ReplaceAll(value, "•", " ")
+	zone := cardZone.FindStringSubmatch(value)
+	if zone == nil {
+		return nil
+	}
+	moment := source.ParseMoscowDate(strings.TrimSpace(cardZone.ReplaceAllString(value, "")))
+	offset, err := time.Parse("-07:00", zone[1])
+	if moment == nil || err != nil {
+		return nil
+	}
+	_, seconds := offset.Zone()
+	utc := moment.Add(-time.Duration(seconds) * time.Second)
+
+	return &utc
+}
+
+// cardIKZ finds the IKZ, which the page renders as a label followed by a plain span.
+func cardIKZ(root *html.Node) string {
+	for label := range source.Elements(root, "div") {
+		if source.Attr(label, "data-slot") != "text" || source.Text(label) != fieldIKZ {
+			continue
+		}
+		for sibling := label.NextSibling; sibling != nil; sibling = sibling.NextSibling {
+			if sibling.Type != html.ElementNode {
+				continue
+			}
+			ikz := source.Text(sibling)
+			if len(ikz) != ikzLength || strings.Trim(ikz, "0123456789") != "" {
+				return ""
+			}
+
+			return ikz
+		}
+	}
+
+	return ""
+}
+
+// ikzOKPD2Class returns "62.02" for an IKZ with positions 30-33 "6202"; "0000" means several classes.
+func ikzOKPD2Class(ikz string) string {
+	code := ikz[29:33]
+	if code == "0000" {
+		return ""
+	}
+
+	return code[:2] + "." + code[2:]
 }
 
 func currentStage(root *html.Node) string {

@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,4 +144,65 @@ func TestSummaryTakesRegistryRowFields(t *testing.T) {
 	require.Nil(t, second.InitialPrice)
 	require.Nil(t, second.Deadline)
 	require.Empty(t, second.CustomerName)
+}
+
+func serveCard(t *testing.T, page string) source.Card {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/documentation") {
+			_, _ = w.Write([]byte(`<html></html>`))
+			return
+		}
+		_, _ = w.Write([]byte(page))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key: entities.ProcurementKey{Source: ID, ExternalID: "0306300054126000093"},
+		URL: server.URL + "/44/procedure/ea21/0306300054126000093",
+	})
+	require.NoError(t, err)
+
+	return card
+}
+
+func TestCardReadsFieldPairsAndIKZClass(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/card.html")
+	require.NoError(t, err)
+
+	record := serveCard(t, string(fixture)).Record
+	require.Equal(t, "Оказание услуг по предоставлению сертификатов технической поддержки программного комплекса ViPNet",
+		record.Title)
+	require.NotNil(t, record.Price)
+	require.Equal(t, "402983.33", *record.Price)
+	require.NotNil(t, record.InitialPrice)
+	require.Equal(t, "402983.33", *record.InitialPrice)
+	require.NotNil(t, record.Deadline)
+	require.Equal(t, time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC), *record.Deadline)
+	require.Equal(t, "Электронный аукцион", record.Kind)
+	require.Equal(t, "1001105551", record.Organizer.INN)
+	require.Contains(t, record.Organizer.Name, "ДЕТСКАЯ ПОЛИКЛИНИКА")
+	require.Equal(t, "Российский рубль", record.Properties["Валюта"])
+	require.Equal(t, "262100110555110010100100980936202244", record.Properties["ikz"])
+	require.Equal(t, "62.02", record.Properties["okpd2Class"])
+	require.NotContains(t, record.Properties, "Ответственный сотрудник")
+}
+
+func TestCardIKZWithSeveralClassesGivesNoSignal(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/card.html")
+	require.NoError(t, err)
+	page := strings.ReplaceAll(string(fixture), "262100110555110010100100980936202244", "262100110555110010100100980930000244")
+
+	record := serveCard(t, page).Record
+	require.Equal(t, "262100110555110010100100980930000244", record.Properties["ikz"])
+	require.NotContains(t, record.Properties, "okpd2Class")
+}
+
+func TestCardKeepsTimeTagDeadlineWithoutFields(t *testing.T) {
+	record := serveCard(t, `<h1>Test</h1><time datetime="2026-12-01 10:00:00">x</time>`).Record
+	require.Equal(t, "Test", record.Title)
+	require.NotNil(t, record.Deadline)
+	require.Empty(t, record.Properties)
 }
