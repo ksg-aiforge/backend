@@ -8,9 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
+
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	meili "git.limits.run/ksg/ai_forge/backend/storage/meilisearch"
-	"time"
 )
 
 type indexSource interface {
@@ -25,7 +26,13 @@ type indexWriter interface {
 	Verify(context.Context, int64, meili.Document) error
 }
 
-func BuildSearchIndex(parent context.Context, source indexSource, index indexWriter, name, providerKey string) (err error) {
+func BuildSearchIndex(
+	parent context.Context,
+	source indexSource,
+	index indexWriter,
+	name, providerKey string,
+) (err error) {
+
 	ctx, cancel := context.WithTimeout(parent, 3*time.Hour)
 	defer cancel()
 	attempt := rand.Text()
@@ -55,18 +62,11 @@ func BuildSearchIndex(parent context.Context, source indexSource, index indexWri
 		if len(products) == 0 {
 			break
 		}
-		docs := make([]meili.Document, 0, len(products))
-		for _, p := range products {
-			if p.ProductID <= after || p.RemovedAt != nil {
-				return errors.New("inconsistent catalog page")
-			}
-			after = p.ProductID
-			doc := meili.ProductDocument(p)
-			if err = encoder.Encode(doc); err != nil {
-				return err
-			}
-			docs = append(docs, doc)
+		docs, last, e := indexPage(products, after, encoder)
+		if e != nil {
+			return e
 		}
+		after = last
 		if count == 0 {
 			probe = docs[0]
 			if err = index.Reset(ctx, providerKey); err != nil {
@@ -85,4 +85,25 @@ func BuildSearchIndex(parent context.Context, source indexSource, index indexWri
 		return err
 	}
 	return source.FinishIndex(ctx, name, attempt, hex.EncodeToString(digest.Sum(nil)), count)
+}
+
+func indexPage(
+	products []entities.CatalogProduct,
+	after int64,
+	encoder *json.Encoder,
+) ([]meili.Document, int64, error) {
+
+	docs := make([]meili.Document, 0, len(products))
+	for _, p := range products {
+		if p.ProductID <= after || p.RemovedAt != nil {
+			return nil, after, errors.New("inconsistent catalog page")
+		}
+		after = p.ProductID
+		doc := meili.ProductDocument(p)
+		if err := encoder.Encode(doc); err != nil {
+			return nil, after, err
+		}
+		docs = append(docs, doc)
+	}
+	return docs, after, nil
 }

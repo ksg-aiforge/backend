@@ -84,9 +84,10 @@ type QualificationAdmission struct {
 }
 
 type QualificationDocument struct {
-	File   ProcurementFile    `json:"file"`
-	Object *ProcurementObject `json:"object,omitempty"`
-	State  string             `json:"state"`
+	SharedAcrossLots bool               `json:"-"`
+	File             ProcurementFile    `json:"file"`
+	Object           *ProcurementObject `json:"object,omitempty"`
+	State            string             `json:"state"`
 }
 
 type QualificationInput struct {

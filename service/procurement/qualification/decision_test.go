@@ -84,3 +84,18 @@ func TestCheckCardUsesTektorgLotInitialPrice(t *testing.T) {
 	card.Key.Source = "other"
 	require.Equal(t, entities.QualificationUnknown, CheckCard(card, time.Time{}).Conditions[nmcIndex].Verdict)
 }
+
+func TestMatchingCeilingFromConfirmedDocument(t *testing.T) {
+	d := entities.QualificationAdmission{
+		Conditions: []entities.QualificationCheck{
+			{
+				Code:     entities.QualificationNMC,
+				Verdict:  entities.QualificationYes,
+				Evidence: []entities.QualificationEvidence{{Source: "specification", Quote: "НМЦ: 120 000,50 руб."}},
+			},
+		},
+	}
+	got := MatchingCeiling(entities.ProcurementCard{}, d)
+	require.NotNil(t, got)
+	require.Equal(t, "120000.50", *got)
+}

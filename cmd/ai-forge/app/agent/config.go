@@ -9,9 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"git.limits.run/ksg/ai_forge/backend/storage/meilisearch"
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
+
+	"git.limits.run/ksg/ai_forge/backend/storage/meilisearch"
 
 	"git.limits.run/ksg/ai_forge/backend/pkg/cockroach"
 	"git.limits.run/ksg/ai_forge/backend/pkg/health"
@@ -61,8 +62,9 @@ type Schedule struct {
 }
 
 type ProcurementConfig struct {
+	Schedule `yaml:",inline"`
+
 	MatchingWorkers int `yaml:"matchingWorkers"`
-	Schedule        `yaml:",inline"`
 
 	Sources              []SourceConfig       `yaml:"sources"`
 	AllowPartialSources  bool                 `yaml:"allowPartialSources"`

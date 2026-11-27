@@ -28,35 +28,41 @@ type Config struct {
 	TemplateBytes   int    `yaml:"templateBytes"`
 }
 type Storage struct {
-	client *http.Client
-	cfg    Config
-	base   string
-	key    string
+	embeddingEndpoint string
+	client            *http.Client
+	cfg               Config
+	base              string
+	key               string
 }
 
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 func New(c Config, key string) (*Storage, error) {
 	u, err := url.Parse(c.URL)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil ||
+		u.RawQuery != "" ||
+		u.Fragment != "" {
+
 		return nil, errors.New("invalid Meilisearch URL")
 	}
 	if !identifier.MatchString(c.Index) || !identifier.MatchString(c.Embedder) || key == "" {
 		return nil, errors.New("search index, embedder and access key required")
 	}
-	if c.Limit == 0 {
-		c.Limit = 20
-	}
-	if c.ExpandBelow == 0 {
-		c.ExpandBelow = 5
-	}
-	if c.TemplateBytes == 0 {
-		c.TemplateBytes = 2048
-	}
-	if c.Limit < 1 || c.Limit > 100 || c.ExpandBelow < 1 || c.ExpandBelow > c.Limit || c.TemplateBytes < 1 || c.TemplateBytes > 8192 {
+	c = c.withDefaults()
+	if c.Limit < 1 || c.Limit > 100 || c.ExpandBelow < 1 || c.ExpandBelow > c.Limit || c.TemplateBytes < 1 ||
+		c.TemplateBytes > 8192 {
+
 		return nil, errors.New("invalid search limits")
 	}
-	return &Storage{client: &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, cfg: c, key: key, base: strings.TrimRight(c.URL, "/")}, nil
+	return &Storage{embeddingEndpoint: "https://openrouter.ai/api/v1/embeddings",
+		client: &http.Client{
+			Timeout:       45 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		cfg:  c,
+		key:  key,
+		base: strings.TrimRight(c.URL, "/"),
+	}, nil
 }
 func ReadKey(path string) (string, error) {
 	b, err := os.ReadFile(path)
@@ -87,19 +93,24 @@ func (s *Storage) call(ctx context.Context, method, path string, in, out any) er
 		}
 		body = bytes.NewReader(b)
 	}
+	// The origin is deployment configuration. Paths use validated index names or numeric task IDs.
+	//nolint:gosec // G704: only the configured search service receives these requests.
 	req, err := http.NewRequestWithContext(ctx, method, s.base+path, body)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.key)
 	req.Header.Set("Content-Type", "application/json")
+	//nolint:gosec // G704: redirects are disabled on this fixed-origin client.
 	res, err := s.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("requesting search service: %w", err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
-		var problem struct{ Code string }
+		var problem struct {
+			Code string `json:"code"`
+		}
 		_ = json.NewDecoder(io.LimitReader(res.Body, 32<<10)).Decode(&problem)
 		return httpError{res.StatusCode, problem.Code}
 	}
@@ -124,7 +135,9 @@ func (s *Storage) task(ctx context.Context, method, path string, in any) error {
 	for {
 		var t struct {
 			Status string
-			Error  struct{ Code string }
+			Error  struct {
+				Code string `json:"code"`
+			}
 		}
 		if err := s.call(ctx, "GET", fmt.Sprintf("/tasks/%d", *submitted.UID), nil, &t); err != nil {
 			return err
@@ -144,6 +157,21 @@ func (s *Storage) task(ctx context.Context, method, path string, in any) error {
 	}
 }
 
-func (s *Storage) SearchVersion() string {
+func (c Config) SearchVersion() string {
+	c = c.withDefaults()
+	s := Storage{cfg: c}
 	return fmt.Sprintf("%s/%d/%d/hybrid-0.5", s.Identity(), s.cfg.Limit, s.cfg.ExpandBelow)
+}
+
+func (c Config) withDefaults() Config {
+	if c.Limit == 0 {
+		c.Limit = 20
+	}
+	if c.ExpandBelow == 0 {
+		c.ExpandBelow = 5
+	}
+	if c.TemplateBytes == 0 {
+		c.TemplateBytes = 2048
+	}
+	return c
 }

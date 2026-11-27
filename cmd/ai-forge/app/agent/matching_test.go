@@ -1,14 +1,15 @@
 package agent
 
 import (
-	"github.com/stretchr/testify/require"
 	"log/slog"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestDisabledMatchingHasNoDependencies(t *testing.T) {
-	ss, close, err := matchingServices(&Config{}, slog.Default(), nil, nil)
+	ss, closeMatching, err := matchingServices(&Config{}, slog.Default(), nil, nil)
 	require.NoError(t, err)
 	require.Empty(t, ss)
-	require.Nil(t, close)
+	require.Nil(t, closeMatching)
 }

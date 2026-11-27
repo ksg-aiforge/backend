@@ -149,6 +149,12 @@ case $operation in
     fi
     ;;
   search-index)
+    kube get deployment ai-forge-agent -o json | jq -e --arg config "$PLATFORM_CONFIG_NAME" '
+      .status.observedGeneration == .metadata.generation and
+      .status.updatedReplicas == .spec.replicas and
+      .status.replicas == .spec.replicas and
+      any(.spec.template.spec.volumes[]; .name == "config" and .configMap.name == $config)
+    ' >/dev/null || die 'Agent rollout or mounted configuration does not match this release'
     check_revision
     check_legacy
     kube get jobs -l app.kubernetes.io/component=import -o json | jq -e '

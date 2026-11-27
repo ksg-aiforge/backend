@@ -3,11 +3,13 @@ package catalog
 import (
 	"context"
 	"errors"
-	"git.limits.run/ksg/ai_forge/backend/entities"
-	meili "git.limits.run/ksg/ai_forge/backend/storage/meilisearch"
-	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	meili "git.limits.run/ksg/ai_forge/backend/storage/meilisearch"
 )
 
 type indexFixture struct {
@@ -16,7 +18,13 @@ type indexFixture struct {
 	count    int
 }
 
-func (f *indexFixture) ProductsAfter(_ context.Context, after int64, _ int, unpriced bool) ([]entities.CatalogProduct, error) {
+func (f *indexFixture) ProductsAfter(
+	_ context.Context,
+	after int64,
+	_ int,
+	unpriced bool,
+) ([]entities.CatalogProduct, error) {
+
 	if after != 0 {
 		return nil, nil
 	}

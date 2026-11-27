@@ -37,7 +37,7 @@ func NewCommand(version string) *cobra.Command {
 		},
 	}
 	flags.Register(command.PersistentFlags())
-	command.AddCommand(matchingResultCommand(&flags))
+	command.AddCommand(matchingResultCommand(&flags), evaluateMatchingCommand())
 
 	return command
 }

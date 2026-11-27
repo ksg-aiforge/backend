@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"git.limits.run/ksg/ai_forge/backend/entities"
+	"slices"
 	"strings"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
 )
 
 const model = "openai/text-embedding-3-small"
@@ -55,12 +57,37 @@ func (s *Storage) Reset(ctx context.Context, providerKey string) error {
 	default:
 		return err
 	}
-	if err = s.task(ctx, "POST", "/indexes", map[string]string{"uid": s.cfg.Index, "primaryKey": "product_id"}); err != nil {
+	if err = s.task(
+		ctx,
+		"POST",
+		"/indexes",
+		map[string]string{"uid": s.cfg.Index, "primaryKey": "product_id"},
+	); err != nil {
 		return err
 	}
-	embed := map[string]any{"source": "rest", "url": "https://openrouter.ai/api/v1/embeddings", "apiKey": providerKey, "dimensions": 1536, "documentTemplate": "{{doc.embedding_text}}", "documentTemplateMaxBytes": s.cfg.TemplateBytes,
-		"request": map[string]any{"model": model, "input": []string{"{{text}}", "{{..}}"}}, "response": map[string]any{"data": []any{map[string]string{"embedding": "{{embedding}}"}, "{{..}}"}}}
-	return s.task(ctx, "PATCH", s.indexPath()+"/settings", map[string]any{"embedders": map[string]any{s.cfg.Embedder: embed}, "filterableAttributes": []string{"sku"}, "searchableAttributes": []string{"name", "sku", "vendor", "embedding_text"}})
+	embed := map[string]any{
+		"source":                   "rest",
+		"url":                      s.embeddingEndpoint,
+		"apiKey":                   providerKey,
+		"dimensions":               1536,
+		"documentTemplate":         "{{doc.embedding_text}}",
+		"documentTemplateMaxBytes": s.cfg.TemplateBytes,
+		"request": map[string]any{
+			"model": model,
+			"input": []string{"{{text}}", "{{..}}"},
+		},
+		"response": map[string]any{"data": []any{map[string]string{"embedding": "{{embedding}}"}, "{{..}}"}},
+	}
+	return s.task(
+		ctx,
+		"PATCH",
+		s.indexPath()+"/settings",
+		map[string]any{
+			"embedders":            map[string]any{s.cfg.Embedder: embed},
+			"filterableAttributes": []string{"sku"},
+			"searchableAttributes": []string{"name", "sku", "vendor", "embedding_text"},
+		},
+	)
 }
 func (s *Storage) Upload(ctx context.Context, docs []Document) error {
 	return s.task(ctx, "POST", s.indexPath()+"/documents", docs)
@@ -74,7 +101,21 @@ func (s *Storage) Verify(ctx context.Context, count int64, probe Document) error
 		return err
 	}
 	if count < 1 || stats.NumberOfDocuments != count || stats.NumberOfEmbeddedDocuments != count {
-		return fmt.Errorf("index verification: expected %d, documents %d, embedded %d", count, stats.NumberOfDocuments, stats.NumberOfEmbeddedDocuments)
+		return fmt.Errorf(
+			"index verification: expected %d, documents %d, embedded %d",
+			count,
+			stats.NumberOfDocuments,
+			stats.NumberOfEmbeddedDocuments,
+		)
+	}
+	if probe.SKU != "" {
+		ids, e := s.Search(ctx, entities.CatalogQuery{SKU: probe.SKU})
+		if e != nil {
+			return e
+		}
+		if !slices.Contains(ids, probe.ID) {
+			return errors.New("exact SKU verification did not return the indexed product")
+		}
 	}
 	ids, err := s.Search(ctx, entities.CatalogQuery{Specific: probe.Name})
 	if err != nil {

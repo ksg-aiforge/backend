@@ -5,8 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"git.limits.run/ksg/ai_forge/backend/entities"
 	"time"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
 )
 
 func (s *Storage) BeginIndex(ctx context.Context, name, attempt string, until time.Time) error {
@@ -37,7 +38,8 @@ func (s *Storage) FinishIndex(ctx context.Context, name, attempt, generation str
 }
 func (s *Storage) IndexGeneration(ctx context.Context, name string) (string, error) {
 	var v string
-	err := s.connection(ctx).GetContext(ctx, &v, `SELECT generation FROM catalog_search_index WHERE name=$1 AND completed_at IS NOT NULL AND document_count>0`, name)
+	err := s.connection(ctx).
+		GetContext(ctx, &v, `SELECT generation FROM catalog_search_index WHERE name=$1 AND completed_at IS NOT NULL AND document_count>0`, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -48,7 +50,8 @@ func (s *Storage) CatalogByIDs(ctx context.Context, ids []int64) ([]entities.Cat
 		return nil, nil
 	}
 	var rows []catalogProductRow
-	err := s.connection(ctx).SelectContext(ctx, &rows, `SELECT product_id,url,vendor_slug,vendor,sku,name,type,category1,category2,price::STRING AS price,has_vat,vat_percent,min_quantity,description,params,images,raw_key,parser_version,fetched_at,removed_at FROM catalog_products WHERE removed_at IS NULL AND product_id=ANY($1)`, ids)
+	err := s.connection(ctx).
+		SelectContext(ctx, &rows, `SELECT product_id,url,vendor_slug,vendor,sku,name,type,category1,category2,price::STRING AS price,has_vat,vat_percent,min_quantity,description,params,images,raw_key,parser_version,fetched_at,removed_at FROM catalog_products WHERE removed_at IS NULL AND product_id=ANY($1)`, ids)
 	if err != nil {
 		return nil, err
 	}

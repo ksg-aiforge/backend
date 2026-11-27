@@ -1,5 +1,5 @@
 CREATE TABLE procurement_match (
- source STRING NOT NULL, external_id STRING NOT NULL, lot STRING NOT NULL, version STRING NOT NULL,
+ source STRING NOT NULL, external_id STRING NOT NULL, lot STRING NOT NULL, version STRING NOT NULL, scope STRING NOT NULL,
  PRIMARY KEY(source,external_id,lot)
 );
 CREATE TABLE procurement_match_work (
@@ -15,5 +15,5 @@ CREATE TABLE procurement_match_call (
  source STRING NOT NULL, external_id STRING NOT NULL, lot STRING NOT NULL, unit STRING NOT NULL, call_key STRING NOT NULL,
  attempts INT NOT NULL DEFAULT 0, response JSONB,
  PRIMARY KEY(source,external_id,lot,unit,call_key),
- FOREIGN KEY(source,external_id,lot,unit) REFERENCES procurement_match_work ON DELETE CASCADE
+ FOREIGN KEY(source,external_id) REFERENCES procurement ON DELETE CASCADE
 );

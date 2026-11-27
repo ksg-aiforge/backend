@@ -2,16 +2,19 @@ package matching
 
 import (
 	"fmt"
-	"git.limits.run/ksg/ai_forge/backend/entities"
 	"math/big"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
 )
 
 type Component struct {
+	VATAmount  string    `json:"vatRub,omitempty"`
 	ProductID  int64     `json:"productId"`
 	SKU        string    `json:"sku"`
 	Name       string    `json:"name"`
@@ -24,12 +27,13 @@ type Component struct {
 	CheckedAt  time.Time `json:"checkedAt"`
 }
 type Quote struct {
-	Components []Component `json:"components"`
-	Total      string      `json:"totalRub,omitempty"`
-	Coverage   int64       `json:"coverage,omitempty"`
-	Excess     int64       `json:"excess,omitempty"`
-	VATKnown   bool        `json:"vatKnown"`
-	Equivalent bool        `json:"equivalent"`
+	ReplacementReason string      `json:"replacementReason,omitempty"`
+	Components        []Component `json:"components"`
+	Total             string      `json:"totalRub,omitempty"`
+	Coverage          int64       `json:"coverage,omitempty"`
+	Excess            int64       `json:"excess,omitempty"`
+	VATKnown          bool        `json:"vatKnown"`
+	Equivalent        bool        `json:"equivalent"`
 }
 type LineMatch struct {
 	State      string                `json:"state"`
@@ -61,7 +65,12 @@ func oneInt(s string) int64 {
 func metric(s string) string {
 	s = strings.ToLower(s)
 	switch {
-	case strings.Contains(s, "устрой"), strings.Contains(s, "рабочих стан"), strings.Contains(s, "рабочую стан"), strings.Contains(s, "компьютер"), strings.Contains(s, "пк"), strings.Contains(s, "device"):
+	case strings.Contains(s, "устрой"),
+		strings.Contains(s, "рабочих стан"),
+		strings.Contains(s, "рабочую стан"),
+		strings.Contains(s, "компьютер"),
+		strings.Contains(s, "пк"),
+		strings.Contains(s, "device"):
 		return "device"
 	case strings.Contains(s, "пользоват"), strings.Contains(s, "user"):
 		return "user"
@@ -77,7 +86,9 @@ func capacity(p entities.CatalogProduct, want string) int64 {
 		if metric(label+" "+kv.Value) != want || want == "" {
 			continue
 		}
-		if strings.Contains(label, "кол") || strings.Contains(label, "к-во") || strings.Contains(label, "capacity") || strings.Contains(label, "число") {
+		if strings.Contains(label, "кол") || strings.Contains(label, "к-во") || strings.Contains(label, "capacity") ||
+			strings.Contains(label, "число") {
+
 			if n := oneInt(kv.Value); n > 0 {
 				return n
 			}
@@ -88,122 +99,173 @@ func capacity(p entities.CatalogProduct, want string) int64 {
 func stackable(p entities.CatalogProduct) bool {
 	for _, kv := range p.Params {
 		s := strings.ToLower(strings.TrimSpace(kv.Value))
-		if s == "права лицензий суммируются" || s == "допускается суммирование лицензий" || (strings.EqualFold(kv.Name, "Суммирование лицензий") && s == "да") {
+		if s == "права лицензий суммируются" || s == "допускается суммирование лицензий" ||
+			(strings.EqualFold(kv.Name, "Суммирование лицензий") && s == "да") {
+
 			return true
 		}
 	}
 	return false
 }
 
-// quoteOption computes quantities from confirmed licensing facts. Monetary
-// arithmetic uses exact catalog decimals throughout.
-func quoteOption(line Line, items []entities.CatalogProduct) (Quote, bool) {
-	if len(items) < 1 || len(items) > 2 {
-		return Quote{}, false
-	}
-	var need, maximum int64
-	exact := false
-	unit := metric(line.Value("metric"))
-	for _, f := range line.Facts {
-		if f.Field != "coverage" {
+type licenseDemand struct {
+	minimum, maximum, ordered int64
+	exact                     bool
+	metric                    string
+}
+
+func demandFor(l Line) (licenseDemand, bool) {
+	d := licenseDemand{metric: metric(l.Value("metric"))}
+	for _, f := range l.Facts {
+		if f.Field != coverageField {
 			continue
 		}
 		m := metric(f.Value)
+		if m != "" && d.metric != "" && m != d.metric {
+			return d, false
+		}
 		if m != "" {
-			if unit != "" && m != unit {
-				return Quote{}, false
-			}
-			unit = m
+			d.metric = m
 		}
 		n := oneInt(f.Value)
 		if n == 0 {
-			return Quote{}, false
+			return d, false
 		}
 		switch f.Qualifier {
-		case "at_most":
-			maximum = n
-		case "at_least":
-			need = n
+		case maximumValue:
+			d.maximum = n
+		case minimumValue:
+			d.minimum = n
 		default:
-			need = n
-			exact = true
+			d.minimum = n
+			d.exact = true
 		}
 	}
-	count := int64(1)
-	order := line.Value("order_qty")
-	if order != "" {
-		count = oneInt(order)
-		if count == 0 {
-			return Quote{}, false
+	return d.withOrder(l)
+}
+func (d licenseDemand) withOrder(l Line) (licenseDemand, bool) {
+	if order := l.Value(orderQuantityField); order != "" {
+		n := oneInt(order)
+		if n == 0 {
+			return d, false
+		}
+		u := strings.ToLower(strings.TrimSpace(l.Value("order_unit")))
+		switch {
+		case metric(u) != "":
+			if (d.metric != "" && d.metric != metric(u)) || (d.minimum != 0 && d.minimum != n) {
+				return d, false
+			}
+			d.metric, d.minimum, d.exact = metric(u), n, true
+		case u == "" || slices.Contains([]string{"шт", "шт.", "штука", "штук", "ед", "ед.", "единица", "условная единица", "усл. ед.", "лицензия", "лицензии", "лицензий", "licenses", "pcs"}, u):
+			d.ordered = n
+		default:
+			return d, false
 		}
 	}
-	if order == "" && need == 0 {
+	return d, d.minimum > 0 || d.ordered > 0
+}
+
+func (d licenseDemand) quantify(
+	l Line,
+	base entities.CatalogProduct,
+	extensions []entities.CatalogProduct,
+) (int64, int64, bool) {
+
+	count := max(d.ordered, 1)
+	if d.minimum == 0 && d.maximum == 0 {
+		return count, 0, len(extensions) == 0
+	}
+	packSize := capacity(base, d.metric)
+	if packSize == 0 {
+		return 0, 0, false
+	}
+	covered := packSize
+	switch len(extensions) {
+	case 0:
+		if d.ordered == 0 {
+			count = max(int64(base.MinQuantity), (d.minimum+packSize-1)/packSize, 1)
+		}
+		if count > 1 && (!l.Allowed(stackingField) || !stackable(base)) {
+			return 0, 0, false
+		}
+		covered = packSize * count
+	case 1:
+		addon := extensions[0]
+		extra := capacity(addon, d.metric)
+		if count != 1 || extra == 0 || !l.Allowed(bundleField) || !compatible(base, addon) {
+			return 0, 0, false
+		}
+		covered += extra
+	default:
+		return 0, 0, false
+	}
+	fits := covered >= d.minimum && (!d.exact || covered == d.minimum) && (d.maximum == 0 || covered <= d.maximum)
+	return count, covered, fits
+}
+func component(p entities.CatalogProduct, count int64) (Component, *big.Rat) {
+	c := Component{
+		ProductID:  p.ProductID,
+		SKU:        p.SKU,
+		Name:       p.Name,
+		URL:        p.URL,
+		Quantity:   count,
+		Price:      p.Price,
+		HasVAT:     p.HasVAT,
+		VATPercent: p.VATPercent,
+		CheckedAt:  p.FetchedAt,
+	}
+	if p.Price == nil {
+		return c, nil
+	}
+	v, ok := amount(*p.Price)
+	if !ok || v.Sign() == 0 {
+		return c, nil
+	}
+	v.Mul(v, new(big.Rat).SetInt64(count))
+	c.Sum = v.FloatString(2)
+	rounded, _ := new(big.Rat).SetString(c.Sum)
+	switch {
+	case p.HasVAT != nil && !*p.HasVAT:
+		c.VATAmount = "0.00"
+	case p.HasVAT != nil && *p.HasVAT && p.VATPercent != nil && *p.VATPercent >= 0 && *p.VATPercent <= 100:
+		rate := int64(*p.VATPercent)
+		c.VATAmount = new(big.Rat).Mul(rounded, big.NewRat(rate, 100+rate)).FloatString(2)
+	}
+	return c, rounded
+}
+func quoteOption(l Line, items []entities.CatalogProduct) (Quote, bool) {
+	d, ok := demandFor(l)
+	if !ok || len(items) == 0 {
 		return Quote{}, false
 	}
-	var q Quote
-	q.VATKnown = true
-	if need > 0 || maximum > 0 {
-		if count != 1 && len(items) > 1 {
-			return Quote{}, false
-		}
-		base := capacity(items[0], unit)
-		if base == 0 {
-			return Quote{}, false
-		}
-		if len(items) == 2 {
-			if !line.Allowed("bundle") || !compatible(items[0], items[1]) {
-				return Quote{}, false
-			}
-			extra := capacity(items[1], unit)
-			if extra == 0 {
-				return Quote{}, false
-			}
-			q.Coverage = base + extra
-		} else {
-			if order == "" && base < need {
-				count = (need + base - 1) / base
-			}
-			if count > 1 && (!line.Allowed("stacking") || !stackable(items[0])) {
-				return Quote{}, false
-			}
-			q.Coverage = base * count
-		}
-		if q.Coverage < need || (exact && q.Coverage != need) || (maximum > 0 && q.Coverage > maximum) {
-			return Quote{}, false
-		}
-		q.Excess = q.Coverage - need
-	} else if len(items) > 1 {
+	count, covered, ok := d.quantify(l, items[0], items[1:])
+	if !ok {
 		return Quote{}, false
 	}
+	q := Quote{Coverage: covered, Excess: covered - d.minimum, VATKnown: true}
 	total := new(big.Rat)
 	priced := true
 	for _, p := range items {
 		if p.RemovedAt != nil || count < int64(p.MinQuantity) {
 			return Quote{}, false
 		}
-		c := Component{p.ProductID, p.SKU, p.Name, p.URL, count, p.Price, "", p.HasVAT, p.VATPercent, p.FetchedAt}
-		if p.HasVAT == nil || (*p.HasVAT && (p.VATPercent == nil || *p.VATPercent < 0)) {
+		if p.HasVAT == nil || (*p.HasVAT && (p.VATPercent == nil || *p.VATPercent < 0 || *p.VATPercent > 100)) {
 			q.VATKnown = false
 		}
-		if p.Price == nil {
+		c, value := component(p, count)
+		q.Components = append(q.Components, c)
+		if value == nil {
 			priced = false
 		} else {
-			v, ok := amount(*p.Price)
-			if !ok || v.Sign() == 0 {
-				priced = false
-			} else {
-				v.Mul(v, new(big.Rat).SetInt64(count))
-				c.Sum = v.FloatString(2)
-				total.Add(total, v)
-			}
+			total.Add(total, value)
 		}
-		q.Components = append(q.Components, c)
 	}
 	if priced {
 		q.Total = total.FloatString(2)
 	}
 	return q, true
 }
+
 func better(a, b Quote) bool {
 	aKnown := a.Total != "" && a.VATKnown
 	bKnown := b.Total != "" && b.VATKnown
@@ -250,24 +312,38 @@ type Option struct {
 	Items        []entities.CatalogProduct `json:"-"`
 }
 type Requirement struct {
-	ID string `json:"id"`
 	Fact
+
+	ID string `json:"id"`
 }
 
 func requirements(l Line) []Requirement {
 	var out []Requirement
 	for _, f := range l.Facts {
 		switch f.Field {
-		case "partial_bid", "equivalent", "stacking", "bundle", "order_qty", "order_unit", "delivery", "payment", "quote_validity":
+		case "partial_bid",
+			equivalentField,
+			stackingField,
+			bundleField,
+			orderQuantityField,
+			"order_unit",
+			"delivery",
+			"payment",
+			"quote_validity":
 			continue
 		}
-		out = append(out, Requirement{fmt.Sprintf("r%d", len(out)+1), f})
+		out = append(out, Requirement{ID: fmt.Sprintf("r%d", len(out)+1), Fact: f})
 	}
 	return out
 }
 func catalogCard(p entities.CatalogProduct) Card {
 	id := "p" + strconv.FormatInt(p.ProductID, 10)
-	fields := []Field{{id + ".name", p.Name}, {id + ".sku", p.SKU}, {id + ".vendor", p.Vendor}, {id + ".description", p.Description}}
+	fields := []Field{
+		{id + ".name", p.Name},
+		{id + ".sku", p.SKU},
+		{id + ".vendor", p.Vendor},
+		{id + ".description", p.Description},
+	}
 	for i, kv := range p.Params {
 		fields = append(fields, Field{fmt.Sprintf("%s.param%d", id, i), kv.Name + ": " + kv.Value})
 	}
@@ -285,48 +361,78 @@ func baseSKU(p entities.CatalogProduct) string {
 func compatible(base, extra entities.CatalogProduct) bool {
 	return base.SKU != "" && strings.EqualFold(baseSKU(extra), base.SKU) && base.ProductID != extra.ProductID
 }
+func namedProductMismatch(l Line, p entities.CatalogProduct) bool {
+	name := l.Value(productField)
+	named := strings.ContainsAny(name, "«»\"") ||
+		strings.ContainsFunc(name, func(r rune) bool { return unicode.Is(unicode.Latin, r) })
+	if !named {
+		return false
+	}
+	normalize := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				return unicode.ToLower(r)
+			}
+			return -1
+		}, s)
+	}
+	needle := normalize(name)
+	return needle != "" && !strings.Contains(normalize(p.Name), needle)
+}
+func makeOption(l Line, items []entities.CatalogProduct) (Option, bool) {
+	o := Option{Mode: "exact", Items: items}
+	for _, p := range items {
+		o.Cards = append(o.Cards, catalogCard(p))
+	}
+	sku := l.Value(skuField)
+	if (sku != "" && !strings.EqualFold(sku, items[0].SKU)) || (sku == "" && namedProductMismatch(l, items[0])) {
+		if !l.Allowed(equivalentField) || (l.Value(productField) == "" && l.Value(otherField) == "") {
+			return o, false
+		}
+		o.Mode = equivalentField
+	}
+	for _, r := range requirements(l) {
+		if o.Mode == equivalentField && r.Field == skuField {
+			continue
+		}
+		o.Requirements = append(o.Requirements, r.ID)
+	}
+	if len(o.Requirements) == 0 {
+		return o, false
+	}
+	if len(items) == 2 {
+		o.Requirements = append(o.Requirements, "bundle_compatibility", "added_rights")
+	}
+	if q, ok := quoteOption(l, items); ok && q.Coverage > 0 {
+		m := metric(l.Value(coverageField))
+		if m == "" {
+			m = metric(l.Value("metric"))
+		}
+		o.Cards[0].Fields = append(o.Cards[0].Fields, Field{"calculated.coverage", fmt.Sprintf("%d %s", q.Coverage, m)})
+	}
+	return o, true
+}
 func buildOptions(l Line, products []entities.CatalogProduct) []Option {
-	sku := l.Value("sku")
 	var out []Option
-	add := func(items []entities.CatalogProduct) {
-		equal := sku == "" || strings.EqualFold(sku, items[0].SKU)
-		mode := "exact"
-		if !equal {
-			if !l.Allowed("equivalent") || (l.Value("product") == "" && l.Value("other") == "") {
-				return
-			}
-			mode = "equivalent"
+	add := func(items ...entities.CatalogProduct) {
+		o, ok := makeOption(l, items)
+		if ok {
+			o.ID = fmt.Sprintf("o%d", len(out)+1)
+			out = append(out, o)
 		}
-		var cards []Card
-		var allowed []string
-		for _, p := range items {
-			cards = append(cards, catalogCard(p))
-		}
-		for _, r := range requirements(l) {
-			if mode == "equivalent" && r.Field == "sku" {
-				continue
-			}
-			allowed = append(allowed, r.ID)
-		}
-		if len(allowed) == 0 {
-			return
-		}
-		if len(items) == 2 {
-			allowed = append(allowed, "bundle_compatibility", "added_rights")
-		}
-		out = append(out, Option{fmt.Sprintf("o%d", len(out)+1), mode, allowed, cards, items})
 	}
 	for _, p := range products {
 		if p.RemovedAt == nil && baseSKU(p) == "" {
-			add([]entities.CatalogProduct{p})
+			add(p)
 		}
 	}
-	if l.Allowed("bundle") {
-		for _, base := range products {
-			for _, extra := range products {
-				if compatible(base, extra) {
-					add([]entities.CatalogProduct{base, extra})
-				}
+	if !l.Allowed(bundleField) {
+		return out
+	}
+	for _, base := range products {
+		for _, extra := range products {
+			if compatible(base, extra) {
+				add(base, extra)
 			}
 		}
 	}

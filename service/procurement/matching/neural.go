@@ -9,15 +9,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"git.limits.run/ksg/ai_forge/backend/entities"
-	proxy "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 	"log/slog"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	proxy "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
 )
 
 const (
@@ -30,49 +34,31 @@ const (
 var prompts embed.FS
 
 type schema struct {
-	Type       string
-	Properties map[string]schema
-	Required   []string
-	Enum       []string
-	Items      *schema
+	Type       string            `json:"type"`
+	Properties map[string]schema `json:"properties"`
+	Required   []string          `json:"required"`
+	Enum       []string          `json:"enum"`
+	Items      *schema           `json:"items"`
 }
 
 func (s schema) accept(v any) bool {
-	switch s.Type {
-	case "object":
-		obj, ok := v.(map[string]any)
-		if !ok || len(obj) != len(s.Required) {
+	switch value := v.(type) {
+	case map[string]any:
+		if s.Type != "object" || len(value) != len(s.Required) {
 			return false
 		}
 		for _, key := range s.Required {
-			value, exists := obj[key]
-			if !exists || !s.Properties[key].accept(value) {
+			if !s.Properties[key].accept(value[key]) {
 				return false
 			}
 		}
-	case "string":
-		text, ok := v.(string)
-		if !ok {
+	case []any:
+		if s.Type != "array" || s.Items == nil {
 			return false
 		}
-		if len(s.Enum) > 0 {
-			for _, e := range s.Enum {
-				if e == text {
-					return true
-				}
-			}
-			return false
-		}
-	case "array":
-		list, ok := v.([]any)
-		if !ok || s.Items == nil {
-			return false
-		}
-		for _, one := range list {
-			if !s.Items.accept(one) {
-				return false
-			}
-		}
+		return !slices.ContainsFunc(value, func(item any) bool { return !s.Items.accept(item) })
+	case string:
+		return s.Type == "string" && (len(s.Enum) == 0 || slices.Contains(s.Enum, value))
 	default:
 		return false
 	}
@@ -140,7 +126,15 @@ func Digest(parts ...string) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
-func NewNeural(client proxy.NeuralProxyAPIClient, journal callJournal, configs map[string]StageConfig, timeout time.Duration, log *slog.Logger) (*Neural, error) {
+
+func NewNeural(
+	client proxy.NeuralProxyAPIClient,
+	journal callJournal,
+	configs map[string]StageConfig,
+	timeout time.Duration,
+	log *slog.Logger,
+) (*Neural, error) {
+
 	n := &Neural{client: client, journal: journal, stages: map[string]modelStage{}, timeout: timeout, log: log}
 	if n.timeout == 0 {
 		n.timeout = 75 * time.Second
@@ -148,54 +142,83 @@ func NewNeural(client proxy.NeuralProxyAPIClient, journal callJournal, configs m
 	if n.timeout < 0 {
 		return nil, errors.New("invalid matching timeout")
 	}
+	var err error
+	n.stages, n.Version, err = compileStages(configs)
+	if err != nil {
+		return nil, err
+	}
+	for _, stage := range n.stages {
+		if strings.TrimSpace(stage.config.Key) == "" {
+			return nil, errors.New("missing matching model key")
+		}
+	}
+	return n, nil
+}
+
+func PipelineVersion(configs map[string]StageConfig) (string, error) {
+	_, v, e := compileStages(configs)
+	return v, e
+}
+func compileStages(configs map[string]StageConfig) (map[string]modelStage, string, error) {
+	stages := map[string]modelStage{}
 	versions := []string{"matching-v1"}
 	for _, id := range []string{ExtractStage, QueryStage, SelectStage} {
 		c := configs[id]
-		if c.Key == "" || c.Model == "" || c.MaxTokens < 1 {
-			return nil, fmt.Errorf("incomplete %s model settings", id)
+		if c.Model == "" || c.MaxTokens < 1 {
+			return nil, "", fmt.Errorf("incomplete %s model settings", id)
 		}
 		effort := proxy.ReasoningEffort_REASONING_EFFORT_UNSPECIFIED
 		if c.Reasoning != "" {
 			v, ok := proxy.ReasoningEffort_value["REASONING_EFFORT_"+strings.ToUpper(c.Reasoning)]
 			if !ok {
-				return nil, errors.New("invalid reasoning effort")
+				return nil, "", errors.New("invalid reasoning effort")
 			}
 			effort = proxy.ReasoningEffort(v)
 		}
 		p, err := loadPrompt(id)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		version := Digest(id, p.system, p.shape, c.Model, c.Reasoning, fmt.Sprint(c.MaxTokens))
+		stageRules := map[string]string{
+			ExtractStage: "converter-markdown-v1/structural-lines-v2/evidence-v2",
+			QueryStage:   "query-validator-v1",
+			SelectStage:  "quote-and-catalog-validator-v2",
+		}
+		version := Digest(id, stageRules[id], p.system, p.shape, c.Model, c.Reasoning, strconv.Itoa(int(c.MaxTokens)))
 		versions = append(versions, version)
-		n.stages[id] = modelStage{c, p, version, effort}
+		stages[id] = modelStage{c, p, version, effort}
 	}
-	n.Version = Digest(versions...)
-	return n, nil
+	return stages, Digest(versions...), nil
 }
 
-type Failure struct {
+type StageError struct {
 	Code  string
 	Retry bool
 }
 
-func (f *Failure) Error() string { return f.Code }
+func (f *StageError) Error() string { return f.Code }
 func retryRPC(err error) bool {
 	st, _ := status.FromError(err)
 	for _, d := range st.Details() {
 		if e, ok := d.(*proxy.ProxyError); ok {
-			switch e.GetCategory() {
-			case proxy.Category_CATEGORY_AUTH, proxy.Category_CATEGORY_INVALID_REQUEST, proxy.Category_CATEGORY_CAPABILITY_REQUIRED:
+			if slices.Contains(
+				[]proxy.Category{
+					proxy.Category_CATEGORY_AUTH,
+					proxy.Category_CATEGORY_INVALID_REQUEST,
+					proxy.Category_CATEGORY_CAPABILITY_REQUIRED,
+				},
+				e.GetCategory(),
+			) {
+
 				return false
 			}
 			return e.GetRetryable()
 		}
 	}
-	switch st.Code() {
-	case codes.Unavailable, codes.ResourceExhausted, codes.DeadlineExceeded, codes.Internal, codes.Aborted:
-		return true
-	}
-	return false
+	return slices.Contains(
+		[]codes.Code{codes.Unavailable, codes.ResourceExhausted, codes.DeadlineExceeded, codes.Internal, codes.Aborted},
+		st.Code(),
+	)
 }
 
 type sessionEntry struct {
@@ -216,7 +239,7 @@ func (g *sessionGate) acquire(ctx context.Context, key string) (func(bool), erro
 	e := g.entries[key]
 	if e != nil && e.warm.After(now) {
 		g.mu.Unlock()
-		return nil, nil
+		return func(bool) {}, nil
 	}
 	if e != nil && e.ready != nil {
 		ch := e.ready
@@ -227,9 +250,9 @@ func (g *sessionGate) acquire(ctx context.Context, key string) (func(bool), erro
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-timer.C:
-			return nil, nil
+			return func(bool) {}, nil
 		case <-ch:
-			return nil, nil
+			return func(bool) {}, nil
 		}
 	}
 	if len(g.entries) >= 1024 {
@@ -240,7 +263,7 @@ func (g *sessionGate) acquire(ctx context.Context, key string) (func(bool), erro
 		}
 		if len(g.entries) >= 1024 {
 			g.mu.Unlock()
-			return nil, nil
+			return func(bool) {}, nil
 		}
 	}
 	e = &sessionEntry{ready: make(chan struct{})}
@@ -260,7 +283,14 @@ func (g *sessionGate) acquire(ctx context.Context, key string) (func(bool), erro
 }
 
 // Run caches only locally validated structured results. Each reservation precedes its paid RPC.
-func (n *Neural) Run(ctx context.Context, c entities.MatchClaim, stage string, input any, accept func([]byte) error) error {
+func (n *Neural) Run(
+	ctx context.Context,
+	c entities.MatchClaim,
+	stage string,
+	input any,
+	accept func([]byte) error,
+) error {
+
 	st, ok := n.stages[stage]
 	if !ok {
 		return errors.New("unknown model stage")
@@ -284,8 +314,8 @@ func (n *Neural) Run(ctx context.Context, c entities.MatchClaim, stage string, i
 		return err
 	}
 	validate := func(b []byte) error {
-		if err := st.spec.validate(b); err != nil {
-			return err
+		if schemaErr := st.spec.validate(b); schemaErr != nil {
+			return schemaErr
 		}
 		return accept(b)
 	}
@@ -298,12 +328,37 @@ func (n *Neural) Run(ctx context.Context, c entities.MatchClaim, stage string, i
 	defer cancel()
 	requestCtx = metadata.AppendToOutgoingContext(requestCtx, "x-provider-key", st.config.Key)
 	start := time.Now()
-	res, err := n.client.Chat(requestCtx, &proxy.ChatRequest{Provider: proxy.Provider_PROVIDER_OPENROUTER, Model: st.config.Model, SessionId: &session, ReasoningEffort: st.effort, MaxTokens: &st.config.MaxTokens,
-		Messages:       []*proxy.Message{{Role: proxy.Role_ROLE_SYSTEM, Content: st.spec.system}, {Role: proxy.Role_ROLE_USER, Content: string(payload)}},
-		ResponseFormat: &proxy.ResponseFormat{Kind: proxy.ResponseFormat_KIND_JSON_SCHEMA, Name: "matching_" + stage, Schema: st.spec.shape}, Strictness: &proxy.Strictness{StructuredOutput: proxy.StrictnessLevel_STRICTNESS_LEVEL_REQUIRE}})
+	res, err := n.client.Chat(
+		requestCtx,
+		&proxy.ChatRequest{
+			Provider:        proxy.Provider_PROVIDER_OPENROUTER,
+			Model:           st.config.Model,
+			SessionId:       &session,
+			ReasoningEffort: st.effort,
+			MaxTokens:       &st.config.MaxTokens,
+			Messages: []*proxy.Message{
+				{Role: proxy.Role_ROLE_SYSTEM, Content: st.spec.system},
+				{Role: proxy.Role_ROLE_USER, Content: string(payload)},
+			},
+			ResponseFormat: &proxy.ResponseFormat{
+				Kind:   proxy.ResponseFormat_KIND_JSON_SCHEMA,
+				Name:   "matching_" + stage,
+				Schema: st.spec.shape,
+			},
+			Strictness: &proxy.Strictness{StructuredOutput: proxy.StrictnessLevel_STRICTNESS_LEVEL_REQUIRE},
+		},
+	)
 	attrs := []any{"stage", stage, "model", st.config.Model, "attempt", attempt, "duration", time.Since(start)}
 	if usage := res.GetUsage(); usage != nil {
-		attrs = append(attrs, "input_tokens", usage.GetPromptTokens(), "cached_tokens", usage.GetCachedTokens(), "output_tokens", usage.GetCompletionTokens())
+		attrs = append(
+			attrs,
+			"input_tokens",
+			usage.GetPromptTokens(),
+			"cached_tokens",
+			usage.GetCachedTokens(),
+			"output_tokens",
+			usage.GetCompletionTokens(),
+		)
 	}
 	attrs = append(attrs, "rpc_code", status.Code(err).String(), "finish_reason", res.GetFinishReason().String())
 	n.log.InfoContext(ctx, "matching model call", attrs...)
@@ -311,17 +366,19 @@ func (n *Neural) Run(ctx context.Context, c entities.MatchClaim, stage string, i
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &Failure{Code: "model_rpc_" + status.Code(err).String(), Retry: attempt < 3 && retryRPC(err)}
+		return &StageError{Code: "model_rpc_" + status.Code(err).String(), Retry: attempt < 3 && retryRPC(err)}
 	}
-	if res.GetModel() != st.config.Model || res.GetFinishReason() != proxy.FinishReason_FINISH_REASON_STOP || !res.GetStructuredOutput().GetValid() {
-		return &Failure{Code: "model_response_incomplete"}
+	if res.GetModel() != st.config.Model || res.GetFinishReason() != proxy.FinishReason_FINISH_REASON_STOP ||
+		!res.GetStructuredOutput().GetValid() {
+
+		return &StageError{Code: "model_response_incomplete"}
 	}
 	raw := []byte(res.GetContent())
-	if err := validate(raw); err != nil {
-		return &Failure{Code: "model_response_invalid"}
+	if validationErr := validate(raw); validationErr != nil {
+		return &StageError{Code: "model_response_invalid"}
 	}
-	if err := n.journal.SaveCall(ctx, c, key, raw); err != nil {
-		return err
+	if saveErr := n.journal.SaveCall(ctx, c, key, raw); saveErr != nil {
+		return saveErr
 	}
 	good = true
 	return nil

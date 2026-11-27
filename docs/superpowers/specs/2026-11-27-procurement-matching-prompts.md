@@ -21,6 +21,7 @@
 ```text
 Извлеки все товарные строки этого фрагмента по порядку и перечисли явно указанные требования. Для строки скопируй исходную формулировку, её номер, anchor и ID источников. Задай уникальный row_ref в формате <первый source_id>#<порядковый номер товарной строки внутри этого источника, начиная с 1>. Используй пустую строку для отсутствующего номера. Заголовок таблицы, общие условия и повторённый контекст помогают понять строки. Создавай строки только по данным текущего фрагмента. Если строку нельзя прочитать или однозначно отнести к лоту, укажи источник и причину в unresolved. При отсутствии товарных строк верни rows: [].
 Каждый факт связывай с исходной строкой через target=row_ref, с явно названной строкой поправки через target=number:<номер> или с лотом через target=lot. Сохраняй только факты, подтверждённые точной цитатой. Если количество лицензий, число пользователей на лицензию и требуемое общее покрытие различаются, запиши их в разные поля. Используй qualifier для точного значения, диапазона или разрешения. Для явно названной поправки укажи изменяемое поле, новое значение и action=amended. Противоречащее утверждение без явной поправки пометь conflict. Молчание об эквиваленте или частичной подаче оставь без разрешающего факта. Сохраняй привязку факта к одной строке или лоту. Для неизвестных сведений не создавай факт.
+Для каждого обычного фрагмента данных, который содержит только служебный текст, укажи его ID в non_product_sources. Строки товаров и непрочитанные фрагменты относи к rows и unresolved соответственно. Каждый фрагмент data должен быть учтён строкой, фактом, unresolved или non_product_sources.
 ```
 
 `field` принимает только ключи согласованного словаря: `product`, `sku`, `edition`, `license_type`, `term`, `order_qty`, `order_unit`, `coverage`, `capacity`, `metric`, `equivalent`, `stacking`, `bundle`, `partial_bid`, `delivery`, `payment`, `quote_validity`, `other`. Для `other` сохранять требование целиком и присвоить отдельный ID при сборке. В `value` хранить исходное значение с единицей. Для диапазона записать обе границы отдельными фактами. Разрешение частичной подачи на уровне лота требует однозначного текста о позициях внутри этого лота.
@@ -35,13 +36,32 @@
       "items": {
         "type": "object",
         "properties": {
-          "row_ref": {"type": "string"},
-          "anchor": {"type": "string"},
-          "number": {"type": "string"},
-          "raw": {"type": "string"},
-          "source_ids": {"type": "array", "items": {"type": "string"}}
+          "row_ref": {
+            "type": "string"
+          },
+          "anchor": {
+            "type": "string"
+          },
+          "number": {
+            "type": "string"
+          },
+          "raw": {
+            "type": "string"
+          },
+          "source_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         },
-        "required": ["row_ref", "anchor", "number", "raw", "source_ids"],
+        "required": [
+          "row_ref",
+          "anchor",
+          "number",
+          "raw",
+          "source_ids"
+        ],
         "additionalProperties": false
       }
     },
@@ -50,7 +70,9 @@
       "items": {
         "type": "object",
         "properties": {
-          "target": {"type": "string"},
+          "target": {
+            "type": "string"
+          },
           "field": {
             "type": "string",
             "enum": [
@@ -74,23 +96,56 @@
               "other"
             ]
           },
-          "value": {"type": "string"},
+          "value": {
+            "type": "string"
+          },
           "qualifier": {
             "type": "string",
-            "enum": ["exact", "at_least", "at_most", "allowed", "forbidden", "unspecified"]
+            "enum": [
+              "exact",
+              "at_least",
+              "at_most",
+              "allowed",
+              "forbidden",
+              "unspecified"
+            ]
           },
-          "action": {"type": "string", "enum": ["stated", "amended", "conflict"]},
+          "action": {
+            "type": "string",
+            "enum": [
+              "stated",
+              "amended",
+              "conflict"
+            ]
+          },
           "evidence": {
             "type": "array",
             "items": {
               "type": "object",
-              "properties": {"id": {"type": "string"}, "quote": {"type": "string"}},
-              "required": ["id", "quote"],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "quote": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "quote"
+              ],
               "additionalProperties": false
             }
           }
         },
-        "required": ["target", "field", "value", "qualifier", "action", "evidence"],
+        "required": [
+          "target",
+          "field",
+          "value",
+          "qualifier",
+          "action",
+          "evidence"
+        ],
         "additionalProperties": false
       }
     },
@@ -98,13 +153,34 @@
       "type": "array",
       "items": {
         "type": "object",
-        "properties": {"source_id": {"type": "string"}, "reason": {"type": "string"}},
-        "required": ["source_id", "reason"],
+        "properties": {
+          "source_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_id",
+          "reason"
+        ],
         "additionalProperties": false
+      }
+    },
+    "non_product_sources": {
+      "type": "array",
+      "items": {
+        "type": "string"
       }
     }
   },
-  "required": ["rows", "facts", "unresolved"],
+  "required": [
+    "rows",
+    "facts",
+    "unresolved",
+    "non_product_sources"
+  ],
   "additionalProperties": false
 }
 ```
@@ -198,7 +274,8 @@
       ]
     }
   ],
-  "unresolved": []
+  "unresolved": [],
+  "non_product_sources": []
 }
 ```
 
@@ -393,4 +470,3 @@
 | Запрошен SKU X. SKU Y дешевле. Оба соответствуют функциональным требованиям. | При явном разрешении эквивалента ожидаются X в режиме exact и Y в режиме equivalent со всеми применимыми проверками yes. Код выбирает Y и помечает замену. Без разрешения Y исключается даже при ответе модели yes. |
 
 Для автоматических тестов зафиксировать входы и ожидаемые ответы на границе NeuralProxy, проверять состав сообщений, схему и предметные отказы. Для испытания реальной модели сохранить разметку до прогона, измерять пропуски извлечения и качество подбора для конкретных версий промптов, схем и модели. Изменившийся ответ модели допустим, пока выдержаны проверяемые требования и эталонные исходы.
-

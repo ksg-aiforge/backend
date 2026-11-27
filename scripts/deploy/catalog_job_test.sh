@@ -32,12 +32,25 @@ cd -- "$CATALOG_TEST_FIXTURE"
 printf '%s\n' "$*" >> calls
 case "$1 $2" in
   'get deployment')
+    if [[ $3 == ai-forge-agent ]]; then
+      jq -n --arg config "${AGENT_TEST_CONFIG:-$PLATFORM_CONFIG_NAME}" '{metadata:{generation:1},
+        spec:{replicas:1,template:{spec:{volumes:[{name:"config",configMap:{name:$config}}]}}},
+        status:{observedGeneration:1,replicas:1,updatedReplicas:1}}'
+      exit
+    fi
     if [[ ${LEGACY_MODE:-} == active ]]; then
       printf '%s\n' '{"metadata":{"generation":2},"spec":{"replicas":1},"status":{"observedGeneration":2,"replicas":1}}'
     elif [[ ${LEGACY_MODE:-} == stale ]]; then
       printf '%s\n' '{"metadata":{"generation":2},"spec":{"replicas":0},"status":{"observedGeneration":1}}'
     elif [[ ${LEGACY_MODE:-} == stopped || ${LEGACY_MODE:-} == custom ]]; then
       printf '%s\n' '{"metadata":{"generation":2},"spec":{"replicas":0},"status":{"observedGeneration":2}}'
+    fi
+    ;;
+  'get jobs')
+    if [[ ${IMPORT_TEST_STATE:-} == active ]]; then
+      printf '%s\n' '{"items":[{"status":{"active":1}}]}'
+    else
+      printf '%s\n' '{"items":[]}'
     fi
     ;;
   'get replicasets')
@@ -128,3 +141,15 @@ output=$(LOG_MODE=missing run status)
 grep -Fq 'Complete' <<< "$output"
 run logs | grep -Fq 'catalog report'
 printf '%s\n' 'Catalog Job delivery tests passed'
+
+: > "$fixture/calls"
+if AGENT_TEST_CONFIG=stale run search-index; then exit 1; fi
+absent '^create ' "$fixture/calls"
+if IMPORT_TEST_STATE=active run search-index; then exit 1; fi
+absent '^create ' "$fixture/calls"
+run search-index
+grep -Fq 'secretName: ai-forge-matching-indexer' "$fixture/manifest"
+grep -Fq '"catalog","search-index","--config","/opt/ai-forge/agent.yaml"' "$fixture/manifest"
+grep -Fq "image: $repo@$digest" "$fixture/manifest"
+
+printf 'Catalog Job delivery tests passed\n'

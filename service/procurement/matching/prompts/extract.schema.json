@@ -137,12 +137,19 @@
         ],
         "additionalProperties": false
       }
+    },
+    "non_product_sources": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "required": [
     "rows",
     "facts",
-    "unresolved"
+    "unresolved",
+    "non_product_sources"
   ],
   "additionalProperties": false
 }

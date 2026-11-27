@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -23,12 +23,14 @@ type MatchingStore interface {
 	IndexGeneration(context.Context, string) (string, error)
 	ScheduleMatch(context.Context, entities.MatchKey) error
 	PruneMatches(context.Context, entities.ProcurementKey, []string) error
-	ClaimMatch(context.Context, time.Duration) (*entities.MatchClaim, error)
+	ClaimMatch(context.Context, string, time.Duration) (*entities.MatchClaim, error)
 	CompleteMatch(context.Context, entities.MatchClaim, json.RawMessage, []entities.MatchUnit) error
 	FailMatch(context.Context, entities.MatchClaim, string, bool, time.Duration) error
 	MatchRows(context.Context, entities.MatchKey) ([]entities.MatchState, error)
 }
 type MatchingManager struct {
+	readyMu                              sync.Mutex
+	verifiedGeneration                   string
 	store                                MatchingStore
 	documents                            DocumentExtractor
 	neural                               matching.Model
@@ -38,16 +40,37 @@ type MatchingManager struct {
 }
 type MatchingVersions struct{ Index, Qualification, Pipeline string }
 
-func NewMatchingManager(store MatchingStore, documents DocumentExtractor, n matching.Model, s matching.Selector, v MatchingVersions) *MatchingManager {
-	return &MatchingManager{store: store, documents: documents, neural: n, selector: s, index: v.Index, qualificationVersion: v.Qualification, version: v.Pipeline}
+func NewMatchingManager(
+	store MatchingStore,
+	documents DocumentExtractor,
+	n matching.Model,
+	s matching.Selector,
+	v MatchingVersions,
+) *MatchingManager {
+
+	return &MatchingManager{
+		store:                store,
+		documents:            documents,
+		neural:               n,
+		selector:             s,
+		index:                v.Index,
+		qualificationVersion: v.Qualification,
+		version:              v.Pipeline,
+	}
 }
 
 type admissionInput struct {
-	key   entities.MatchKey
-	input entities.QualificationInput
+	ceiling    *string
+	generation string
+	key        entities.MatchKey
+	input      entities.QualificationInput
 }
 
-func (m *MatchingManager) admissions(ctx context.Context, key entities.ProcurementKey) (map[string]admissionInput, error) {
+func (m *MatchingManager) admissions(
+	ctx context.Context,
+	key entities.ProcurementKey,
+) (map[string]admissionInput, error) {
+
 	generation, err := m.store.IndexGeneration(ctx, m.index)
 	if err != nil {
 		return nil, err
@@ -60,27 +83,68 @@ func (m *MatchingManager) admissions(ctx context.Context, key entities.Procureme
 	if err != nil {
 		return nil, err
 	}
-	if input.CardVersion == "" || input.Card.Status != entities.ProcurementStatusOpen || (input.Card.Deadline != nil && !input.Card.Deadline.After(time.Now())) {
+	if input.CardVersion == "" || input.Card.Status != entities.ProcurementStatusOpen ||
+		(input.Card.Deadline != nil && !input.Card.Deadline.After(time.Now())) {
+
 		return result, nil
 	}
 	units := qualificationInputs(input)
 	for _, decision := range decisions {
 		d := qualification.CompleteAdmission(decision)
-		if d.State != entities.QualificationAdmitted || d.Selection != entities.QualificationFull || d.EvaluationState == entities.QualificationEvaluationPending {
+		if d.State != entities.QualificationAdmitted || d.Selection != entities.QualificationFull ||
+			d.EvaluationState == entities.QualificationEvaluationPending {
+
 			continue
 		}
 		for _, unit := range units {
 			if qualificationCardFacts(unit).LotID != d.LotID {
 				continue
 			}
+			scopeDocuments(&unit, len(units) > 1)
 			version := matching.Digest(input.Version, m.qualificationVersion, generation, m.version)
-			result[d.LotID] = admissionInput{entities.MatchKey{ProcurementKey: key, Lot: d.LotID, Version: version}, unit}
+			result[d.LotID] = admissionInput{qualification.MatchingCeiling(unit.Card, d), generation,
+				entities.MatchKey{
+					ProcurementKey: key,
+					Lot:            d.LotID,
+					Scope:          matching.Digest(m.version, m.qualificationVersion, generation),
+					Version:        version,
+				},
+				unit,
+			}
 		}
 	}
 	return result, nil
 }
-func (m *MatchingManager) Schedule(ctx context.Context) error {
+func scopeDocuments(in *entities.QualificationInput, separate bool) {
+	if separate {
+		for i := range in.Documents {
+			in.Documents[i].SharedAcrossLots = in.Documents[i].File.LotID == ""
+		}
+	}
+}
+
+// ready probes the search path once per published generation with the agent's own access key.
+func (m *MatchingManager) ready(ctx context.Context) (string, error) {
 	generation, err := m.store.IndexGeneration(ctx, m.index)
+	if err != nil || generation == "" {
+		return "", err
+	}
+	m.readyMu.Lock()
+	defer m.readyMu.Unlock()
+	if m.verifiedGeneration != generation {
+		hits, e := m.selector.Index.Search(ctx, entities.CatalogQuery{Specific: "программное обеспечение"})
+		if e != nil {
+			return "", e
+		}
+		if len(hits) == 0 {
+			return "", errors.New("published catalog index returned no candidates")
+		}
+		m.verifiedGeneration = generation
+	}
+	return generation, nil
+}
+func (m *MatchingManager) Schedule(ctx context.Context) error {
+	generation, err := m.ready(ctx)
 	if err != nil || generation == "" {
 		return err
 	}
@@ -89,10 +153,10 @@ func (m *MatchingManager) Schedule(ctx context.Context) error {
 		return err
 	}
 	for _, k := range keys {
-		if err := m.store.RunInTx(ctx, func(ctx context.Context) error {
-			admitted, err := m.admissions(ctx, k)
-			if err != nil {
-				return err
+		if err = m.store.RunInTx(ctx, func(ctx context.Context) error {
+			admitted, loadErr := m.admissions(ctx, k)
+			if loadErr != nil {
+				return loadErr
 			}
 			keep := make([]string, 0, len(admitted))
 			for lot, input := range admitted {
@@ -124,16 +188,19 @@ func (m *MatchingManager) current(ctx context.Context, c entities.MatchClaim) (e
 	return unit.input, nil
 }
 func (m *MatchingManager) ProcessNext(ctx context.Context, _ entities.ProcurementStage) (bool, error) {
-	gen, err := m.store.IndexGeneration(ctx, m.index)
+	gen, err := m.ready(ctx)
 	if err != nil || gen == "" {
 		return false, err
 	}
-	c, err := m.store.ClaimMatch(ctx, 8*time.Minute)
+	c, err := m.store.ClaimMatch(ctx, matching.Digest(m.version, m.qualificationVersion, gen), 8*time.Minute)
 	if err != nil || c == nil {
 		return false, err
 	}
 	var in entities.QualificationInput
-	err = m.store.RunInReadTx(ctx, func(ctx context.Context) error { var e error; in, e = m.current(ctx, *c); return e })
+	err = m.store.RunInReadTx(
+		ctx,
+		func(ctx context.Context) error { var e error; in, e = m.current(ctx, *c); return e },
+	)
 	if errors.Is(err, storage.ErrStaleLease) {
 		return true, nil
 	}
@@ -150,25 +217,15 @@ func (m *MatchingManager) ProcessNext(ctx context.Context, _ entities.Procuremen
 		if errors.Is(err, storage.ErrStaleLease) {
 			return true, nil
 		}
-		code := "matching_operation_failed"
-		retry := c.Attempts < 3
-		var f *matching.Failure
-		if errors.As(err, &f) {
-			code = f.Code
-			retry = f.Retry
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			retry = true
-			code = "work_deadline"
-		}
+		code, retry := failureDisposition(err, c.Attempts)
 		if err = m.store.FailMatch(ctx, *c, code, retry, 10*time.Second); errors.Is(err, storage.ErrStaleLease) {
 			return true, nil
 		}
 		return true, err
 	}
 	err = m.store.RunInTx(ctx, func(ctx context.Context) error {
-		if _, err := m.current(ctx, *c); err != nil {
-			return err
+		if _, currentErr := m.current(ctx, *c); currentErr != nil {
+			return currentErr
 		}
 		return m.store.CompleteMatch(ctx, *c, out, children)
 	})
@@ -177,7 +234,30 @@ func (m *MatchingManager) ProcessNext(ctx context.Context, _ entities.Procuremen
 	}
 	return true, err
 }
-func (m *MatchingManager) process(ctx context.Context, c entities.MatchClaim, in entities.QualificationInput) (json.RawMessage, []entities.MatchUnit, error) {
+
+func failureDisposition(err error, attempts int) (string, bool) {
+	code := "matching_operation_failed"
+	retry := attempts < 3
+	if errors.Is(err, storage.ErrMatchingCallExhausted) {
+		return "model_call_budget_exhausted", false
+	}
+	var f *matching.StageError
+	if errors.As(err, &f) {
+		code = f.Code
+		retry = f.Retry && (strings.HasPrefix(f.Code, "model_rpc_") || attempts < 3)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		retry = attempts < 3
+		code = "work_deadline"
+	}
+	return code, retry
+}
+func (m *MatchingManager) process(
+	ctx context.Context,
+	c entities.MatchClaim,
+	in entities.QualificationInput,
+) (json.RawMessage, []entities.MatchUnit, error) {
+
 	if c.Unit == "" {
 		set, err := matching.ExtractLines(ctx, c, in, m.documents, m.neural)
 		if err != nil {
@@ -205,125 +285,4 @@ func (m *MatchingManager) process(ctx context.Context, c entities.MatchClaim, in
 	}
 	b, err := json.Marshal(match)
 	return b, nil, err
-}
-
-type MatchedItem struct {
-	Line         matching.Line       `json:"line"`
-	Match        matching.LineMatch  `json:"matching"`
-	CatalogMatch *matching.Component `json:"catalogMatch,omitempty"`
-}
-type DraftLine struct {
-	SourceRow string `json:"sourceRow"`
-	Number    string `json:"number"`
-	matching.Component
-}
-type MatchingResult struct {
-	Version      string                  `json:"version,omitempty"`
-	State        string                  `json:"quotePrep"`
-	Items        []MatchedItem           `json:"items"`
-	Lines        []DraftLine             `json:"lines,omitempty"`
-	Total        string                  `json:"totalRub,omitempty"`
-	Reasons      []string                `json:"reasons,omitempty"`
-	Requirements matching.RequirementSet `json:"requirements"`
-}
-
-func (m *MatchingManager) GetMatching(ctx context.Context, key entities.ProcurementKey, lot string) (MatchingResult, error) {
-	var result MatchingResult
-	err := m.store.RunInReadTx(ctx, func(ctx context.Context) error {
-		result = MatchingResult{State: "not_started"}
-		inputs, err := m.admissions(ctx, key)
-		if err != nil {
-			return err
-		}
-		unit, ok := inputs[lot]
-		if !ok {
-			return nil
-		}
-		rows, err := m.store.MatchRows(ctx, unit.key)
-		if err != nil || len(rows) == 0 {
-			return err
-		}
-		result, err = assembleMatch(rows, unit.input.Card.Price)
-		result.Version = unit.key.Version
-		return err
-	})
-	return result, err
-}
-func assembleMatch(rows []entities.MatchState, ceiling *string) (MatchingResult, error) {
-	result := MatchingResult{State: "needs_data", Items: []MatchedItem{}}
-	if !rows[0].Done || rows[0].Reason != "" {
-		result.Reasons = append(result.Reasons, rows[0].Reason)
-		return result, nil
-	}
-	if err := json.Unmarshal(rows[0].Output, &result.Requirements); err != nil {
-		return result, err
-	}
-	total := new(big.Rat)
-	complete := true
-	for _, row := range rows[1:] {
-		var item MatchedItem
-		if err := json.Unmarshal(row.Input, &item.Line); err != nil {
-			return result, err
-		}
-		if row.Done && row.Reason == "" {
-			if err := json.Unmarshal(row.Output, &item.Match); err != nil {
-				return result, err
-			}
-		} else {
-			item.Match.State = "processing"
-			if row.Done {
-				item.Match.State = "error"
-			}
-			item.Match.Reason = row.Reason
-		}
-		q := item.Match.Quote
-		if q != nil && len(q.Components) == 1 {
-			item.CatalogMatch = &q.Components[0]
-		}
-		result.Items = append(result.Items, item)
-		if !row.Done || row.Reason != "" {
-			complete = false
-		}
-		if item.Match.State != "matched" || q == nil {
-			continue
-		}
-		for _, c := range q.Components {
-			result.Lines = append(result.Lines, DraftLine{item.Line.Ref, item.Line.Number, c})
-		}
-		v, ok := new(big.Rat).SetString(q.Total)
-		if !ok {
-			return result, errors.New("invalid stored matching amount")
-		}
-		total.Add(total, v)
-	}
-	partial := false
-	for _, f := range result.Requirements.LotFacts {
-		if f.Field == "partial_bid" {
-			if f.Qualifier != "allowed" || f.Action == "conflict" {
-				partial = false
-				break
-			}
-			partial = len(f.Evidence) > 0
-		}
-	}
-	fully := len(result.Items) > 0
-	for _, i := range result.Items {
-		fully = fully && i.Match.State == "matched"
-	}
-	if !result.Requirements.Complete || !complete || (!fully && !partial) || len(result.Lines) == 0 {
-		result.Lines = nil
-		result.Reasons = append(result.Reasons, "Состав предложения требует проверки")
-		return result, nil
-	}
-	result.Total = total.FloatString(2)
-	if ceiling != nil {
-		n, ok := new(big.Rat).SetString(strings.ReplaceAll(*ceiling, ",", "."))
-		if ok && total.Cmp(n) > 0 {
-			result.Reasons = append(result.Reasons, "Сумма превышает НМЦ")
-			return result, nil
-		}
-	}
-	result.State = "draft"
-	result.Reasons = append(result.Reasons, "Требуется подтверждение поставки и срока действия цены")
-	return result, nil
 }

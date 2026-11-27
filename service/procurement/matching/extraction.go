@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"git.limits.run/ksg/ai_forge/backend/entities"
-	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 )
 
 type Source struct {
@@ -57,7 +59,7 @@ func (l Line) Value(key string) string {
 }
 func (l Line) Allowed(key string) bool {
 	for _, f := range l.Facts {
-		if f.Field == key && f.Qualifier == "allowed" && len(f.Evidence) > 0 {
+		if f.Field == key && f.Qualifier == permissionAllowed && len(f.Evidence) > 0 {
 			return true
 		}
 	}
@@ -69,9 +71,10 @@ type Issue struct {
 	Reason string `json:"reason"`
 }
 type Extraction struct {
-	Rows       []Line  `json:"rows"`
-	Facts      []Fact  `json:"facts"`
-	Unresolved []Issue `json:"unresolved"`
+	NonProduct []string `json:"non_product_sources"`
+	Rows       []Line   `json:"rows"`
+	Facts      []Fact   `json:"facts"`
+	Unresolved []Issue  `json:"unresolved"`
 }
 type RequirementSet struct {
 	Lines    []Line   `json:"rows"`
@@ -91,47 +94,95 @@ func compact(text string) string { return strings.Join(strings.Fields(text), " "
 func literal(source, quote string) bool {
 	return strings.TrimSpace(quote) != "" && strings.Contains(compact(source), compact(quote))
 }
+func verifyRow(line Line, index map[string]Source, ordinal map[string]int) error {
+	if len(line.Sources) == 0 || strings.TrimSpace(line.Raw) == "" {
+		return errors.New("row without evidence")
+	}
+	first := index[line.Sources[0]]
+	ordinal[first.ID]++
+	if first.ID == "" || first.Role != dataRole || line.Anchor != first.Anchor ||
+		line.Ref != fmt.Sprintf("%s#%d", first.ID, ordinal[first.ID]) {
+
+		return errors.New("invalid extracted row identity")
+	}
+	var text []string
+	for _, id := range line.Sources {
+		s, exists := index[id]
+		if !exists {
+			return errors.New("unknown source")
+		}
+		text = append(text, s.Text)
+	}
+	if !literal(strings.Join(text, " "), line.Raw) {
+		return errors.New("source row not found")
+	}
+	return nil
+}
+func verifyFact(f Fact, rows map[string]Line, index map[string]Source) error {
+	line, linked := rows[f.Target]
+	num, named := strings.CutPrefix(f.Target, "number:")
+	if !linked && f.Target != "lot" && (!named || num == "") {
+		return errors.New("invalid fact target")
+	}
+	if len(f.Evidence) == 0 || strings.TrimSpace(f.Value) == "" {
+		return errors.New("fact without evidence")
+	}
+	var quotes []string
+	for _, e := range f.Evidence {
+		s, ok := index[e.ID]
+		if !ok || !literal(s.Text, e.Quote) {
+			return errors.New("unknown fact citation")
+		}
+		if linked && !slices.Contains(line.Sources, e.ID) && s.Role != contextRole {
+			return errors.New("fact cites another row")
+		}
+		quotes = append(quotes, e.Quote)
+	}
+	text := strings.ToLower(compact(strings.Join(quotes, " ")))
+	if !strings.Contains(text, strings.ToLower(compact(f.Value))) {
+		return errors.New("value missing from cited text")
+	}
+	if err := checkPermission(f, text); err != nil {
+		return err
+	}
+	if named && !strings.Contains(text, num) {
+		return errors.New("amendment missing target number")
+	}
+	return nil
+}
+func checkPermission(f Fact, text string) error {
+	if (f.Field == "partial_bid" || f.Field == equivalentField || f.Field == stackingField || f.Field == bundleField) &&
+		f.Qualifier == permissionAllowed {
+
+		for _, denied := range []string{"не допуска", "запрещ", "не разреш", "не предусмотр"} {
+			if strings.Contains(text, denied) {
+				return errors.New("contradictory permission")
+			}
+		}
+	}
+	return nil
+}
 func validateExtraction(src []Source, out Extraction) error {
 	index := map[string]Source{}
 	for _, s := range src {
 		index[s.ID] = s
 	}
+	rows := map[string]Line{}
 	ordinal := map[string]int{}
-	refs := map[string]bool{}
-	for _, line := range out.Rows {
-		if len(line.Sources) == 0 || strings.TrimSpace(line.Raw) == "" {
-			return errors.New("row without evidence")
+	for _, l := range out.Rows {
+		if err := verifyRow(l, index, ordinal); err != nil {
+			return err
 		}
-		first := index[line.Sources[0]]
-		ordinal[first.ID]++
-		if first.ID == "" || first.Role != "data" || line.Anchor != first.Anchor || line.Ref != fmt.Sprintf("%s#%d", first.ID, ordinal[first.ID]) {
-			return errors.New("invalid extracted row identity")
-		}
-		texts := []string{}
-		for _, id := range line.Sources {
-			s, ok := index[id]
-			if !ok {
-				return errors.New("unknown source")
-			}
-			texts = append(texts, s.Text)
-		}
-		if !literal(strings.Join(texts, " "), line.Raw) {
-			return errors.New("source row not found")
-		}
-		refs[line.Ref] = true
+		rows[l.Ref] = l
 	}
 	for _, f := range out.Facts {
-		if !refs[f.Target] && f.Target != "lot" && !(strings.HasPrefix(f.Target, "number:") && len(f.Target) > 7) {
-			return errors.New("invalid fact target")
+		if err := verifyFact(f, rows, index); err != nil {
+			return err
 		}
-		if len(f.Evidence) == 0 || f.Value == "" {
-			return errors.New("fact without evidence")
-		}
-		for _, e := range f.Evidence {
-			s, ok := index[e.ID]
-			if !ok || !literal(s.Text, e.Quote) {
-				return errors.New("unknown fact citation")
-			}
+	}
+	for _, id := range out.NonProduct {
+		if _, ok := index[id]; !ok {
+			return errors.New("unrecognized non-product source")
 		}
 	}
 	for _, i := range out.Unresolved {
@@ -148,7 +199,14 @@ type extractInput struct {
 	Sources []Source `json:"sources"`
 }
 
-func ExtractLines(ctx context.Context, claim entities.MatchClaim, in entities.QualificationInput, reader documentReader, model Model) (RequirementSet, error) {
+func ExtractLines(
+	ctx context.Context,
+	claim entities.MatchClaim,
+	in entities.QualificationInput,
+	reader documentReader,
+	model Model,
+) (RequirementSet, error) {
+
 	result := RequirementSet{Complete: true}
 	var facts []Fact
 	refs := map[string]string{}
@@ -164,29 +222,72 @@ func ExtractLines(ctx context.Context, claim entities.MatchClaim, in entities.Qu
 			continue
 		}
 		text, err := reader.Extract(ctx, doc)
+		if err != nil && claim.Attempts < 3 {
+			return result, &StageError{"document_conversion_failed", true}
+		}
 		if err != nil || text.Limited {
 			result.incomplete(id, "Вложение прочитано не полностью")
 			continue
 		}
+		if !bindDocumentToLot(&doc, claim.Lot, in.Card.Lots, &text.Text) {
+			result.incomplete(id, "Не установлена принадлежность документа к лоту")
+			continue
+		}
 		batches := documentSources(id, doc, text.Text)
 		for _, batch := range batches {
-			if err := extractBatch(ctx, claim, batch, model, &result, &facts, refs); err != nil {
-				return result, err
+			if extractErr := extractBatch(ctx, claim, batch, model, &result, &facts, refs); extractErr != nil {
+				return result, extractErr
 			}
 		}
 	}
 	mergeRows(&result, refs)
 	applyFacts(&result, facts, refs)
-	if len(result.Lines) == 0 {
-		result.incomplete("card", "Состав закупки не установлен")
-	}
+	result.checkLineCount()
 	return result, nil
+}
+
+func (s *RequirementSet) checkLineCount() {
+	if len(s.Lines) == 0 {
+		s.incomplete("card", "Состав закупки не установлен")
+	}
+}
+func bindDocumentToLot(
+	doc *entities.QualificationDocument,
+	scope string,
+	lots []entities.ProcurementLot,
+	text *string,
+) bool {
+
+	if doc.SharedAcrossLots {
+		if len(lots) != 1 {
+			return false
+		}
+		scoped, ok := scopeLotText(*text, lots[0].Number)
+		if !ok {
+			return false
+		}
+		*text = scoped
+	}
+	if doc.File.LotID == "" {
+		doc.File.LotID = scope
+	}
+	return true
 }
 func (s *RequirementSet) incomplete(id, reason string) {
 	s.Complete = false
 	s.Issues = append(s.Issues, Issue{id, reason})
 }
-func extractBatch(ctx context.Context, claim entities.MatchClaim, batch []Source, model Model, set *RequirementSet, facts *[]Fact, refs map[string]string) error {
+
+func extractBatch(
+	ctx context.Context,
+	claim entities.MatchClaim,
+	batch []Source,
+	model Model,
+	set *RequirementSet,
+	facts *[]Fact,
+	refs map[string]string,
+) error {
+
 	if len(batch) == 0 {
 		return nil
 	}
@@ -216,8 +317,9 @@ func extractBatch(ctx context.Context, claim entities.MatchClaim, batch []Source
 			covered[id] = true
 		}
 	}
+	markOtherSources(out, sources, covered)
 	for _, s := range batch {
-		if s.Required && !covered[s.ID] {
+		if s.Role == dataRole && !covered[s.ID] {
 			set.incomplete(s.ID, "Строка источника пропущена при извлечении")
 		}
 	}
@@ -226,6 +328,20 @@ func extractBatch(ctx context.Context, claim entities.MatchClaim, batch []Source
 		set.incomplete(i.Source, i.Reason)
 	}
 	return nil
+}
+func markOtherSources(out Extraction, sources map[string]Source, covered map[string]bool) {
+	for _, f := range out.Facts {
+		for _, e := range f.Evidence {
+			if !sources[e.ID].Required {
+				covered[e.ID] = true
+			}
+		}
+	}
+	for _, id := range out.NonProduct {
+		if !sources[id].Required {
+			covered[id] = true
+		}
+	}
 }
 func cardSources(in entities.QualificationInput, scope string) [][]Source {
 	var groups [][]Source
@@ -236,7 +352,16 @@ func cardSources(in entities.QualificationInput, scope string) [][]Source {
 			if item.Quantity != nil {
 				parts = append(parts, *item.Quantity, item.Unit)
 			}
-			s := Source{ID: id, Anchor: id, Version: in.CardVersion, Lot: lot.ID, Address: "card/item/" + item.ID, Role: "data", Text: strings.TrimSpace(strings.Join(parts, " ")), Required: true}
+			s := Source{
+				ID:       id,
+				Anchor:   id,
+				Version:  in.CardVersion,
+				Lot:      lot.ID,
+				Address:  "card/item/" + item.ID,
+				Role:     dataRole,
+				Text:     strings.TrimSpace(strings.Join(parts, " ")),
+				Required: true,
+			}
 			groups = append(groups, []Source{s})
 		}
 	}
@@ -246,7 +371,20 @@ func cardSources(in entities.QualificationInput, scope string) [][]Source {
 	}
 	sort.Strings(properties)
 	if len(properties) > 0 {
-		groups = append(groups, []Source{{ID: "conditions", Anchor: "conditions", Version: in.CardVersion, Lot: scope, Address: "card/properties", Role: "context", Text: strings.Join(properties, "\n")}})
+		groups = append(
+			groups,
+			[]Source{
+				{
+					ID:      "conditions",
+					Anchor:  "conditions",
+					Version: in.CardVersion,
+					Lot:     scope,
+					Address: "card/properties",
+					Role:    contextRole,
+					Text:    strings.Join(properties, "\n"),
+				},
+			},
+		)
 	}
 	return groups
 }
@@ -265,17 +403,7 @@ func mergeRows(set *RequirementSet, refs map[string]string) {
 		if len(ix) < 2 {
 			continue
 		}
-		seen := map[string]bool{}
-		ambiguous := false
-		for _, i := range ix {
-			id := set.Lines[i].Sources[0]
-			owner := strings.SplitN(id, "-", 2)[0]
-			if seen[owner] {
-				ambiguous = true
-			}
-			seen[owner] = true
-		}
-		if ambiguous {
+		if ambiguousNumber(set, ix) {
 			for _, i := range ix {
 				set.Lines[i].Questions = append(set.Lines[i].Questions, "Неоднозначный номер строки")
 			}
@@ -298,13 +426,36 @@ func mergeRows(set *RequirementSet, refs map[string]string) {
 	}
 	set.Lines = kept
 }
+func ambiguousNumber(set *RequirementSet, ix []int) bool {
+	seen := map[string]bool{}
+	for _, i := range ix {
+		owner := strings.SplitN(set.Lines[i].Sources[0], "-", 2)[0]
+		if seen[owner] {
+			return true
+		}
+		seen[owner] = true
+	}
+	return false
+}
+func factTargets(target string, refs map[string]string, byNumber map[string][]int, byRef map[string]int) []int {
+	if n, ok := strings.CutPrefix(target, "number:"); ok {
+		return byNumber[n]
+	}
+	if r := refs[target]; r != "" {
+		target = r
+	}
+	if i, exists := byRef[target]; exists {
+		return []int{i}
+	}
+	return nil
+}
 func applyFacts(set *RequirementSet, facts []Fact, refs map[string]string) {
 	ordered := slices.Clone(facts)
 	slices.SortStableFunc(ordered, func(a, b Fact) int {
-		if a.Action == "amended" && b.Action != "amended" {
+		if a.Action == amendedFact && b.Action != amendedFact {
 			return 1
 		}
-		if b.Action == "amended" && a.Action != "amended" {
+		if b.Action == amendedFact && a.Action != amendedFact {
 			return -1
 		}
 		return 0
@@ -322,29 +473,8 @@ func applyFacts(set *RequirementSet, facts []Fact, refs map[string]string) {
 			set.LotFacts = append(set.LotFacts, f)
 			continue
 		}
-		var ix []int
-		if num, ok := strings.CutPrefix(f.Target, "number:"); ok {
-			ix = byNumber[num]
-		} else {
-			ref := f.Target
-			if v := refs[ref]; v != "" {
-				ref = v
-			}
-			if i, ok := byRef[ref]; ok {
-				ix = []int{i}
-			}
-		}
-		if len(ix) != 1 {
-			if len(ix) == 0 {
-				set.incomplete(f.Target, "Не определена строка требования")
-			} else {
-				for _, i := range ix {
-					set.Lines[i].Questions = append(set.Lines[i].Questions, "Неоднозначная ссылка на строку")
-				}
-			}
-			continue
-		}
-		applyFact(&set.Lines[ix[0]], f)
+		ix := factTargets(f.Target, refs, byNumber, byRef)
+		applyToTargets(set, f, ix)
 	}
 	for i := range set.Lines {
 		for _, f := range set.LotFacts {
@@ -352,16 +482,31 @@ func applyFacts(set *RequirementSet, facts []Fact, refs map[string]string) {
 		}
 	}
 }
+func applyToTargets(set *RequirementSet, f Fact, ix []int) {
+	if len(ix) != 1 {
+		if len(ix) == 0 {
+			set.incomplete(f.Target, "Не определена строка требования")
+		} else {
+			for _, i := range ix {
+				set.Lines[i].Questions = append(set.Lines[i].Questions, "Неоднозначная ссылка на строку")
+			}
+		}
+		return
+	}
+	applyFact(&set.Lines[ix[0]], f)
+}
 func applyFact(l *Line, f Fact) {
 	if f.Action == "conflict" {
 		l.Questions = append(l.Questions, "Противоречие: "+f.Field)
 	}
-	if f.Field != "other" {
+	if f.Field != otherField {
 		for i, old := range l.Facts {
-			if old.Field != f.Field || (old.Qualifier == "at_least" && f.Qualifier == "at_most") || (old.Qualifier == "at_most" && f.Qualifier == "at_least") {
+			if old.Field != f.Field || (old.Qualifier == minimumValue && f.Qualifier == maximumValue) ||
+				(old.Qualifier == maximumValue && f.Qualifier == minimumValue) {
+
 				continue
 			}
-			if f.Action == "amended" && old.Action != "amended" {
+			if f.Action == amendedFact && old.Action != amendedFact {
 				l.History = append(l.History, old)
 				l.Facts[i] = f
 				return
@@ -369,12 +514,52 @@ func applyFact(l *Line, f Fact) {
 			if compact(old.Value) != compact(f.Value) || old.Qualifier != f.Qualifier {
 				l.Questions = append(l.Questions, "Противоречие: "+f.Field)
 			} else {
-				l.Facts[i].Evidence = append(old.Evidence, f.Evidence...)
+				l.Facts[i].Evidence = append(l.Facts[i].Evidence, f.Evidence...)
 				return
 			}
 		}
 	}
 	l.Facts = append(l.Facts, f)
+}
+
+var lotNumber = regexp.MustCompile(`(?i)лот(?:а|у|ом|е)?\s*№?\s*([0-9]+)`)
+var numberedRow = regexp.MustCompile(`^\s*[0-9]+[.)]\s+\S`)
+
+var lotHeading = regexp.MustCompile(`(?i)^\s*[#*|]*\s*лот\s*(?:№|N)?\s*([0-9]+)(?:[.:|*\s]|$)`)
+
+func scopeLotText(text, number string) (string, bool) {
+	if number == "" {
+		return "", false
+	}
+	lines := strings.Split(text, "\n")
+	selected := false
+	found := false
+	for i, line := range lines {
+		refs := lotNumber.FindAllStringSubmatch(line, -1)
+		head := lotHeading.FindStringSubmatch(line)
+		if len(head) > 1 {
+			if len(refs) != 1 {
+				return "", false
+			}
+			selected = head[1] == number
+			found = found || selected
+		} else if selected && slices.ContainsFunc(refs, func(ref []string) bool { return ref[1] != number }) {
+			return "", false
+		}
+		if !selected {
+			lines[i] = ""
+		}
+	}
+	return strings.Join(lines, "\n"), found
+}
+func productTableHeader(s string) bool {
+	s = strings.ToLower(s)
+	for _, token := range []string{"товар", "наименование", "артикул", skuField, "продукт", productField} {
+		if strings.Contains(s, token) {
+			return true
+		}
+	}
+	return false
 }
 func documentSources(id string, doc entities.QualificationDocument, body string) [][]Source {
 	// Keep table rows intact and carry the last header across chunk boundaries.
@@ -389,26 +574,36 @@ func documentSources(id string, doc entities.QualificationDocument, body string)
 			continue
 		}
 		row := id + "-" + strconv.Itoa(i+1)
-		src := Source{ID: row, Anchor: row, Version: doc.Object.SHA256, Lot: doc.File.LotID, Address: doc.File.Name + "#L" + strconv.Itoa(i+1), Role: "data", Text: raw}
+		src := Source{
+			ID:      row,
+			Anchor:  row,
+			Version: doc.Object.SHA256,
+			Lot:     doc.File.LotID,
+			Address: doc.File.Name + "#L" + strconv.Itoa(i+1),
+			Role:    dataRole,
+			Text:    raw,
+		}
+		src.Required = numberedRow.MatchString(raw) && strings.Contains(strings.ToLower(raw), "лицензи")
 		table := strings.HasPrefix(strings.TrimSpace(raw), "|")
 		delimiter := func(v string) bool { return strings.Contains(v, "---") && strings.Trim(v, " \t:|-\r") == "" }
 		if table && delimiter(raw) {
 			continue
 		}
-		if table && i+1 < len(lines) && delimiter(lines[i+1]) {
-			src.Role = "context"
+		switch {
+		case table && i+1 < len(lines) && delimiter(lines[i+1]):
+			src.Role = contextRole
 			h := src
 			header = &h
-		} else if table {
-			src.Required = true
-		} else {
+		case table:
+			src.Required = header != nil && productTableHeader(header.Text)
+		default:
 			header = nil
 		}
 		if size+len(raw) > budget && len(batch) > 0 {
 			result = append(result, batch)
 			batch = nil
 			size = 0
-			if header != nil && src.Role != "context" {
+			if header != nil && src.Role != contextRole {
 				batch = append(batch, *header)
 				size = len(header.Text)
 			}
