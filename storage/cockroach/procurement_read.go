@@ -1,0 +1,687 @@
+//nolint:goconst // Stored JSON state strings intentionally match persisted worker values.
+package cockroach
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
+)
+
+type tenderReadBaseRow struct {
+	Source               string                     `db:"source"`
+	ExternalID           string                     `db:"external_id"`
+	Status               entities.ProcurementStatus `db:"status"`
+	CardVersion          string                     `db:"card_version"`
+	Card                 []byte                     `db:"card"`
+	Summary              []byte                     `db:"qualification_summary"`
+	InputVersion         string                     `db:"input_version"`
+	QualificationVersion string                     `db:"qualification_version"`
+	Admission            []byte                     `db:"admission"`
+	QualificationPending bool                       `db:"qualification_pending"`
+	CardChanged          bool                       `db:"card_changed"`
+	CardUnavailable      bool                       `db:"card_unavailable"`
+	LastSeen             time.Time                  `db:"last_seen"`
+}
+
+type tenderReadDocumentRow struct {
+	Source     string `db:"source"`
+	ExternalID string `db:"external_id"`
+	File       []byte `db:"file"`
+	Object     []byte `db:"object"`
+	State      string `db:"state"`
+}
+
+type tenderReadMatchRow struct {
+	Source     string          `db:"source"`
+	ExternalID string          `db:"external_id"`
+	Lot        string          `db:"lot"`
+	Version    string          `db:"version"`
+	Scope      string          `db:"scope"`
+	Unit       string          `db:"unit"`
+	Done       bool            `db:"done"`
+	Reason     string          `db:"reason"`
+	Output     json.RawMessage `db:"output"`
+}
+
+type tenderVendorRow struct {
+	Source     string `db:"source"`
+	ExternalID string `db:"external_id"`
+	Lot        string `db:"lot"`
+	Version    string `db:"version"`
+	Scope      string `db:"scope"`
+	Vendor     string `db:"vendor_slug"`
+}
+
+type tenderReadMeta struct {
+	row       tenderReadBaseRow
+	documents []entities.QualificationDocument
+}
+
+func (s *Storage) ReadTenderProcedures(
+	ctx context.Context,
+	settings entities.ProcurementFixtureSettings,
+	now time.Time,
+) ([]entities.ProcurementReadProcedure, error) {
+
+	return s.readTenderProcedures(ctx, settings, now, nil)
+}
+
+func (s *Storage) ReadTenderProcedure(
+	ctx context.Context,
+	key entities.ProcurementKey,
+	settings entities.ProcurementFixtureSettings,
+	now time.Time,
+) (entities.ProcurementReadProcedure, bool, error) {
+
+	procedures, err := s.readTenderProcedures(ctx, settings, now, &key)
+	if err != nil {
+		return entities.ProcurementReadProcedure{}, false, err
+	}
+	if len(procedures) == 0 {
+		return entities.ProcurementReadProcedure{}, false, nil
+	}
+	return procedures[0], true, nil
+}
+
+//nolint:gocognit,funlen // Batch projection keeps one snapshot and no row-wise reads.
+func (s *Storage) readTenderProcedures(
+	ctx context.Context,
+	settings entities.ProcurementFixtureSettings,
+	_ time.Time,
+	key *entities.ProcurementKey,
+) ([]entities.ProcurementReadProcedure, error) {
+
+	source, externalID := "", ""
+	if key != nil {
+		source, externalID = key.Source, key.ExternalID
+	}
+	rows, err := s.readTenderBaseRows(ctx, settings.QualificationVersion, source, externalID)
+	if err != nil {
+		return nil, err
+	}
+	procedures := make([]entities.ProcurementReadProcedure, 0, len(rows))
+	byKey := make(map[entities.ProcurementKey]*entities.ProcurementReadProcedure, len(rows))
+	meta := make(map[entities.ProcurementKey]*tenderReadMeta, len(rows))
+	for _, row := range rows {
+		procedure := entities.ProcurementReadProcedure{
+			Key:                  entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID},
+			CardVersion:          row.CardVersion,
+			QualificationVersion: row.QualificationVersion,
+			CardChanged:          row.CardChanged,
+			CardUnavailable:      row.CardUnavailable,
+			LastSeen:             row.LastSeen,
+			Vendors:              map[string][]string{},
+			Match:                map[string]entities.ProcurementReadMatch{},
+			Facts:                map[string]entities.ProcurementReadFacts{},
+		}
+		if err = json.Unmarshal(row.Card, &procedure.Card); err != nil {
+			return nil, fmt.Errorf("decoding tender card %s/%s: %w", row.Source, row.ExternalID, err)
+		}
+		procedure.Card.Key = procedure.Key
+		procedure.Card.Status = row.Status
+		if string(row.Admission) != "null" {
+			if err = json.Unmarshal(row.Admission, &procedure.Admissions); err != nil {
+				return nil, fmt.Errorf("decoding tender admission %s/%s: %w", row.Source, row.ExternalID, err)
+			}
+		}
+		procedures = append(procedures, procedure)
+		stored := &procedures[len(procedures)-1]
+		byKey[stored.Key] = stored
+		meta[stored.Key] = &tenderReadMeta{row: row}
+	}
+	if len(procedures) == 0 {
+		return procedures, nil
+	}
+	documents, err := s.readTenderDocuments(ctx, source, externalID)
+	if err != nil {
+		return nil, err
+	}
+	for procedureKey, procedure := range byKey {
+		procedureMeta := meta[procedureKey]
+		procedureMeta.documents = qualificationDocumentsForRead(
+			procedure.Card,
+			procedure.CardVersion,
+			documents[procedureKey],
+		)
+		qualificationVersion := settings.QualificationVersion
+		if qualificationVersion == "" {
+			qualificationVersion = procedure.QualificationVersion
+		}
+		currentVersions, versionErr := tenderQualificationVersions(
+			*procedure,
+			procedureMeta.documents,
+			procedureMeta.row.Summary,
+			qualificationVersion,
+		)
+		if versionErr != nil {
+			return nil, fmt.Errorf(
+				"projecting qualification version %s/%s: %w",
+				procedureKey.Source,
+				procedureKey.ExternalID,
+				versionErr,
+			)
+		}
+		current := containsReadVersion(currentVersions, procedureMeta.row.InputVersion)
+		procedure.QualificationPending = procedureMeta.row.QualificationPending || !current
+		if current {
+			procedure.InputVersion = procedureMeta.row.InputVersion
+		}
+		for _, admission := range admissionUnits(procedure.Admissions) {
+			facts := procedure.Facts[admission.LotID]
+			facts.HasTechSpec = tenderHasTechSpec(procedure.Card, procedureMeta.documents, admission.LotID)
+			procedure.Facts[admission.LotID] = facts
+		}
+	}
+	generation := ""
+	if settings.Index != "" && settings.MatchingPipeline != "" {
+		generation, err = s.IndexGeneration(ctx, settings.Index)
+		if err != nil {
+			return nil, fmt.Errorf("reading tender matching generation: %w", err)
+		}
+	}
+	if err = s.projectTenderMatches(ctx, byKey, settings, generation, source, externalID); err != nil {
+		return nil, err
+	}
+	if err = s.projectTenderVendors(ctx, byKey, settings, generation, source, externalID); err != nil {
+		return nil, err
+	}
+	return procedures, nil
+}
+
+func (s *Storage) readTenderBaseRows(
+	ctx context.Context,
+	qualificationVersion string,
+	source string,
+	externalID string,
+) ([]tenderReadBaseRow, error) {
+
+	var rows []tenderReadBaseRow
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT p.source, p.external_id, p.status,
+			coalesce(v.hash, '') AS card_version,
+			coalesce(v.card, p.summary) AS card,
+			coalesce(p.qualification_summary->'fingerprint', p.summary) AS qualification_summary,
+			coalesce(q.input_version, '') AS input_version,
+			coalesce(q.pipeline_version, '') AS qualification_version,
+			coalesce(q.admission, 'null'::JSONB) AS admission,
+			(q.source IS NULL OR ($1 <> '' AND q.pipeline_version <> $1)
+				OR q.admission IS NULL OR q.retry_at IS NOT NULL)
+				AS qualification_pending,
+			CASE WHEN p.qualification_summary IS NOT NULL THEN
+				((p.qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (p.summary - 'updatedAt')
+			ELSE (w.retry_at IS NOT NULL OR w.last_error IS NOT NULL) AND (
+				p.next_refresh IS NOT NULL OR coalesce(p.summary->>'status' <> p.status, false)
+				OR coalesce(p.summary->>'title' <> v.card->>'title', false)
+				OR coalesce(p.summary->>'deadline' <> v.card->>'deadline', false)
+				OR coalesce(p.summary->>'initialPrice' <> v.card->>'initialPrice', false)
+				OR coalesce(p.summary->>'smallBusinessesOnly' <> v.card->>'smallBusinessesOnly', false)
+			) END AS card_changed,
+			(w.source IS NOT NULL AND w.retry_at IS NULL AND w.last_error IS NOT NULL
+				AND (p.card_hash IS NULL OR p.card_hash = '')) AS card_unavailable,
+			p.last_seen
+		FROM procurement p
+		LEFT JOIN procurement_card_version v
+		  ON (v.source, v.external_id, v.hash) = (p.source, p.external_id, p.card_hash)
+		LEFT JOIN procurement_qualification q
+		  ON (q.source, q.external_id) = (p.source, p.external_id)
+		LEFT JOIN procurement_work w
+		  ON (w.source, w.external_id, w.stage, w.file_key) = (p.source, p.external_id, 'card', '')
+		WHERE p.status IN ('open', 'unknown')
+		  AND ($2 = '' OR (p.source, p.external_id) = ($2, $3))
+		ORDER BY p.source, p.external_id
+	`, qualificationVersion, source, externalID)
+	if err != nil {
+		return nil, fmt.Errorf("projecting tender procedures: %w", err)
+	}
+	return rows, nil
+}
+
+func (s *Storage) readTenderDocuments(
+	ctx context.Context,
+	source string,
+	externalID string,
+) (map[entities.ProcurementKey][]tenderReadDocumentRow, error) {
+
+	var rows []tenderReadDocumentRow
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT f.source, f.external_id, f.file, coalesce(v.object, '{}'::JSONB) AS object,
+			CASE
+				WHEN v.hash IS NOT NULL THEN 'ready'
+				WHEN w.file_key IS NOT NULL AND w.retry_at IS NULL THEN 'unavailable'
+				WHEN w.retry_at IS NOT NULL THEN 'pending'
+				ELSE 'missing'
+			END AS state
+		FROM procurement_file f
+		LEFT JOIN procurement_file_version v
+		  ON (v.source,v.external_id,v.file_key,v.hash) = (f.source,f.external_id,f.file_key,f.content_hash)
+		LEFT JOIN procurement_work w
+		  ON (w.source,w.external_id,w.stage,w.file_key) = (f.source,f.external_id,'attachment',f.file_key)
+		WHERE f.active AND ($1 = '' OR (f.source, f.external_id) = ($1, $2))
+		ORDER BY f.source, f.external_id, f.file_key
+	`, source, externalID)
+	if err != nil {
+		return nil, fmt.Errorf("projecting tender documents: %w", err)
+	}
+	grouped := make(map[entities.ProcurementKey][]tenderReadDocumentRow)
+	for _, row := range rows {
+		key := entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}
+		grouped[key] = append(grouped[key], row)
+	}
+	return grouped, nil
+}
+
+func qualificationDocumentsForRead(
+	card entities.ProcurementCard,
+	cardVersion string,
+	rows []tenderReadDocumentRow,
+) []entities.QualificationDocument {
+
+	if cardVersion == "" {
+		return nil
+	}
+	byID := make(map[string]entities.QualificationDocument, len(rows))
+	fileIDs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		document := entities.QualificationDocument{State: row.State}
+		if json.Unmarshal(row.File, &document.File) != nil {
+			continue
+		}
+		if row.State == "ready" {
+			document.Object = new(entities.ProcurementObject)
+			if json.Unmarshal(row.Object, document.Object) != nil {
+				document.Object = nil
+				document.State = "unavailable"
+			}
+		}
+		id := procurementFileID(document.File)
+		fileIDs = append(fileIDs, id)
+		byID[id] = document
+	}
+	documents := make([]entities.QualificationDocument, 0, len(card.Files)+1)
+	for _, file := range card.Files {
+		id := procurementFileID(file)
+		document, present := byID[id]
+		if !present {
+			document = entities.QualificationDocument{File: file, State: "missing"}
+		}
+		delete(byID, id)
+		documents = append(documents, document)
+	}
+	if card.Partial {
+		for _, id := range fileIDs {
+			if document, present := byID[id]; present {
+				documents = append(documents, document)
+			}
+		}
+		return documents
+	}
+	if len(byID) > 0 {
+		documents = append(documents, entities.QualificationDocument{State: "unexpected"})
+	}
+	return documents
+}
+
+func tenderQualificationVersions(
+	procedure entities.ProcurementReadProcedure,
+	documents []entities.QualificationDocument,
+	summary json.RawMessage,
+	pipeline string,
+) ([]string, error) {
+
+	input := entities.QualificationInput{
+		Key: procedure.Key, Card: procedure.Card, CardVersion: procedure.CardVersion,
+		CardChanged: procedure.CardChanged, CardUnavailable: procedure.CardUnavailable,
+		Documents: documents, PipelineVersion: pipeline,
+	}
+	stable := input
+	stable.Card.Files = append([]entities.ProcurementFile(nil), input.Card.Files...)
+	for i := range stable.Card.Files {
+		stable.Card.Files[i].URL = unsignedURL(stable.Card.Files[i].URL)
+	}
+	stable.Documents = append([]entities.QualificationDocument(nil), input.Documents...)
+	for i := range stable.Documents {
+		stable.Documents[i].File.URL = unsignedURL(stable.Documents[i].File.URL)
+	}
+	versions := make([]string, 0, 2)
+	for _, expired := range []bool{false, true} {
+		payload, err := json.Marshal(struct {
+			Input   entities.QualificationInput `json:"input"`
+			Summary json.RawMessage             `json:"summary"`
+			Expired bool                        `json:"expired"`
+		}{Input: stable, Summary: summary, Expired: expired})
+		if err != nil {
+			return nil, err
+		}
+		versions = append(versions, fingerprint(payload))
+	}
+	return versions, nil
+}
+
+func (s *Storage) projectTenderMatches(
+	ctx context.Context,
+	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
+	settings entities.ProcurementFixtureSettings,
+	generation string,
+	source string,
+	externalID string,
+) error {
+
+	var rows []tenderReadMatchRow
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT m.source, m.external_id, m.lot, m.version, m.scope,
+			w.unit, w.done, w.reason,
+			coalesce(CASE WHEN w.unit = '' THEN w.output ELSE
+				jsonb_build_object('state', w.output->'state', 'quote', w.output->'quote') END, '{}'::JSONB) AS output
+		FROM procurement_match m
+		JOIN procurement_match_work w USING (source, external_id, lot)
+		WHERE ($1 = '' OR (m.source, m.external_id) = ($1, $2))
+		ORDER BY m.source, m.external_id, m.lot, w.unit
+	`, source, externalID)
+	if err != nil {
+		return fmt.Errorf("projecting tender matching state: %w", err)
+	}
+	type groupKey struct {
+		entities.ProcurementKey
+
+		Lot string
+	}
+	groups := make(map[groupKey][]tenderReadMatchRow)
+	for _, row := range rows {
+		key := groupKey{
+			ProcurementKey: entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID},
+			Lot:            row.Lot,
+		}
+		groups[key] = append(groups[key], row)
+	}
+	strict := generation != "" && settings.MatchingPipeline != "" && settings.QualificationVersion != ""
+	wantScope := matching.Digest(settings.MatchingPipeline, settings.QualificationVersion, generation)
+	for key, group := range groups {
+		procedure := procedures[key.ProcurementKey]
+		if procedure == nil || procedure.InputVersion == "" || strict && group[0].Scope != wantScope {
+			continue
+		}
+		wantVersion := matching.Digest(
+			procedure.InputVersion,
+			settings.QualificationVersion,
+			generation,
+			settings.MatchingPipeline,
+		)
+		if strict && group[0].Version != wantVersion {
+			continue
+		}
+		projection, facts, projectionErr := tenderMatchProjection(group)
+		if projectionErr != nil {
+			return fmt.Errorf(
+				"projecting tender match %s/%s/%s: %w",
+				key.Source,
+				key.ExternalID,
+				key.Lot,
+				projectionErr,
+			)
+		}
+		previous := procedure.Facts[key.Lot]
+		facts.HasTechSpec = previous.HasTechSpec
+		projection.Version, projection.Scope = group[0].Version, group[0].Scope
+		procedure.Match[key.Lot] = projection
+		procedure.Facts[key.Lot] = facts
+	}
+	return nil
+}
+
+//nolint:gocognit // This is the compact counterpart of matching assembly over persisted row states.
+func tenderMatchProjection(
+	rows []tenderReadMatchRow,
+) (entities.ProcurementReadMatch, entities.ProcurementReadFacts, error) {
+
+	projection := entities.ProcurementReadMatch{Present: len(rows) > 0}
+	facts := entities.ProcurementReadFacts{PaymentKind: "unknown", ContractFormat: "unknown"}
+	if len(rows) == 0 || rows[0].Unit != "" || !rows[0].Done || rows[0].Reason != "" {
+		return projection, facts, nil
+	}
+	var requirements matching.RequirementSet
+	if err := json.Unmarshal(rows[0].Output, &requirements); err != nil {
+		return projection, facts, err
+	}
+	facts = tenderFacts(requirements.LotFacts)
+	partial := tenderPartialAllowed(requirements)
+	ready, lines := true, 0
+	total := new(big.Rat)
+	for _, row := range rows[1:] {
+		if !row.Done || row.Reason != "" {
+			ready = false
+			continue
+		}
+		var result matching.LineMatch
+		if err := json.Unmarshal(row.Output, &result); err != nil {
+			return projection, facts, err
+		}
+		if !partial && result.State != "matched" {
+			ready = false
+		}
+		if result.State != "matched" {
+			continue
+		}
+		if result.Quote == nil {
+			return projection, facts, fmt.Errorf("matched row %s has no quote", row.Unit)
+		}
+		for _, component := range result.Quote.Components {
+			if component.Price == nil {
+				return projection, facts, fmt.Errorf("matched row %s has an unpriced component", row.Unit)
+			}
+			lines++
+		}
+		value, ok := new(big.Rat).SetString(result.Quote.Total)
+		if !ok {
+			return projection, facts, fmt.Errorf("matched row %s has invalid total", row.Unit)
+		}
+		total.Add(total, value)
+	}
+	if ready && lines > 0 {
+		projection.Ready = true
+		projection.DraftTotal = total.FloatString(2)
+	}
+	return projection, facts, nil
+}
+
+func tenderPartialAllowed(requirements matching.RequirementSet) bool {
+	allowed := false
+	for _, fact := range requirements.LotFacts {
+		if fact.Field != "partial_bid" {
+			continue
+		}
+		if fact.Qualifier != "allowed" || fact.Action == "conflict" || len(fact.Evidence) == 0 {
+			return false
+		}
+		allowed = true
+	}
+	return allowed
+}
+
+var readInteger = regexp.MustCompile(`[0-9]+`)
+
+func tenderFacts(values []matching.Fact) entities.ProcurementReadFacts {
+	facts := entities.ProcurementReadFacts{PaymentKind: "unknown", ContractFormat: "unknown"}
+	for _, fact := range values {
+		value := strings.TrimSpace(fact.Value)
+		normalized := strings.ToLower(strings.ReplaceAll(value, "ё", "е"))
+		switch fact.Field {
+		case "payment":
+			facts.PaymentTerms = stringValue(value)
+			switch {
+			case strings.Contains(normalized, "предоплат"):
+				facts.PaymentKind = "prepay"
+			case strings.Contains(normalized, "постоплат"), strings.Contains(normalized, "после оплат"):
+				facts.PaymentKind = "postpay"
+			case strings.Contains(normalized, "част") && strings.Contains(normalized, "оплат"):
+				facts.PaymentKind = "mixed"
+			}
+			facts.PaymentDays = firstPositiveInt(normalized)
+		case "delivery":
+			facts.RequiredDeliveryDays = firstPositiveInt(normalized)
+		case "quote_validity":
+			facts.OfferValidityDays = firstPositiveInt(normalized)
+		}
+	}
+	return facts
+}
+
+func firstPositiveInt(value string) *int {
+	raw := readInteger.FindString(value)
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed <= 0 {
+		return nil
+	}
+	return &parsed
+}
+
+func stringValue(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func (s *Storage) projectTenderVendors(
+	ctx context.Context,
+	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
+	settings entities.ProcurementFixtureSettings,
+	generation string,
+	source string,
+	externalID string,
+) error {
+
+	var vendors []tenderVendorRow
+	err := s.connection(ctx).SelectContext(ctx, &vendors, `
+		SELECT DISTINCT m.source, m.external_id, m.lot, m.version, m.scope, p.vendor_slug
+		FROM procurement_match m
+		JOIN procurement_match_work w USING (source, external_id, lot)
+		CROSS JOIN LATERAL jsonb_array_elements(
+			coalesce(w.output->'quote'->'components', '[]'::JSONB)
+		) AS component
+		JOIN catalog_products p ON p.product_id = (component->>'productId')::INT8
+		WHERE w.done AND w.reason = '' AND p.vendor_slug <> ''
+		  AND ($1 = '' OR (m.source, m.external_id) = ($1, $2))
+		ORDER BY m.source, m.external_id, m.lot, p.vendor_slug
+	`, source, externalID)
+	if err != nil {
+		return fmt.Errorf("projecting tender vendors: %w", err)
+	}
+	strict := generation != "" && settings.MatchingPipeline != "" && settings.QualificationVersion != ""
+	wantScope := matching.Digest(settings.MatchingPipeline, settings.QualificationVersion, generation)
+	for _, vendor := range vendors {
+		procedure := procedures[entities.ProcurementKey{Source: vendor.Source, ExternalID: vendor.ExternalID}]
+		if procedure == nil || procedure.InputVersion == "" || strict && vendor.Scope != wantScope {
+			continue
+		}
+		wantVersion := matching.Digest(
+			procedure.InputVersion,
+			settings.QualificationVersion,
+			generation,
+			settings.MatchingPipeline,
+		)
+		if strict && vendor.Version != wantVersion || containsVendor(procedure.Vendors[vendor.Lot], vendor.Vendor) {
+			continue
+		}
+		procedure.Vendors[vendor.Lot] = append(procedure.Vendors[vendor.Lot], vendor.Vendor)
+	}
+	return nil
+}
+
+var techSpecName = regexp.MustCompile(`(^|[^[:alnum:]])тз([^[:alnum:]]|$)`)
+
+func tenderHasTechSpec(
+	card entities.ProcurementCard,
+	documents []entities.QualificationDocument,
+	lot string,
+) *bool {
+
+	known := true
+	considered := 0
+	for _, document := range documents {
+		if document.File.LotID != "" && document.File.LotID != lot {
+			continue
+		}
+		considered++
+		name := strings.ToLower(strings.ReplaceAll(document.File.Name, "ё", "е"))
+		if strings.Contains(name, "техническ") || strings.Contains(name, "техзадан") ||
+			techSpecName.MatchString(name) {
+
+			value := true
+			return &value
+		}
+		if document.State != "ready" {
+			known = false
+		}
+	}
+	if !known || !card.AttachmentsComplete || (len(card.Files) > 0 && considered == 0) {
+		return nil
+	}
+	value := false
+	return &value
+}
+
+func admissionUnits(admissions []entities.QualificationAdmission) []entities.QualificationAdmission {
+	if len(admissions) == 0 {
+		return []entities.QualificationAdmission{{}}
+	}
+	return admissions
+}
+
+func containsReadVersion(versions []string, value string) bool {
+	for _, version := range versions {
+		if version == value && value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Storage) ReadTenderSourceStates(ctx context.Context) ([]entities.ProcurementSourceReadState, error) {
+	var rows []struct {
+		Source    string    `db:"source"`
+		UpdatedAt time.Time `db:"updated_at"`
+		Error     string    `db:"error"`
+	}
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		WITH freshness AS (
+			SELECT source, max(last_seen) AS updated_at FROM procurement GROUP BY source
+		), failures AS (
+			SELECT source, max(last_error) AS error
+			FROM procurement_work WHERE last_error IS NOT NULL GROUP BY source
+		)
+		SELECT s.source,
+			coalesce(s.completed_through, f.updated_at, '1970-01-01T00:00:00Z'::TIMESTAMPTZ) AS updated_at,
+			coalesce(e.error, '') AS error
+		FROM procurement_source_state s
+		LEFT JOIN freshness f ON f.source = s.source
+		LEFT JOIN failures e ON e.source = s.source
+		ORDER BY s.source
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("reading tender source states: %w", err)
+	}
+	states := make([]entities.ProcurementSourceReadState, 0, len(rows))
+	for _, row := range rows {
+		states = append(states, entities.ProcurementSourceReadState{
+			Source: row.Source, UpdatedAt: row.UpdatedAt, Error: row.Error,
+		})
+	}
+	return states, nil
+}
+
+func containsVendor(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
+		}
+	}
+	return false
+}

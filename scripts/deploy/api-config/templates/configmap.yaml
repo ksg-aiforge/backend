@@ -1,0 +1,19 @@
+{{- $commit := required "apiRelease.commitSHA is required" .Values.apiRelease.commitSHA -}}
+{{- $config := include "ai-forge-api.safe-config" . | trimSuffix "\n" -}}
+{{- $hash := sha256sum $config -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-forge-api-config-{{ trunc 12 $commit }}-{{ trunc 24 $hash }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: ai-forge-api
+    app.kubernetes.io/component: configuration
+    app.kubernetes.io/managed-by: ai-forge-ci
+  annotations:
+    ai-forge/commit-sha: {{ $commit | quote }}
+    ai-forge/config-sha256: {{ $hash | quote }}
+immutable: true
+data:
+  api.yaml: |-
+{{ $config | indent 4 }}

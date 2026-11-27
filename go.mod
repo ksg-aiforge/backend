@@ -4,6 +4,7 @@ go 1.25.7
 
 require (
 	github.com/golang-migrate/migrate/v4 v4.18.3
+	github.com/grpc-ecosystem/grpc-gateway/v2 v2.28.0
 	github.com/jackc/pgx/v5 v5.7.5
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/minio/minio-go/v7 v7.0.95

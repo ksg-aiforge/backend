@@ -12,7 +12,12 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
 )
 
-func (m *Manager) processCard(ctx context.Context, claim entities.ProcurementClaim, settings Settings) error {
+func (m *Manager) processCard(
+	ctx context.Context,
+	claim entities.ProcurementClaim,
+	settings Settings,
+) error {
+
 	result, sourceErr := settings.Connector.Card(ctx, source.CardQuery{
 		Key: claim.Key, URL: claim.URL, CardURL: claim.CardURL, Summary: claim.Summary,
 	})
@@ -24,7 +29,7 @@ func (m *Manager) processCard(ctx context.Context, claim entities.ProcurementCla
 		return m.fail(ctx, claim, sourceErr, raw)
 	}
 	if result.Record.Key != claim.Key ||
-		(result.Partial && (claim.Key.Source != "clickmarket" || strings.TrimSpace(result.Record.Title) == "")) {
+		(result.Partial && (claim.Key.Source != sourceClickmarket || strings.TrimSpace(result.Record.Title) == "")) {
 
 		return m.fail(ctx, claim, errors.New("incomplete procurement card"), raw)
 	}
@@ -66,11 +71,18 @@ func setRefresh(card *entities.ProcurementCard, settings Settings, now time.Time
 }
 
 func (m *Manager) fail(
-	ctx context.Context, claim entities.ProcurementClaim, cause error, raw []entities.ProcurementObject,
+	ctx context.Context,
+	claim entities.ProcurementClaim,
+	cause error,
+	raw []entities.ProcurementObject,
 ) error {
 
 	retry := time.Now().UTC().Add(time.Minute * time.Duration(1<<min(claim.Attempt-1, 6)))
-	failure := entities.ProcurementWorkFailure{Reason: "source_or_storage_error", RetryAt: &retry, Raw: raw}
+	failure := entities.ProcurementWorkFailure{
+		Reason:  "source_or_storage_error",
+		RetryAt: &retry,
+		Raw:     raw,
+	}
 
 	var httpErr *source.HTTPError
 	switch {

@@ -1,0 +1,57 @@
+cockroach:
+  host: database.example.invalid
+  port: 26257
+  database: ai_forge_test
+  sslMode: verify-full
+  caCert: /var/run/ai-forge/cockroach/ca.crt
+  userFile: /var/run/ai-forge/cockroach/username
+  passwordFile: /var/run/ai-forge/cockroach/password
+  user: raw-user-must-not-leak
+  password: raw-password-must-not-leak
+  connectTimeout: 5s
+  statementTimeout: 3s
+  maxOpenConns: 23
+  maxIdleConns: 11
+  connMaxLifetime: 20m
+  connMaxIdleTime: 4m
+
+s3:
+  accessKeyId: raw-s3-key-must-not-leak
+  secretAccessKey: raw-s3-secret-must-not-leak
+
+llmStages:
+  procurementQualification:
+    provider: openrouter
+    model: qualification-model
+    reasoning: low
+    maxTokens: 2800
+    key: raw-qualification-key-must-not-leak
+  procurementMatchExtract:
+    provider: openrouter
+    model: matching-model
+    reasoning: minimal
+    maxTokens: 8192
+    keyFile: /arbitrary/matching-key
+  procurementMatchQuery:
+    provider: openrouter
+    model: matching-model
+    reasoning: minimal
+    maxTokens: 256
+    key: raw-query-key-must-not-leak
+  procurementMatchSelect:
+    provider: openrouter
+    model: matching-model
+    reasoning: minimal
+    maxTokens: 8192
+    key: raw-select-key-must-not-leak
+
+meilisearch:
+  url: http://search.example.invalid:7700
+  index: products
+  embedder: catalog
+  templateBytes: 2048
+  limit: 20
+  expandBelow: 5
+  searchKeyFile: /arbitrary/search-key
+  indexKeyFile: /arbitrary/index-key
+  embedderKey: raw-embedder-key-must-not-leak

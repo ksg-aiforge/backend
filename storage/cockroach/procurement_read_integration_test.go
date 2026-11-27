@@ -1,0 +1,272 @@
+package cockroach
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
+)
+
+func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	source := "read-api-" + rand.Text()
+	qualificationVersion := "qualification-v1"
+	matchingPipeline := "matching-v1"
+	index := "read-index-" + rand.Text()
+	generation := "generation-v1"
+	productID := nowProductID()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	deadline := now.Add(time.Hour)
+	t.Cleanup(func() { cleanupTenderReadData(t, store, source) })
+
+	savedVersion := insertTenderReadProcedure(t, store, source, "saved", deadline, qualificationVersion, true)
+	insertTenderReadProcedure(t, store, source, "pending", deadline, qualificationVersion, false)
+	_, err := store.db.ExecContext(ctx, `
+		INSERT INTO catalog_products(product_id, vendor_slug, sku, name) VALUES ($1, 'kaspersky', 'SKU-1', 'Product')
+	`, productID)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO catalog_search_index(name, attempt, lease_until, generation, document_count, completed_at)
+		VALUES ($1, 'read-test', now(), $2, 1, now())
+	`, index, generation)
+	require.NoError(t, err)
+	matchVersion := matching.Digest(savedVersion, qualificationVersion, generation, matchingPipeline)
+	matchScope := matching.Digest(matchingPipeline, qualificationVersion, generation)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_match(source, external_id, lot, version, scope) VALUES ($1, 'saved', '', $2, $3)
+	`, source, matchVersion, matchScope)
+	require.NoError(t, err)
+	matchOutput, err := json.Marshal(map[string]any{
+		"quote": map[string]any{"components": []map[string]any{{"productId": productID}}},
+	})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_match_work(source, external_id, lot, unit, input, output, done)
+		VALUES ($1, 'saved', '', 'row-1', '{}'::JSONB, $2::JSONB, true)
+	`, source, string(matchOutput))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = store.db.ExecContext(
+			context.Background(),
+			"DELETE FROM catalog_products WHERE product_id = $1",
+			productID,
+		)
+		_, _ = store.db.ExecContext(context.Background(), "DELETE FROM catalog_search_index WHERE name = $1", index)
+	})
+	_, err = store.db.ExecContext(ctx, `
+		UPSERT INTO procurement_source_state(source, first_completed, completed_through)
+		VALUES ($1, true, $2)
+	`, source, now)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_work SET retry_at = NULL, last_error = 'http_503'
+		WHERE source = $1 AND external_id = 'pending' AND stage = 'card' AND file_key = ''
+	`, source)
+	require.NoError(t, err)
+
+	settings := entities.ProcurementFixtureSettings{
+		QualificationVersion: qualificationVersion,
+		Index:                index,
+		MatchingPipeline:     matchingPipeline,
+	}
+	procedures, err := store.ReadTenderProcedures(ctx, settings, now)
+	require.NoError(t, err)
+	selected := make(map[string]entities.ProcurementReadProcedure)
+	for _, procedure := range procedures {
+		if procedure.Key.Source == source {
+			selected[procedure.Key.ExternalID] = procedure
+		}
+	}
+	require.Len(t, selected, 2)
+	require.Equal(t, "saved", selected["saved"].Card.Number)
+	require.Equal(t, savedVersion, selected["saved"].InputVersion)
+	require.Equal(t, qualificationVersion, selected["saved"].QualificationVersion)
+	require.Len(t, selected["saved"].Admissions, 1)
+	require.False(t, selected["saved"].QualificationPending)
+	require.Equal(t, []string{"kaspersky"}, selected["saved"].Vendors[""])
+	require.True(t, selected["pending"].QualificationPending)
+	require.Empty(t, selected["pending"].Admissions)
+	require.True(t, selected["pending"].CardUnavailable)
+
+	one, found, err := store.ReadTenderProcedure(
+		ctx,
+		entities.ProcurementKey{Source: source, ExternalID: "saved"},
+		settings,
+		now,
+	)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, selected["saved"].Admissions, one.Admissions)
+
+	states, err := store.ReadTenderSourceStates(ctx)
+	require.NoError(t, err)
+	var state entities.ProcurementSourceReadState
+	for _, candidate := range states {
+		if candidate.Source == source {
+			state = candidate
+		}
+	}
+	require.WithinDuration(t, now, state.UpdatedAt, time.Microsecond)
+	require.Equal(t, "http_503", state.Error)
+
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET input_version = 'stale-version'
+		WHERE source = $1 AND external_id = 'saved'
+	`, source)
+	require.NoError(t, err)
+	stale, found, err := store.ReadTenderProcedure(
+		ctx,
+		entities.ProcurementKey{Source: source, ExternalID: "saved"},
+		settings,
+		now,
+	)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, stale.QualificationPending)
+	require.Empty(t, stale.InputVersion)
+	require.Len(t, stale.Admissions, 1, "the last saved verdict remains available while the current input is pending")
+}
+
+func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	source := "read-api-doc-" + rand.Text()
+	externalID := "document-change"
+	qualificationVersion := "qualification-v1"
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	deadline := now.Add(time.Hour)
+	t.Cleanup(func() { cleanupTenderReadData(t, store, source) })
+	insertTenderReadProcedure(t, store, source, externalID, deadline, qualificationVersion, false)
+
+	file := entities.ProcurementFile{ID: "terms", Name: "terms.pdf", URL: "https://example.test/terms.pdf"}
+	key := entities.ProcurementKey{Source: source, ExternalID: externalID}
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key: key, Number: externalID, URL: "https://example.test/" + externalID, Title: "Document change",
+		Status: entities.ProcurementStatusOpen, Deadline: &deadline, CustomerName: "Customer",
+	}, Files: []entities.ProcurementFile{file}, AttachmentsComplete: true}
+	version, payload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = store.saveCardVersion(ctx, key, card, version, payload)
+	require.NoError(t, err)
+	fileKey := fingerprint([]byte(procurementFileID(file)))
+	require.NoError(t, store.saveFile(ctx, key, fileKey, file, false))
+	input, err := store.qualificationInput(ctx, key, qualificationVersion)
+	require.NoError(t, err)
+	admissions, err := json.Marshal([]entities.QualificationAdmission{{
+		State: entities.QualificationAdmitted, Reason: "saved",
+		EvaluationState: entities.QualificationEvaluationCurrent,
+	}})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_qualification(source, external_id, input_version, pipeline_version, admission)
+		VALUES ($1, $2, $3, $4, $5::JSONB)
+	`, source, externalID, input.Version, qualificationVersion, string(admissions))
+	require.NoError(t, err)
+	settings := entities.ProcurementFixtureSettings{QualificationVersion: qualificationVersion}
+	current, found, err := store.ReadTenderProcedure(ctx, key, settings, now)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.False(t, current.QualificationPending)
+
+	object, err := json.Marshal(entities.ProcurementObject{
+		Key: "sha256/ready", SHA256: "ready", MediaType: "application/pdf", Size: 10,
+	})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_file_version(source, external_id, file_key, hash, object)
+		VALUES ($1, $2, $3, 'ready', $4::JSONB)
+	`, source, externalID, fileKey, string(object))
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_file SET content_hash = 'ready'
+		WHERE source = $1 AND external_id = $2 AND file_key = $3
+	`, source, externalID, fileKey)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		DELETE FROM procurement_work
+		WHERE source = $1 AND external_id = $2 AND stage = 'attachment' AND file_key = $3
+	`, source, externalID, fileKey)
+	require.NoError(t, err)
+	changed, found, err := store.ReadTenderProcedure(ctx, key, settings, now)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, changed.QualificationPending)
+	require.Empty(t, changed.InputVersion)
+	require.Nil(t, changed.Facts[""].HasTechSpec)
+}
+
+func nowProductID() int64 {
+	return time.Now().UnixNano() & 0x3fffffffffffffff
+}
+
+func insertTenderReadProcedure(
+	t *testing.T,
+	store *Storage,
+	source string,
+	externalID string,
+	deadline time.Time,
+	qualificationVersion string,
+	withAdmission bool,
+) string {
+
+	t.Helper()
+	ctx := t.Context()
+	published := deadline.Add(-time.Hour)
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key: entities.ProcurementKey{Source: source, ExternalID: externalID}, Number: externalID,
+		URL: "https://example.test/" + externalID, Title: "Title " + externalID,
+		Status: entities.ProcurementStatusOpen, PublishedAt: &published, Deadline: &deadline,
+		CustomerName: "Customer",
+	}}
+	payload, err := json.Marshal(card)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement(source, external_id, number, summary, status, last_seen)
+		VALUES ($1, $2, $2, $3::JSONB, 'open', $4)
+	`, source, externalID, string(payload), published)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_work(source, external_id, stage, file_key, retry_at)
+		VALUES ($1, $2, 'card', '', now())
+	`, source, externalID)
+	require.NoError(t, err)
+	if !withAdmission {
+		return ""
+	}
+	input, err := store.qualificationInput(
+		ctx,
+		entities.ProcurementKey{Source: source, ExternalID: externalID},
+		qualificationVersion,
+	)
+	require.NoError(t, err)
+	admissions, err := json.Marshal([]entities.QualificationAdmission{{
+		State: entities.QualificationAdmitted, Reason: "saved",
+		EvaluationState: entities.QualificationEvaluationCurrent,
+	}})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_qualification(source, external_id, input_version, pipeline_version, admission)
+		VALUES ($1, $2, $3, $4, $5::JSONB)
+	`, source, externalID, input.Version, qualificationVersion, string(admissions))
+	require.NoError(t, err)
+	return input.Version
+}
+
+func cleanupTenderReadData(t *testing.T, store *Storage, source string) {
+	t.Helper()
+	for _, table := range []string{
+		"procurement_match", "procurement_qualification", "procurement_file_version", "procurement_file",
+		"procurement_card_version", "procurement_work",
+		"procurement", "procurement_source_state",
+	} {
+		_, err := store.db.ExecContext(context.Background(), "DELETE FROM "+table+" WHERE source = $1", source)
+		require.NoError(t, err)
+	}
+}
