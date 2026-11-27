@@ -29,6 +29,9 @@ func TenderReadSettings(config *Config) (entities.ProcurementFixtureSettings, er
 		return explicit, nil
 	}
 	if config.Search == nil {
+		if config.API != nil && config.API.RequireVersionSettings {
+			return entities.ProcurementFixtureSettings{}, errors.New("tender read version settings are required")
+		}
 		return entities.ProcurementFixtureSettings{}, nil
 	}
 	stages, err := matchingStageSettings(config, false)

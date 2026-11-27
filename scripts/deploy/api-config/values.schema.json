@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["apiRelease", "cockroach", "llmStages", "meilisearch"],
+  "properties": {
+    "apiRelease": {
+      "type": "object",
+      "required": ["commitSHA"],
+      "properties": {
+        "commitSHA": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+      }
+    },
+    "cockroach": {
+      "type": "object",
+      "required": ["host", "database", "sslMode", "caCert", "userFile", "passwordFile"],
+      "properties": {
+        "host": {"type": "string", "minLength": 1},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "database": {"type": "string", "minLength": 1},
+        "sslMode": {"const": "verify-full"},
+        "caCert": {"const": "/var/run/ai-forge/cockroach/ca.crt"},
+        "userFile": {"const": "/var/run/ai-forge/cockroach/username"},
+        "passwordFile": {"const": "/var/run/ai-forge/cockroach/password"}
+      }
+    },
+    "llmStages": {
+      "type": "object",
+      "required": [
+        "procurementQualification",
+        "procurementMatchExtract",
+        "procurementMatchQuery",
+        "procurementMatchSelect"
+      ],
+      "properties": {
+        "procurementQualification": {"$ref": "#/definitions/stage"},
+        "procurementMatchExtract": {"$ref": "#/definitions/stage"},
+        "procurementMatchQuery": {"$ref": "#/definitions/stage"},
+        "procurementMatchSelect": {"$ref": "#/definitions/stage"}
+      }
+    },
+    "meilisearch": {
+      "type": "object",
+      "required": ["index", "embedder", "templateBytes", "limit", "expandBelow"],
+      "properties": {
+        "index": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+        "embedder": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+        "templateBytes": {"type": "integer", "minimum": 1, "maximum": 8192},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        "expandBelow": {"type": "integer", "minimum": 1, "maximum": 100}
+      }
+    }
+  },
+  "definitions": {
+    "stage": {
+      "type": "object",
+      "required": ["provider", "model", "reasoning", "maxTokens"],
+      "properties": {
+        "provider": {"const": "openrouter"},
+        "model": {"type": "string", "minLength": 1},
+        "reasoning": {"enum": ["off", "minimal", "low", "medium", "high"]},
+        "maxTokens": {"type": "integer", "minimum": 1}
+      }
+    }
+  }
+}

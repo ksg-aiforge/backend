@@ -1,0 +1,6 @@
+apiVersion: v2
+name: ai-forge-api-config
+description: Render-only chart for the read API safe configuration projection
+type: application
+version: 0.1.0
+appVersion: "1"

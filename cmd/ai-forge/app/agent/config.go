@@ -57,14 +57,15 @@ type Config struct {
 }
 
 type APIConfig struct {
-	Address         string        `yaml:"address"`
-	AllowedOrigins  []string      `yaml:"allowedOrigins"`
-	DefaultUserName string        `yaml:"defaultUserName"`
-	ReadTimeout     time.Duration `yaml:"readTimeout"`
-	WriteTimeout    time.Duration `yaml:"writeTimeout"`
-	IdleTimeout     time.Duration `yaml:"idleTimeout"`
-	MaxReceiveBytes int           `yaml:"maxReceiveBytes"`
-	MaxSendBytes    int           `yaml:"maxSendBytes"`
+	Address                string        `yaml:"address"`
+	AllowedOrigins         []string      `yaml:"allowedOrigins"`
+	DefaultUserName        string        `yaml:"defaultUserName"`
+	ReadTimeout            time.Duration `yaml:"readTimeout"`
+	WriteTimeout           time.Duration `yaml:"writeTimeout"`
+	IdleTimeout            time.Duration `yaml:"idleTimeout"`
+	MaxReceiveBytes        int           `yaml:"maxReceiveBytes"`
+	MaxSendBytes           int           `yaml:"maxSendBytes"`
+	RequireVersionSettings bool          `yaml:"requireVersionSettings"`
 }
 
 type TenderReadConfig struct {

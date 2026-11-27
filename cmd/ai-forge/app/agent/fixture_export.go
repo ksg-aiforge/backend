@@ -8,10 +8,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"git.limits.run/ksg/ai_forge/backend/entities"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
 	"git.limits.run/ksg/ai_forge/backend/pkg/cockroach"
-	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
 	storage "git.limits.run/ksg/ai_forge/backend/storage/cockroach"
 )
 
@@ -33,15 +31,7 @@ func NewFixtureExportCommand() *cobra.Command {
 			if config.Cockroach == nil {
 				return errors.New("cockroach config is required")
 			}
-			stages, err := matchingStageSettings(config, false)
-			if err != nil {
-				return err
-			}
-			modelVersion, err := matching.PipelineVersion(stages)
-			if err != nil {
-				return err
-			}
-			versions, err := matchingVersions(config, modelVersion)
+			settings, err := TenderReadSettings(config)
 			if err != nil {
 				return err
 			}
@@ -54,11 +44,7 @@ func NewFixtureExportCommand() *cobra.Command {
 
 			exporter := manager.NewFixtureExporter(
 				storage.New(log, db),
-				entities.ProcurementFixtureSettings{
-					QualificationVersion: versions.Qualification,
-					Index:                versions.Index,
-					MatchingPipeline:     versions.Pipeline,
-				},
+				settings,
 			)
 			fixtures, err := exporter.Export(cmd.Context(), time.Now().UTC(), limit)
 			if err != nil {
