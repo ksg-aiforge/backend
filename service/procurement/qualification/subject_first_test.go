@@ -492,3 +492,32 @@ func TestSubjectFirstVetoAndMixedAreReported(t *testing.T) {
 	require.True(t, findings[0].Mixed)
 	require.Equal(t, entities.QualificationUnknown, findings[0].Verdict)
 }
+
+func TestSubjectQuoteMinRunes(t *testing.T) {
+	for lineRunes, want := range map[int]int{1: 1, 30: 15, 31: 16, 79: 40, 80: 40, 200: 40, 1000: 40} {
+		require.Equal(t, want, subjectQuoteMinRunes(lineRunes), lineRunes)
+	}
+}
+
+func TestSubjectFirstNoQuoteLengthBoundaries(t *testing.T) {
+	long := string([]rune(strings.Repeat("Поставка товара ", 14))[:199]) + "я"
+	require.Equal(t, 200, utf8.RuneCountInString(long))
+	short := "Поставка канцелярских товаров!" // 30 runes
+	require.Equal(t, 30, utf8.RuneCountInString(short))
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: long},
+		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: short},
+		{ID: "e3", Source: "card.Описание", Text: long},
+	}}
+	runes := []rune(long)
+	check := func(id, quote string) entities.QualificationVerdict {
+		facts := ApplyFindings(unknownSoftware("1"), set, noFinding(id, quote, "1"))
+		return facts.Conditions[softwareIndex].Verdict
+	}
+	require.Equal(t, entities.QualificationNo, check("e1", string(runes[:40])), "40 of 200 is enough")
+	require.Equal(t, entities.QualificationUnknown, check("e1", string(runes[:39])), "39 of 200 is not")
+	require.Equal(t, entities.QualificationNo, check("e1", string(runes[100:140])), "any substring counts")
+	require.Equal(t, entities.QualificationUnknown, check("e2", string([]rune(short)[:10])), "10 of 30 is not")
+	require.Equal(t, entities.QualificationNo, check("e2", string([]rune(short)[:15])), "15 of 30 is enough")
+	require.Equal(t, entities.QualificationUnknown, check("e3", string(runes[:40])), "description never")
+}

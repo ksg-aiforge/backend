@@ -26,6 +26,7 @@ const (
 	subjectTruncatedMark = "\n[…обрезано]"
 	subjectSchemaName    = "software_subject"
 
+	subjectQuoteMaxMin      = 40
 	lotItemsSource          = "card.lots.items"
 	subjectLabelDescription = "описание"
 	subjectLabelSubject     = "предмет закупки"
@@ -236,13 +237,19 @@ func SubjectFirstVeto(finding ModelFinding, set EvidenceSet) bool {
 }
 
 // subjectNameCitation accepts a "no" quote only from a name line of the lot (title, Roseltorg
-// procedure subject of this lot, or a position name) and only when it covers at least half of
-// that line: the quote must be the subject itself, not a service phrase or a short fragment.
+// procedure subject of this lot, or a position name), as a substring of that line, and only
+// when it is long enough: see subjectQuoteMinRunes. A service phrase or a short fragment fails.
 func subjectNameCitation(finding ModelFinding, set EvidenceSet, fragment EvidenceFragment, line, quote string) bool {
 	if !isSubjectNameLine(finding.LotID, fragment, line) || ambiguousLots(set, finding.LotID) {
 		return false
 	}
-	return 2*utf8.RuneCountInString(quote) >= utf8.RuneCountInString(canonicalCitation(line))
+	return utf8.RuneCountInString(quote) >= subjectQuoteMinRunes(utf8.RuneCountInString(canonicalCitation(line)))
+}
+
+// subjectQuoteMinRunes is ceil(lineRunes/2) capped at 40: model quotes are short, so a long
+// title can still be cited by its first 40 runes. The 8-rune floor is checked by verifiedCitations.
+func subjectQuoteMinRunes(lineRunes int) int {
+	return min((lineRunes+1)/2, subjectQuoteMaxMin)
 }
 
 func isSubjectNameLine(lotID string, fragment EvidenceFragment, line string) bool {
