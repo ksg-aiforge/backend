@@ -12,6 +12,7 @@ fail() {
 : "${HELM_TIMEOUT:?Missing rollout timeout}"
 
 readonly capability_key=ai-forge/status-writer capability_value=events-v1
+readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000012
 readonly cutover_marker=ai-forge-agent-status-writer-cutover
 readonly tender_state_marker=ai-forge-agent-tender-state-000012
 
@@ -50,8 +51,8 @@ wait_for_deletion() {
 }
 
 prepare() {
-  local marker_json pending=false reconcile_needed=false tender_state_json
-  local deployment uid marker replicas replica_sets replica_set_uids pods state
+  local marker_json pending=false reconcile_needed=false tender_state_json tender_state_complete=false
+  local deployment uid marker tender_state_capability replicas replica_sets replica_set_uids pods state
   marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
     fail 'Status-writer cutover marker is unavailable'
   if [[ -n $marker_json ]]; then
@@ -66,6 +67,7 @@ prepare() {
   if [[ -n $tender_state_json ]]; then
     [[ $(jq -r '.data.state // ""' <<<"$tender_state_json") == complete ]] ||
       fail 'Tender-state migration marker is invalid'
+    tender_state_complete=true
   else
     reconcile_needed=true
   fi
@@ -73,6 +75,11 @@ prepare() {
   deployment="$(kube get deployment "$PROJECT_NAME" --ignore-not-found -o json)" ||
     fail 'Agent Deployment is unavailable'
   if [[ -z $deployment ]]; then
+    if $tender_state_complete; then
+      kube delete configmap "$tender_state_marker" >/dev/null ||
+        fail 'Cannot invalidate the stale tender-state migration marker'
+      reconcile_needed=true
+    fi
     if $reconcile_needed; then printf 'restore-reconcile\n'; else printf 'restore\n'; fi
     return 0
   fi
@@ -80,6 +87,13 @@ prepare() {
   uid="$(deployment_uid <<<"$deployment")" || fail 'Agent Deployment identity is invalid'
   marker="$(jq -r --arg key "$capability_key" '.spec.template.metadata.annotations[$key] // ""' \
     <<<"$deployment")"
+  tender_state_capability="$(jq -r --arg key "$tender_state_capability_key" \
+    '.spec.template.metadata.annotations[$key] // ""' <<<"$deployment")"
+  if $tender_state_complete && [[ $tender_state_capability != "$tender_state_capability_value" ]]; then
+    kube delete configmap "$tender_state_marker" >/dev/null ||
+      fail 'Cannot invalidate the stale tender-state migration marker'
+    reconcile_needed=true
+  fi
   replicas="$(jq -er '.spec.replicas | numbers | select(. >= 0)' <<<"$deployment")" ||
     fail 'Agent replica count is unavailable'
   if [[ $marker == "$capability_value" ]]; then
@@ -108,7 +122,8 @@ prepare() {
 }
 
 verify() {
-  local expected_image=$1 deployment uid image marker revision replica_sets owned current_uid old_uids pods old_pods current_pod
+  local expected_image=$1 deployment uid image marker tender_state_capability
+  local revision replica_sets owned current_uid old_uids pods old_pods current_pod
 
   kube rollout status deployment/"$PROJECT_NAME" --timeout="$HELM_TIMEOUT" >/dev/null ||
     fail 'Deployment rollout did not complete'
@@ -122,6 +137,10 @@ verify() {
   marker="$(jq -r --arg key "$capability_key" '.spec.template.metadata.annotations[$key] // ""' \
     <<<"$deployment")"
   [[ $marker == "$capability_value" ]] || fail 'Agent Deployment lacks the event-writer capability'
+  tender_state_capability="$(jq -r --arg key "$tender_state_capability_key" \
+    '.spec.template.metadata.annotations[$key] // ""' <<<"$deployment")"
+  [[ $tender_state_capability == "$tender_state_capability_value" ]] ||
+    fail 'Agent Deployment lacks the list-unit writer capability'
   revision="$(jq -er '.metadata.annotations["deployment.kubernetes.io/revision"] | strings | select(length > 0)' \
     <<<"$deployment")" || fail 'Agent Deployment revision is unavailable'
 
