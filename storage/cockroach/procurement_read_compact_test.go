@@ -101,11 +101,29 @@ func TestTenderListSnapshotKeepsOnlyCompactCardAndExactDocumentIdentity(t *testi
 	require.NotEqual(t, snapshot.Documents[0].Key, snapshot.Documents[1].Key)
 }
 
+func TestTenderListTechSpecLotsUsesExactDocumentNames(t *testing.T) {
+	card := entities.ProcurementCard{
+		Lots:  []entities.ProcurementLot{{ID: "lot-1"}, {ID: "lot-2"}},
+		Files: []entities.ProcurementFile{{Name: "General terms.pdf"}},
+	}
+	require.Empty(t, tenderListTechSpecLots(card, nil))
+
+	card.Files[0].Name = "Техническое задание.pdf"
+	require.Equal(t, []string{""}, tenderListTechSpecLots(card, nil))
+
+	card.Files[0].Name = "General terms.pdf"
+	documents := []entities.QualificationDocument{
+		{File: entities.ProcurementFile{Name: "General terms.pdf"}, State: "ready"},
+		{File: entities.ProcurementFile{LotID: "lot-2", Name: "ТЗ lot 2.pdf"}, State: "ready"},
+	}
+	require.Equal(t, []string{"lot-2"}, tenderListTechSpecLots(card, documents))
+}
+
 func TestTenderListCompactQueries(t *testing.T) {
 	store := procurementTestStore(t)
 	rows, err := store.readTenderListBaseRows(t.Context(), "qualification-v1")
 	require.NoError(t, err)
-	documents, err := store.readTenderListDocumentFacts(t.Context())
+	documents, err := store.readTenderListDocumentFacts(t.Context(), nil)
 	require.NoError(t, err)
 	_ = rows
 	_ = documents
