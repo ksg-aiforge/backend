@@ -65,7 +65,7 @@ func TestBidzaarProcedureIdentity(t *testing.T) {
 	require.Equal(t, []entities.ProcurementFile{
 		{
 			ID: "attachment-1", Name: "Specification.pdf",
-			URL: server.URL + "/app/files/download/0189e184-a551-7078-a74a-97d83bcfb7ac",
+			URL: server.URL + "/api/filestorage/files/download/0189e184-a551-7078-a74a-97d83bcfb7ac",
 		},
 		{ID: "attachment-2", Name: "Restricted.pdf"},
 	}, card.Record.Files)
@@ -191,4 +191,47 @@ func TestBidzaarAttachmentRejectsHTMLShell(t *testing.T) {
 			require.Equal(t, example.body, string(got))
 		})
 	}
+}
+
+func TestBidzaarDownloadsPublicAttachmentThroughFileAPI(t *testing.T) {
+	const id = "a9bf743d-9fa0-41e0-8c68-f2d81ab259dc"
+	const expectedBody = "PK\x03\x04saved Word document"
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /app/files/download/"+id, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<!doctype html><title>Bidzaar</title>")
+	})
+	mux.HandleFunc("GET /api/filestorage/files/download/"+id, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "previous" {
+			http.Error(w, "attachment validator missing", http.StatusBadRequest)
+			return
+		}
+		if query := r.URL.Query(); query.Get("token") != "public-link-token" || query.Has("access_token") {
+			http.Error(w, "unexpected download parameters", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''Specification.DOCX")
+		w.Header().Set("ETag", "current")
+		_, _ = io.WriteString(w, expectedBody)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	attachment, err := New(server.Client(), endpoint).Attachment(t.Context(), source.AttachmentRequest{
+		File: entities.ProcurementFile{
+			Name: "Спецификация",
+			URL:  server.URL + "/app/files/download/" + id + "?token=public-link-token&access_token=ignored",
+		},
+		ETag: "previous",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = attachment.Body.Close() })
+	got, err := io.ReadAll(attachment.Body)
+	require.NoError(t, err)
+	require.Equal(t, expectedBody, string(got))
+	require.Equal(t, "current", attachment.ETag)
+	require.Equal(t, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", attachment.MediaType)
 }

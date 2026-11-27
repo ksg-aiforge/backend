@@ -239,48 +239,72 @@ func TestProcurementUnavailableCardRevivedBySameObservation(t *testing.T) {
 	require.NoError(t, db.SaveProcurementCard(ctx, claims[0], entities.ProcurementCard{ProcurementSummary: summary}))
 }
 
-func TestProcurementUnavailableAttachmentRevivedBySameCard(t *testing.T) {
-	db := procurementTestStore(t)
-	ctx := t.Context()
-	id := "test-" + rand.Text()
-	poll, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollBootstrap)
-	require.NoError(t, err)
-	key := entities.ProcurementKey{Source: id, ExternalID: "procurement"}
-	summary := entities.ProcurementSummary{Key: key, Number: "procurement", Status: entities.ProcurementStatusOpen}
-	require.NoError(t, db.SaveProcurementListPage(ctx, poll, entities.ProcurementListObservation{
-		Records: []entities.ProcurementSummary{summary},
-	}))
-
-	due := time.Now().UTC().Add(-time.Second)
-	card := entities.ProcurementCard{
-		ProcurementSummary:  summary,
-		AttachmentsComplete: true,
-		RefreshAt:           &due,
-		Files: []entities.ProcurementFile{
-			{ID: "spec", URL: "https://example.org/spec", Name: "Specification"},
+func TestProcurementUnavailableAttachmentRevivedByCardRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name, previousURL, currentURL, reason string
+	}{
+		{
+			name:        "temporary unavailable at the same URL",
+			previousURL: "https://example.org/spec",
+			currentURL:  "https://example.org/spec",
+			reason:      "http_404",
 		},
-	}
-	saveCard := func() {
-		t.Helper()
-		claims, claimErr := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
-		require.NoError(t, claimErr)
-		require.Len(t, claims, 1)
-		require.NoError(t, db.SaveProcurementCard(ctx, claims[0], card))
-	}
-	saveCard()
+		{
+			name:        "invalid response replaced with file API URL",
+			previousURL: "https://bidzaar.com/app/files/download/a9bf743d-9fa0-41e0-8c68-f2d81ab259dc",
+			currentURL:  "https://bidzaar.com/api/filestorage/files/download/a9bf743d-9fa0-41e0-8c68-f2d81ab259dc",
+			reason:      "attachment_invalid_content",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := procurementTestStore(t)
+			ctx := t.Context()
+			id := "test-" + rand.Text()
+			poll, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollBootstrap)
+			require.NoError(t, err)
+			key := entities.ProcurementKey{Source: id, ExternalID: "procurement"}
+			summary := entities.ProcurementSummary{
+				Key: key, Number: "procurement", Status: entities.ProcurementStatusOpen,
+			}
+			require.NoError(t, db.SaveProcurementListPage(ctx, poll, entities.ProcurementListObservation{
+				Records: []entities.ProcurementSummary{summary},
+			}))
 
-	claims, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1)
-	require.NoError(t, err)
-	require.Len(t, claims, 1)
-	stale := claims[0]
-	require.NoError(t, db.FailProcurementWork(ctx, stale, entities.ProcurementWorkFailure{Reason: "http_404"}))
+			due := time.Now().UTC().Add(-time.Second)
+			card := entities.ProcurementCard{
+				ProcurementSummary:  summary,
+				AttachmentsComplete: true,
+				RefreshAt:           &due,
+				Files: []entities.ProcurementFile{
+					{ID: "spec", URL: tc.previousURL, Name: "Specification"},
+				},
+			}
+			saveCard := func() {
+				t.Helper()
+				claims, claimErr := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
+				require.NoError(t, claimErr)
+				require.Len(t, claims, 1)
+				require.NoError(t, db.SaveProcurementCard(ctx, claims[0], card))
+			}
+			saveCard()
 
-	require.NoError(t, db.EnqueueDueProcurementCards(ctx, id, time.Now().UTC()))
-	saveCard()
-	claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1)
-	require.NoError(t, err)
-	require.Len(t, claims, 1)
-	require.Equal(t, stale.FileKey, claims[0].FileKey)
-	require.NotEqual(t, stale.Token, claims[0].Token)
-	require.NoError(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{}))
+			claims, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1)
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			stale := claims[0]
+			failure := entities.ProcurementWorkFailure{Reason: tc.reason}
+			require.NoError(t, db.FailProcurementWork(ctx, stale, failure))
+
+			require.NoError(t, db.EnqueueDueProcurementCards(ctx, id, time.Now().UTC()))
+			card.Files[0].URL = tc.currentURL
+			saveCard()
+			claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1)
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			require.Equal(t, stale.FileKey, claims[0].FileKey)
+			require.Equal(t, tc.currentURL, claims[0].File.URL)
+			require.NotEqual(t, stale.Token, claims[0].Token)
+			require.NoError(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{}))
+		})
+	}
 }

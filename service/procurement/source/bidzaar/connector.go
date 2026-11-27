@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -23,11 +24,15 @@ import (
 )
 
 const (
-	ID             = "bidzaar"
-	DefaultURL     = "https://bidzaar.com"
-	pageSize       = 25
-	publishedField = "publishDate"
+	ID                    = "bidzaar"
+	DefaultURL            = "https://bidzaar.com"
+	pageSize              = 25
+	publishedField        = "publishDate"
+	browserDownloadPrefix = "/app/files/download/"
+	fileAPIPath           = "api/filestorage/files/download"
 )
+
+var publicFileID = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
 
 type Connector struct {
 	client   *http.Client
@@ -116,6 +121,9 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 }
 
 func (c *Connector) Attachment(ctx context.Context, request source.AttachmentRequest) (source.AttachmentResult, error) {
+	if address, parseErr := url.Parse(request.File.URL); parseErr == nil {
+		request.File.URL = c.fileDownloadURL(address).String()
+	}
 	result, err := source.Download(ctx, c.client, request)
 	if err != nil || result.NotModified {
 		return result, err
@@ -135,11 +143,52 @@ func (c *Connector) Attachment(ctx context.Context, request source.AttachmentReq
 		_ = result.Body.Close()
 		return source.AttachmentResult{}, source.ErrInvalidAttachmentContent
 	}
+	if mediaType == "" || mediaType == "application/octet-stream" {
+		if detected := attachmentMediaType(result.ContentDisposition); detected != "" {
+			result.MediaType = detected
+		}
+	}
 	result.Body = struct {
 		io.Reader
 		io.Closer
 	}{Reader: reader, Closer: result.Body}
 	return result, nil
+}
+
+// The public page starts a separate request to this same-origin file API.
+func (c *Connector) fileDownloadURL(address *url.URL) *url.URL {
+	id, found := strings.CutPrefix(address.Path, browserDownloadPrefix)
+	if !found || !publicFileID.MatchString(id) || address.Scheme != c.endpoint.Scheme ||
+		address.Host != c.endpoint.Host || address.User != nil {
+
+		return address
+	}
+	target := c.endpoint.JoinPath(fileAPIPath, id)
+	target.RawQuery = ""
+	if token := address.Query().Get("token"); token != "" {
+		target.RawQuery = url.Values{"token": {token}}.Encode()
+	}
+	return target
+}
+
+func attachmentMediaType(contentDisposition string) string {
+	disposition, parameters, err := mime.ParseMediaType(contentDisposition)
+	if err != nil || disposition != "attachment" {
+		return ""
+	}
+	extension := strings.ToLower(path.Ext(parameters["filename"]))
+	switch extension {
+	case ".doc":
+		return "application/msword"
+	case ".docx":
+		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ".xls":
+		return "application/vnd.ms-excel"
+	case ".xlsx":
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	default:
+		return mime.TypeByExtension(extension)
+	}
 }
 
 func declaredHTMLAttachment(name, contentDisposition string) bool {
@@ -260,9 +309,9 @@ func (c *Connector) downloadLinks(root *html.Node) map[string]string {
 		if err != nil || address.Scheme != c.endpoint.Scheme || address.Host != c.endpoint.Host || address.User != nil {
 			continue
 		}
-		id, found := strings.CutPrefix(address.Path, "/app/files/download/")
+		id, found := strings.CutPrefix(address.Path, browserDownloadPrefix)
 		if found && id != "" && !strings.Contains(id, "/") {
-			downloads[id] = address.String()
+			downloads[id] = c.fileDownloadURL(address).String()
 		}
 	}
 	return downloads
@@ -276,7 +325,7 @@ func (c *Connector) appendFiles(
 		address := downloads[input.FileID]
 		if address == "" && input.URL != "" {
 			if parsed, err := c.endpoint.Parse(input.URL); err == nil {
-				address = parsed.String()
+				address = c.fileDownloadURL(parsed).String()
 			}
 		}
 		id := input.ID
