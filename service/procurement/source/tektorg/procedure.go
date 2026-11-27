@@ -193,35 +193,71 @@ func (l lot) record() entities.ProcurementLot {
 			quantity = &item.Quantity
 		}
 		// The registry gives units no ID, so the position in the lot identifies it.
-		id := item.ID
-		if id == "" {
-			id = fmt.Sprintf("%s-%d", record.ID, index+1)
+		itemID := item.ID
+		if itemID == "" {
+			itemID = fmt.Sprintf("%s-%d", record.ID, index+1)
 		}
 		record.Items = append(record.Items, entities.ProcurementItem{
-			ID: id, Name: item.Name, OKPD2: item.Code, Unit: unitName(item.Unit), Quantity: quantity,
+			ID: itemID, Name: item.Name, OKPD2: item.Code, Unit: unitName(item.Unit), Quantity: quantity,
 		})
 	}
 
 	return record
 }
 
-// okeiUnits names the most common OKEI codes; any other code is kept as "ОКЕИ <code>".
-var okeiUnits = map[string]string{
-	"003": "мм", "004": "см", "006": "м", "008": "км", "055": "м²", "112": "л", "113": "м³", "163": "г",
-	"166": "кг", "168": "т", "356": "ч", "359": "сут", "362": "мес", "366": "год", "625": "лист",
-	"704": "набор", "715": "пара", "736": "рулон", "778": "упак", "796": "шт", "839": "компл", "876": "усл. ед.",
-}
-
+// unitName names the most common OKEI codes; any other code is kept as "ОКЕИ <code>".
 func unitName(code string) string {
 	code = strings.TrimSpace(code)
-	if code == "" {
+	switch code {
+	case "":
 		return ""
+	case "003":
+		return "мм"
+	case "004":
+		return "см"
+	case "006":
+		return "м"
+	case "008":
+		return "км"
+	case "055":
+		return "м²"
+	case "112":
+		return "л"
+	case "113":
+		return "м³"
+	case "163":
+		return "г"
+	case "166":
+		return "кг"
+	case "168":
+		return "т"
+	case "356":
+		return "ч"
+	case "359":
+		return "сут"
+	case "362":
+		return "мес"
+	case "366":
+		return "год"
+	case "625":
+		return "лист"
+	case "704":
+		return "набор"
+	case "715":
+		return "пара"
+	case "736":
+		return "рулон"
+	case "778":
+		return "упак"
+	case "796":
+		return "шт"
+	case "839":
+		return "компл"
+	case "876":
+		return "усл. ед."
+	default:
+		return "ОКЕИ " + code
 	}
-	if name, ok := okeiUnits[code]; ok {
-		return name
-	}
-
-	return "ОКЕИ " + code
 }
 
 func appendDocuments(files []entities.ProcurementFile, lotID string, items []document) []entities.ProcurementFile {
