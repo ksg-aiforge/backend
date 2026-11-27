@@ -12,6 +12,7 @@ fail() {
 : "${HELM_TIMEOUT:?Missing rollout timeout}"
 
 readonly capability_key=ai-forge/status-writer capability_value=events-v1
+readonly cutover_marker=ai-forge-agent-status-writer-cutover
 
 kube() {
   kubectl --namespace "$NAMESPACE" "$@"
@@ -48,11 +49,19 @@ wait_for_deletion() {
 }
 
 prepare() {
-  local deployment uid marker replicas replica_sets replica_set_uids pods
+  local marker_json pending=false deployment uid marker replicas replica_sets replica_set_uids pods state
+  marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
+    fail 'Status-writer cutover marker is unavailable'
+  if [[ -n $marker_json ]]; then
+    [[ $(jq -r '.data.state // ""' <<<"$marker_json") == pending ]] ||
+      fail 'Status-writer cutover marker is invalid'
+    pending=true
+  fi
+
   deployment="$(kube get deployment "$PROJECT_NAME" --ignore-not-found -o json)" ||
     fail 'Agent Deployment is unavailable'
   if [[ -z $deployment ]]; then
-    printf 'restore\n'
+    if $pending; then printf 'restore-reconcile\n'; else printf 'restore\n'; fi
     return 0
   fi
 
@@ -62,8 +71,15 @@ prepare() {
   replicas="$(jq -er '.spec.replicas | numbers | select(. >= 0)' <<<"$deployment")" ||
     fail 'Agent replica count is unavailable'
   if [[ $marker == "$capability_value" ]]; then
-    if (( replicas > 0 )); then printf 'ready\n'; else printf 'restore\n'; fi
+    if (( replicas > 0 )); then state=ready; else state=restore; fi
+    if $pending; then printf '%s-reconcile\n' "$state"; else printf '%s\n' "$state"; fi
     return 0
+  fi
+
+  if ! $pending; then
+    kube create configmap "$cutover_marker" --from-literal=state=pending >/dev/null ||
+      fail 'Cannot record the pending status-writer cutover'
+    pending=true
   fi
 
   replica_sets="$(kube get replicasets -l "app.kubernetes.io/instance=$PROJECT_NAME" -o json)" ||
@@ -74,13 +90,13 @@ prepare() {
   pods="$(kube get pods -l "app.kubernetes.io/instance=$PROJECT_NAME" -o json)" ||
     fail 'Agent pods are unavailable after drain'
   owned_pods "$replica_set_uids" <<<"$pods" | wait_for_deletion
-  printf 'restore\n'
+  printf 'restore-reconcile\n'
 }
 
 verify() {
-  local expected_image=$1 deployment uid image marker revision replica_sets owned current_uid old_uids pods old_pods
+  local expected_image=$1 deployment uid image marker revision replica_sets owned current_uid old_uids pods old_pods current_pod
 
-  kube rollout status deployment/"$PROJECT_NAME" --timeout="$HELM_TIMEOUT" ||
+  kube rollout status deployment/"$PROJECT_NAME" --timeout="$HELM_TIMEOUT" >/dev/null ||
     fail 'Deployment rollout did not complete'
   deployment="$(kube get deployment "$PROJECT_NAME" -o json)" || fail 'Agent Deployment is unavailable'
   uid="$(deployment_uid <<<"$deployment")" || fail 'Agent Deployment identity is invalid'
@@ -105,19 +121,36 @@ verify() {
   old_uids="$(jq -ce --arg current "$current_uid" '[.[] | .metadata.uid | select(. != $current)]' <<<"$owned")"
 
   pods="$(kube get pods -l "app.kubernetes.io/instance=$PROJECT_NAME" -o json)" || fail 'Agent pods are unavailable'
-  jq -e --arg uid "$current_uid" --arg name "$PROJECT_NAME" --arg image "$expected_image" '
+  current_pod="$(jq -er --arg uid "$current_uid" --arg name "$PROJECT_NAME" --arg image "$expected_image" '
     [.items[] | select(any(.metadata.ownerReferences[]?;
       .kind == "ReplicaSet" and .uid == $uid and .controller == true))] as $pods |
-    ($pods | length) > 0 and all($pods[];
+    if ($pods | length) == 1 and all($pods[];
       any(.spec.containers[]; .name == $name and .image == $image) and
-      any(.status.containerStatuses[]?; .name == $name and .ready == true))' <<<"$pods" >/dev/null ||
+      any(.status.containerStatuses[]?; .name == $name and .ready == true))
+    then "pod/" + $pods[0].metadata.name else empty end' <<<"$pods")" ||
     fail 'Current agent pods do not run the ready expected writer image'
   old_pods="$(owned_pods "$old_uids" <<<"$pods")"
   wait_for_deletion <<<"$old_pods"
+  printf '%s\n' "$current_pod"
+}
+
+reconcile() {
+  local pod=$1 marker_json
+  [[ $pod == pod/* ]] || fail 'Current writer pod identity is invalid'
+  marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
+    fail 'Status-writer cutover marker is unavailable'
+  [[ -n $marker_json && $(jq -r '.data.state // ""' <<<"$marker_json") == pending ]] ||
+    fail 'Pending status-writer cutover is not recorded'
+  kube exec "$pod" -c "$PROJECT_NAME" -- \
+    ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml ||
+    fail 'Tender state reconciliation failed; the cutover remains pending'
+  kube delete configmap "$cutover_marker" >/dev/null ||
+    fail 'Cannot clear the completed status-writer cutover marker; rerun the deploy'
 }
 
 case ${1:-} in
-  prepare) [[ $# -eq 1 ]] || fail 'usage: agent_rollout.sh prepare | verify IMAGE'; prepare;;
-  verify) [[ $# -eq 2 && -n $2 ]] || fail 'usage: agent_rollout.sh prepare | verify IMAGE'; verify "$2";;
-  *) fail 'usage: agent_rollout.sh prepare | verify IMAGE';;
+  prepare) [[ $# -eq 1 ]] || fail 'usage: agent_rollout.sh prepare | verify IMAGE | reconcile POD'; prepare;;
+  verify) [[ $# -eq 2 && -n $2 ]] || fail 'usage: agent_rollout.sh prepare | verify IMAGE | reconcile POD'; verify "$2";;
+  reconcile) [[ $# -eq 2 && -n $2 ]] || fail 'usage: agent_rollout.sh prepare | verify IMAGE | reconcile POD'; reconcile "$2";;
+  *) fail 'usage: agent_rollout.sh prepare | verify IMAGE | reconcile POD';;
 esac

@@ -24,16 +24,21 @@
 несёт capability-аннотацию `ai-forge/status-writer: events-v1`, которую
 поддерживает `limits-chart 0.1.7`. До Helm `agent_rollout.sh prepare` видит, что
 у legacy template метки нет, масштабирует только `ai-forge-agent` до нуля и
-ждёт удаления pod его ReplicaSet. После Helm `verify` проверяет ожидаемый образ,
-готовый pod текущей ReplicaSet и удаление прежних writer pod. Следующие выпуски
-используют обычный RollingUpdate. Helm rollback к старой ревизии возвращает
-template без capability, поэтому следующий выпуск снова выполнит drain.
+ждёт удаления pod его ReplicaSet. До drain он создаёт durable ConfigMap
+`ai-forge-agent-status-writer-cutover` со статусом `pending`. После Helm
+`verify` проверяет ожидаемый образ, готовый pod текущей ReplicaSet и удаление
+прежних writer pod. Затем CI внутри этого pod синхронно выполняет
+`ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml` и удаляет
+marker только после exit 0. Следующие выпуски используют обычный RollingUpdate.
 
 Если job остановился после drain, Deployment может остаться с нулём реплик.
 Повтор актуального pipeline безопасен: повторный `scale --replicas=0` и ожидание
 пустого набора pod идемпотентны. После Helm job явно восстанавливает штатную
 единственную реплику только для первого или прерванного cutover и затем запускает
-`verify`. До повтора нельзя вручную запускать старый writer.
+`verify`. Если Helm выполнил atomic rollback либо job остановился до завершения
+reconcile, marker остаётся: следующий deploy снова остановит legacy template
+при необходимости и повторит идемпотентную команду. До повтора нельзя вручную
+запускать старый writer.
 
 Одинаковый YAML использует тот же неизменяемый ConfigMap. Хранить ConfigMap,
 на которые ссылается история выпуска. После ошибки миграции проверить, что

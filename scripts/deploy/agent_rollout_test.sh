@@ -18,6 +18,10 @@ printf '%s\n' "$*" >>"$AGENT_ROLLOUT_TEST_FIXTURE/calls"
 [[ "$1 $2" == '--namespace ai-forge' ]]
 shift 2
 case "$1 $2" in
+  'get configmap')
+    [[ ${CUTOVER_PENDING:-false} == true ]] || exit 0
+    jq -n --arg state "${CUTOVER_STATE:-pending}" '{metadata:{name:"ai-forge-agent-status-writer-cutover"},data:{state:$state}}'
+    ;;
   'get deployment')
     [[ ${DEPLOYMENT_PRESENT:-true} == true ]] || exit 0
     jq -n --arg image "${CURRENT_IMAGE:-registry.example.invalid/ai-forge-backend:old}" \
@@ -63,7 +67,23 @@ case "$1 $2" in
     [[ $3 == --replicas=0 || $3 == --replicas=1 ]]
     printf 'deployment.apps/ai-forge-agent scaled\n'
     ;;
-  'rollout status') [[ ${ROLLOUT_READY:-true} == true ]];;
+  'create configmap')
+    [[ $3 == ai-forge-agent-status-writer-cutover && $4 == --from-literal=state=pending ]]
+    printf 'configmap/ai-forge-agent-status-writer-cutover created\n'
+    ;;
+  'delete configmap')
+    [[ $3 == ai-forge-agent-status-writer-cutover ]]
+    [[ ${MARKER_DELETE_READY:-true} == true ]]
+    printf 'configmap/ai-forge-agent-status-writer-cutover deleted\n'
+    ;;
+  'exec pod/current-writer')
+    [[ "$3 $4 $5 $6 $7 $8 $9" == '-c ai-forge-agent -- ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml' ]]
+    [[ ${RECONCILE_READY:-true} == true ]]
+    ;;
+  'rollout status')
+    [[ ${ROLLOUT_READY:-true} == true ]]
+    printf 'deployment "ai-forge-agent" successfully rolled out\n'
+    ;;
   'wait --for=delete')
     [[ $3 != pod/migration-hook && $3 != pod/current-writer ]]
     [[ ${POD_DELETE_READY:-true} == true ]]
@@ -76,10 +96,14 @@ chmod +x "$fixture/bin/kubectl"
 
 prepare() { bash "$root/scripts/deploy/agent_rollout.sh" prepare; }
 verify() { bash "$root/scripts/deploy/agent_rollout.sh" verify "$new_image"; }
+reconcile() { bash "$root/scripts/deploy/agent_rollout.sh" reconcile pod/current-writer; }
 reset_calls() { : >"$fixture/calls"; }
 
 reset_calls
-[[ $(CURRENT_IMAGE=$old_image CAPABILITY= PODS_MODE=legacy prepare) == restore ]]
+[[ $(CURRENT_IMAGE=$old_image CAPABILITY= PODS_MODE=legacy prepare) == restore-reconcile ]]
+create_line=$(grep -Fn 'create configmap ai-forge-agent-status-writer-cutover --from-literal=state=pending' "$fixture/calls" | cut -d: -f1)
+scale_line=$(grep -Fn 'scale deployment/ai-forge-agent --replicas=0' "$fixture/calls" | cut -d: -f1)
+(( create_line < scale_line ))
 grep -Fqx -- '--namespace ai-forge scale deployment/ai-forge-agent --replicas=0' "$fixture/calls"
 grep -Fqx -- '--namespace ai-forge wait --for=delete pod/legacy-writer --timeout=5m' "$fixture/calls"
 if grep -Fq 'pod/migration-hook' "$fixture/calls"; then exit 1; fi
@@ -94,16 +118,27 @@ if grep -Fq ' scale ' "$fixture/calls"; then exit 1; fi
 
 # A retry after a failed rollout remains safe: scale-to-zero is idempotent and there are no old pods left.
 reset_calls
-[[ $(CURRENT_IMAGE=$old_image CAPABILITY= PODS_MODE=none CURRENT_REPLICAS=0 prepare) == restore ]]
+[[ $(CUTOVER_PENDING=true CURRENT_IMAGE=$old_image CAPABILITY= PODS_MODE=none CURRENT_REPLICAS=0 prepare) == restore-reconcile ]]
 grep -Fqx -- '--namespace ai-forge scale deployment/ai-forge-agent --replicas=0' "$fixture/calls"
+if grep -Fq 'create configmap' "$fixture/calls"; then exit 1; fi
 
 # Helm applied the capability but left the externally drained replica count: retry restores it without another drain.
 reset_calls
-[[ $(CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=none CURRENT_REPLICAS=0 prepare) == restore ]]
+[[ $(CUTOVER_PENDING=true CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=none CURRENT_REPLICAS=0 prepare) == restore-reconcile ]]
+if grep -Fq ' scale ' "$fixture/calls"; then exit 1; fi
+
+# A failed atomic rollback restores the legacy template, but the durable marker forces another drain and reconcile.
+reset_calls
+[[ $(CUTOVER_PENDING=true CURRENT_IMAGE=$old_image CAPABILITY= PODS_MODE=legacy prepare) == restore-reconcile ]]
+grep -Fqx -- '--namespace ai-forge scale deployment/ai-forge-agent --replicas=0' "$fixture/calls"
+
+# A new writer from a failed job still requires reconcile even though no second drain is needed.
+reset_calls
+[[ $(CUTOVER_PENDING=true CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=none prepare) == ready-reconcile ]]
 if grep -Fq ' scale ' "$fixture/calls"; then exit 1; fi
 
 reset_calls
-CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=verify verify
+[[ $(CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=verify verify) == pod/current-writer ]]
 grep -Fqx -- '--namespace ai-forge rollout status deployment/ai-forge-agent --timeout=5m' "$fixture/calls"
 grep -Fqx -- '--namespace ai-forge wait --for=delete pod/old-writer --timeout=5m' "$fixture/calls"
 if grep -Eq 'wait --for=delete pod/(current-writer|migration-hook)' "$fixture/calls"; then exit 1; fi
@@ -113,6 +148,27 @@ if CURRENT_IMAGE=$new_image CAPABILITY= PODS_MODE=verify verify; then exit 1; fi
 if CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=verify CURRENT_POD_READY=false verify; then exit 1; fi
 if CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=verify POD_DELETE_READY=false verify; then exit 1; fi
 if CURRENT_IMAGE=$old_image CAPABILITY= PODS_MODE=legacy POD_DELETE_READY=false prepare; then exit 1; fi
+
+reset_calls
+CUTOVER_PENDING=true reconcile
+exec_line=$(grep -Fn 'exec pod/current-writer -c ai-forge-agent -- ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml' "$fixture/calls" | cut -d: -f1)
+delete_line=$(grep -Fn 'delete configmap ai-forge-agent-status-writer-cutover' "$fixture/calls" | cut -d: -f1)
+(( exec_line < delete_line ))
+
+reset_calls
+if CUTOVER_PENDING=true RECONCILE_READY=false reconcile; then exit 1; fi
+if grep -Fq 'delete configmap' "$fixture/calls"; then exit 1; fi
+
+reset_calls
+if CUTOVER_PENDING=true MARKER_DELETE_READY=false reconcile; then exit 1; fi
+grep -Fq 'exec pod/current-writer' "$fixture/calls"
+grep -Fq 'delete configmap ai-forge-agent-status-writer-cutover' "$fixture/calls"
+
+reset_calls
+if CUTOVER_PENDING=false reconcile; then exit 1; fi
+
+reset_calls
+if CUTOVER_PENDING=true CUTOVER_STATE=broken reconcile; then exit 1; fi
 
 python3 - "$root/.helm/values.ai-forge.agent.yaml" <<'PYTHON'
 import sys, yaml
