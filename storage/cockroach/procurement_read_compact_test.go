@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 )
 
 type tenderTechSpecCase struct {
@@ -151,7 +152,15 @@ func TestTenderListCompactQueries(t *testing.T) {
 func TestTenderDocumentHasTechSpecMatchesQualificationBoundary(t *testing.T) {
 	for _, test := range tenderTechSpecCases() {
 		t.Run(test.name, func(t *testing.T) {
-			require.Equal(t, test.want, tenderDocumentHasTechSpec(test.name))
+			card := entities.ProcurementCard{
+				Files: []entities.ProcurementFile{{Name: test.name}}, AttachmentsComplete: true,
+			}
+			documents := []entities.QualificationDocument{{
+				File: entities.ProcurementFile{Name: test.name}, State: "ready",
+			}}
+			got := qualification.HasTechSpec(card, documents, "")
+			require.NotNil(t, got)
+			require.Equal(t, test.want, *got)
 		})
 	}
 }

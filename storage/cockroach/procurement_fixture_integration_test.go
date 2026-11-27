@@ -117,6 +117,19 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 		settings.QualificationVersion,
 		generation,
 	)
+	productID := nowProductID()
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO catalog_products(product_id, vendor_slug, sku, name)
+		VALUES ($1, 'kaspersky', 'SKU-42', 'Product 42')
+	`, productID)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = store.db.ExecContext(
+			context.Background(),
+			"DELETE FROM catalog_products WHERE product_id = $1",
+			productID,
+		)
+	})
 	_, err = store.db.ExecContext(ctx, `
 		INSERT INTO procurement_match(source, external_id, lot, version, scope) VALUES ($1, $2, '', $3, $4)
 	`, key.Source, key.ExternalID, matchVersion, matchScope)
@@ -141,11 +154,12 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 				Total: "241.00",
 				Components: []matching.Component{
 					{
-						SKU:      "SKU-42",
-						Name:     "Product 42",
-						Quantity: 2,
-						Price:    &componentPrice,
-						Sum:      "241.00",
+						ProductID: productID,
+						SKU:       "SKU-42",
+						Name:      "Product 42",
+						Quantity:  2,
+						Price:     &componentPrice,
+						Sum:       "241.00",
 					},
 				},
 			},
@@ -163,6 +177,7 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	record := findFixtureRecord(records, key)
 	require.Equal(t, admission, record.Admission)
 	require.Len(t, record.MatchRows, 2)
+	require.Equal(t, []string{"kaspersky"}, record.Vendors)
 
 	limited, err := store.ReadFixtures(ctx, settings, snapshotAt, 1)
 	require.NoError(t, err)

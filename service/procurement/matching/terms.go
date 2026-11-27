@@ -12,6 +12,7 @@ const (
 	orderQuantityField = "order_qty"
 	needsData          = "needs_data"
 	matchedState       = "matched"
+	unknownVerdict     = "unknown"
 )
 
 const (

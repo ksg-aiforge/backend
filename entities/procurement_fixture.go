@@ -7,6 +7,7 @@ type ProcurementFixtureRecord struct {
 	Input      QualificationInput
 	Admission  QualificationAdmission
 	MatchRows  []MatchState
+	Vendors    []string
 	ObservedAt time.Time
 }
 

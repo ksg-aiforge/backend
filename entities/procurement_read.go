@@ -20,11 +20,12 @@ type ProcurementReadProcedure struct {
 }
 
 type ProcurementReadMatch struct {
-	Present    bool
-	Ready      bool
-	DraftTotal string
-	Version    string
-	Scope      string
+	Present               bool
+	Ready                 bool
+	DraftTotal            string
+	Version               string
+	Scope                 string
+	CatalogVATUnconfirmed bool
 }
 
 type ProcurementReadFacts struct {

@@ -156,5 +156,17 @@ func (s *Storage) readFixtureMatch(
 		return fmt.Errorf("reading saved matching rows: %w", err)
 	}
 	record.MatchRows = rows
+	vendors, err := s.readTenderVendors(ctx, record.Input.Key.Source, record.Input.Key.ExternalID)
+	if err != nil {
+		return err
+	}
+	for _, vendor := range vendors {
+		if vendor.Lot != record.Admission.LotID || vendor.Version != wantVersion || vendor.Scope != wantScope ||
+			containsVendor(record.Vendors, vendor.Vendor) {
+
+			continue
+		}
+		record.Vendors = append(record.Vendors, vendor.Vendor)
+	}
 	return nil
 }
