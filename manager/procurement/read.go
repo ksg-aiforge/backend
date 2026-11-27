@@ -1180,6 +1180,7 @@ func tenderSourceLabel(value string) string {
 	labels := map[string]string{
 		"tektorg": "ТЭК-Торг", "click": "Click", "bidzaar": "Bidzaar", "rts": "РТС",
 		"mosreg": "Мосрег", "sber": "Сбербанк", "roseltorg": "Росэлторг", "fabrikant": "Фабрикант",
+		"b2bcenter": "B2B-Center",
 	}
 	if label := labels[value]; label != "" {
 		return label

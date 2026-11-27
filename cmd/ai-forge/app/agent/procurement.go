@@ -15,6 +15,7 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/manager/procurement"
 	"git.limits.run/ksg/ai_forge/backend/pkg/runtime"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/b2bcenter"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/bidzaar"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/clickmarket"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/fabrikant"
@@ -105,6 +106,7 @@ func connector[T source.Connector](endpoint string, build func(*http.Client, *ur
 
 func configuredSources() map[string]connectorDefinition {
 	return map[string]connectorDefinition{
+		b2bcenter.ID:   connector(b2bcenter.DefaultURL, b2bcenter.New),
 		bidzaar.ID:     connector(bidzaar.DefaultURL, bidzaar.New),
 		clickmarket.ID: connector(clickmarket.DefaultURL, clickmarket.New),
 		mosreg.ID:      connector(mosreg.DefaultURL, mosreg.New),
@@ -118,13 +120,21 @@ func configuredSources() map[string]connectorDefinition {
 
 func validateSources(config ProcurementConfig) error {
 	definitions := configuredSources()
-	if !config.AllowPartialSources && len(config.Sources) != len(definitions) {
-		return errors.New("procurement.sources must include all eight sources")
-	}
-
+	configured := make(map[string]bool, len(config.Sources))
 	for _, item := range config.Sources {
 		if _, exists := definitions[item.ID]; !exists {
 			return fmt.Errorf("unknown procurement source %q", item.ID)
+		}
+		configured[item.ID] = true
+	}
+
+	if config.AllowPartialSources {
+		return nil
+	}
+	for id := range definitions {
+		// b2bcenter is optional so existing deployments with the original eight sources keep starting.
+		if id != b2bcenter.ID && !configured[id] {
+			return errors.New("procurement.sources must include all eight required sources (b2bcenter is optional)")
 		}
 	}
 

@@ -77,6 +77,7 @@ procurement:
     - id: roseltorg
     - id: fabrikant
     - id: rts
+    - id: b2bcenter
 
 meilisearch:
   url: http://ai-forge-meilisearch:7700

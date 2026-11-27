@@ -14,7 +14,17 @@ import (
 )
 
 func TestAllSourcesRegistered(t *testing.T) {
-	ids := []string{"tektorg", "mosreg", "clickmarket", "sberb2b", "bidzaar", "roseltorg", "fabrikant", "rts"}
+	ids := []string{
+		"tektorg",
+		"mosreg",
+		"clickmarket",
+		"sberb2b",
+		"bidzaar",
+		"roseltorg",
+		"fabrikant",
+		"rts",
+		"b2bcenter",
+	}
 	for _, id := range ids {
 		t.Run(id, func(t *testing.T) {
 			result, err := newSource(SourceConfig{ID: id})
@@ -26,9 +36,27 @@ func TestAllSourcesRegistered(t *testing.T) {
 
 func TestAgentRequiresEverySourceByDefault(t *testing.T) {
 	partial := ProcurementConfig{Sources: []SourceConfig{{ID: "tektorg"}}}
-	require.ErrorContains(t, validateSources(partial), "all eight sources")
+	require.ErrorContains(t, validateSources(partial), "all eight required sources")
 	partial.AllowPartialSources = true
 	require.NoError(t, validateSources(partial))
+}
+
+func TestAgentTreatsB2BCenterAsOptional(t *testing.T) {
+	required := []string{"tektorg", "mosreg", "clickmarket", "sberb2b", "bidzaar", "roseltorg", "fabrikant", "rts"}
+	config := ProcurementConfig{}
+	for _, id := range required {
+		config.Sources = append(config.Sources, SourceConfig{ID: id})
+	}
+	require.NoError(t, validateSources(config))
+
+	config.Sources = append(config.Sources, SourceConfig{ID: "b2bcenter"})
+	require.NoError(t, validateSources(config))
+
+	config.Sources = config.Sources[1:]
+	require.ErrorContains(t, validateSources(config), "all eight required sources")
+
+	config.Sources = append(config.Sources, SourceConfig{ID: "unknown"})
+	require.ErrorContains(t, validateSources(config), "unknown procurement source")
 }
 
 type concurrentTasks struct {
