@@ -29,6 +29,10 @@ type ModelFinding struct {
 	Value    string                        `json:"value"`
 	Currency string                        `json:"currency"`
 	Evidence []ModelCitation               `json:"evidence"`
+
+	// subjectFirst marks a software_subject finding made from the short lot text:
+	// its quote is checked as a verbatim substring instead of a label or regexp.
+	subjectFirst bool
 }
 
 type ModelUsage struct {
@@ -106,14 +110,15 @@ func markUnverifiedFinding(check *entities.QualificationCheck) {
 
 func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
 	var result []entities.QualificationEvidence
-	subjectRequired := finding.Code == entities.QualificationSoftware && finding.Verdict == entities.QualificationNo
+	subjectRequired := finding.Code == entities.QualificationSoftware && finding.Verdict == entities.QualificationNo &&
+		!finding.subjectFirst
 	for _, citation := range finding.Evidence {
 		quote := canonicalCitation(citation.Quote)
 		if size := utf8.RuneCountInString(quote); size < 8 || size > 700 {
 			continue
 		}
 		for _, fragment := range set.Fragments {
-			if fragment.ID != citation.ID || !applicableFragment(fragment, finding.LotID) {
+			if !citableFragment(fragment, citation.ID, finding) {
 				continue
 			}
 			for _, line := range fragment.intactLines() {
@@ -132,6 +137,11 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 		}
 	}
 	return result
+}
+
+func citableFragment(fragment EvidenceFragment, id string, finding ModelFinding) bool {
+	return fragment.ID == id && applicableFragment(fragment, finding.LotID) &&
+		(!finding.subjectFirst || !fragment.document)
 }
 
 func canonicalCitation(text string) string {
@@ -231,6 +241,9 @@ func smbEvidenceConflicts(verdict entities.QualificationVerdict, text string) bo
 func findingNote(index int, f ModelFinding, proofs []entities.QualificationEvidence) string {
 	switch index {
 	case softwareIndex:
+		if f.subjectFirst {
+			return subjectFirstNote(f.Verdict)
+		}
 		if f.Verdict == entities.QualificationYes && anyProof(proofs, softwareSubject) {
 			return "В источнике прямо указана закупка ПО или лицензии."
 		}
@@ -243,6 +256,21 @@ func findingNote(index int, f ModelFinding, proofs []entities.QualificationEvide
 		}
 	case smbIndex:
 		return smbNote(f.Verdict, proofs)
+	}
+	return ""
+}
+
+const (
+	subjectFirstYesNote = "Модель определила предмет как ПО по названию и позициям."
+	subjectFirstNoNote  = "Модель определила предмет вне категории ПО по названию и позициям."
+)
+
+func subjectFirstNote(verdict entities.QualificationVerdict) string {
+	if verdict == entities.QualificationYes {
+		return subjectFirstYesNote
+	}
+	if verdict == entities.QualificationNo {
+		return subjectFirstNoNote
 	}
 	return ""
 }

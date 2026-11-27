@@ -1,0 +1,333 @@
+package qualification
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	proxyv1 "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
+)
+
+func subjectCard() entities.QualificationInput {
+	return entities.QualificationInput{
+		CardVersion: "card-v1",
+		Card: entities.ProcurementCard{
+			ProcurementSummary: entities.ProcurementSummary{Title: "Продление лицензий «Альфа-Учёт» & <Бета>"},
+			Properties: map[string]string{
+				"Описание": "Лицензии на 2027 год\nВторая строка", "Прочее": "не входит",
+			},
+			Lots: []entities.ProcurementLot{{ID: "1", Items: []entities.ProcurementItem{
+				{Name: "Лицензия Альфа-Учёт", Description: "Право использования на 12 месяцев"},
+				{Name: "Сертификат поддержки"},
+			}}},
+		},
+	}
+}
+
+func subjectEvidence() EvidenceSet {
+	set := BuildEvidence(subjectCard(), []DocumentText{{
+		File: entities.QualificationDocument{File: entities.ProcurementFile{ID: "d", Name: "doc.txt"},
+			Object: &entities.ProcurementObject{SHA256: "x"}},
+		Text: "Документ с лицензией не должен попасть в текст",
+	}})
+	return set
+}
+
+func newTestSubjectClassifier(
+	t *testing.T, handler func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error),
+) *SubjectClassifier {
+
+	t.Helper()
+	classifier, err := NewSubjectClassifier(testChatClient(t, handler), testKey, SubjectSettings{
+		Model: testModel, Reasoning: "high", MaxTokens: 8192,
+	})
+	require.NoError(t, err)
+	return classifier
+}
+
+func subjectReply(content string) func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+	return func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+		response := validChatResponse()
+		response.Content = content
+		return response, nil
+	}
+}
+
+func TestSubjectTextParity(t *testing.T) {
+	text, fragments := subjectText(subjectEvidence(), "")
+	// The lot has ID "1": fragments with a lot ID apply only to that lot.
+	require.Equal(t, "название: Продление лицензий «Альфа-Учёт» & <Бета>\nописание: Лицензии на 2027 год\n"+
+		"описание: Вторая строка", text)
+	require.Len(t, fragments, 2)
+
+	text, fragments = subjectText(subjectEvidence(), "1")
+	require.Equal(t, "название: Продление лицензий «Альфа-Учёт» & <Бета>\n"+
+		"описание: Лицензии на 2027 год\nописание: Вторая строка\n"+
+		"позиция: Лицензия Альфа-Учёт\nописание: Право использования на 12 месяцев\n"+
+		"позиция: Сертификат поддержки", text)
+	for _, fragment := range fragments {
+		require.False(t, fragment.document)
+	}
+
+	user, err := subjectUserMessage("lot-1", text)
+	require.NoError(t, err)
+	// Compact separators, Cyrillic as is, no HTML escaping.
+	//nolint:testifylint // byte-for-byte parity, not JSON equivalence
+	require.Equal(t, `{"id":"lot-1","text":"название: Продление лицензий «Альфа-Учёт» & <Бета>\n`+
+		`описание: Лицензии на 2027 год\nописание: Вторая строка\n`+
+		`позиция: Лицензия Альфа-Учёт\nописание: Право использования на 12 месяцев\n`+
+		`позиция: Сертификат поддержки"}`, user)
+}
+
+func TestSubjectTextTruncatesByRunes(t *testing.T) {
+	set := EvidenceSet{Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: strings.Repeat("я", subjectTextRunes+500)},
+	}}
+	text, _ := subjectText(set, "")
+	body := strings.TrimSuffix(text, subjectTruncatedMark)
+	require.Len(t, []rune(body), subjectTextRunes)
+	require.True(t, strings.HasSuffix(text, subjectTruncatedMark))
+	require.True(t, utf8.ValidString(text))
+
+	short, _ := subjectText(EvidenceSet{Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: strings.Repeat("я", 100)},
+	}}, "")
+	require.NotContains(t, short, "обрезано")
+}
+
+func TestInCanaryIsDeterministic(t *testing.T) {
+	key := entities.ProcurementKey{Source: "b2bcenter", ExternalID: "4676226"}
+	require.False(t, InCanary(key, 0))
+	require.True(t, InCanary(key, 100))
+	// fnv32a("b2bcenter:4676226") % 100 == 45 (standard FNV-1a, computed independently).
+	require.False(t, InCanary(key, 45))
+	require.True(t, InCanary(key, 46))
+	first := InCanary(key, 50)
+	for range 5 {
+		require.Equal(t, first, InCanary(key, 50))
+	}
+	hits := 0
+	for i := range 1000 {
+		if InCanary(entities.ProcurementKey{Source: "tektorg", ExternalID: strconv.Itoa(i)}, 20) {
+			hits++
+		}
+	}
+	require.InDelta(t, 200, hits, 60)
+	for percent := 1; percent < 100; percent++ {
+		if InCanary(key, percent) {
+			require.True(t, InCanary(key, percent+1))
+		}
+	}
+}
+
+func TestSubjectClassifierRequest(t *testing.T) {
+	var got *proxyv1.ChatRequest
+	classifier := newTestSubjectClassifier(
+		t,
+		func(_ context.Context, r *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+			got = r
+			return subjectReply(
+				`{"software_subject":"yes","mixed":false,"reason":"лицензии","evidence":"Лицензия Альфа-Учёт"}`,
+			)(
+				nil,
+				r,
+			)
+		},
+	)
+	findings, _, err := classifier.Classify(t.Context(), ModelRequest{
+		Evidence: subjectEvidence(), Criteria: []string{entities.QualificationSoftware}, LotID: "1",
+	})
+	require.NoError(t, err)
+	require.Len(t, findings, 1)
+	require.Equal(t, strings.TrimSpace(subjectPrompt), got.GetMessages()[0].GetContent())
+	require.NotEmpty(t, got.GetMessages()[0].GetContent())
+	require.Equal(t, proxyv1.ReasoningEffort_REASONING_EFFORT_HIGH, got.GetReasoningEffort())
+	require.EqualValues(t, 8192, got.GetMaxTokens())
+	require.Equal(t, subjectSchema, got.GetResponseFormat().GetSchema()) //nolint:testifylint // byte equality
+	require.Equal(t, classifier.session, got.GetSessionId())
+	require.Contains(t, got.GetMessages()[1].GetContent(), `{"id":"1","text":"название:`)
+	require.NotContains(t, got.GetMessages()[1].GetContent(), "Документ с лицензией")
+
+	// Another configuration yields another session; the same one the same session.
+	other, err := NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey, SubjectSettings{
+		Model: testModel, Reasoning: "low", MaxTokens: 2800,
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, classifier.session, other.session)
+	same, err := NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey, SubjectSettings{
+		Model: testModel, Reasoning: "high", MaxTokens: 8192,
+	})
+	require.NoError(t, err)
+	require.Equal(t, classifier.session, same.session)
+}
+
+func applySubject(t *testing.T, content string) entities.QualificationCheck {
+	t.Helper()
+	input := subjectCard()
+	evidence := BuildEvidence(input, nil)
+	classifier := newTestSubjectClassifier(t, subjectReply(content))
+	facts := CheckCard(input.Card, entities.QualificationInput{}.LeaseUntil)
+	facts.LotID = "1"
+	facts.Conditions[softwareIndex] = entities.QualificationCheck{
+		Code: entities.QualificationSoftware, Verdict: entities.QualificationUnknown,
+		ReasonCode: entities.QualificationMissingEvidence,
+	}
+	findings, _, err := classifier.Classify(t.Context(), ModelRequest{
+		Evidence: evidence, Criteria: []string{entities.QualificationSoftware}, LotID: "1",
+	})
+	require.NoError(t, err)
+	return ApplyFindings(facts, evidence, findings).Conditions[softwareIndex]
+}
+
+func TestSubjectFirstVerdicts(t *testing.T) {
+	yes := applySubject(
+		t,
+		`{"software_subject":"yes","mixed":false,"reason":"лицензии","evidence":"Лицензия Альфа-Учёт"}`,
+	)
+	require.Equal(t, entities.QualificationYes, yes.Verdict)
+	require.Equal(t, subjectFirstYesNote, yes.Note)
+	require.Len(t, yes.Evidence, 1)
+
+	// Position quote is verbatim in the title ("Продление лицензий ...") and passes without
+	// the softwareSubject regexps.
+	no := applySubject(t, `{"software_subject":"no","mixed":false,"reason":"ремонт","evidence":"Сертификат поддержки"}`)
+	require.Equal(t, entities.QualificationUnknown, no.Verdict, "software clues in the card veto the exclusion")
+	require.Equal(t, entities.QualificationUnverifiedFinding, no.ReasonCode)
+
+	for name, content := range map[string]string{
+		"unknown":         `{"software_subject":"unknown","mixed":false,"reason":"неясно","evidence":""}`,
+		"mixed yes":       `{"software_subject":"yes","mixed":true,"reason":"смесь","evidence":"Лицензия Альфа-Учёт"}`,
+		"mixed no":        `{"software_subject":"no","mixed":true,"reason":"смесь","evidence":"Лицензия Альфа-Учёт"}`,
+		"yes not in text": `{"software_subject":"yes","mixed":false,"reason":"лицензии","evidence":"Лицензия Омега-Плюс"}`,
+		"yes empty quote": `{"software_subject":"yes","mixed":false,"reason":"лицензии","evidence":""}`,
+		"no not in text":  `{"software_subject":"no","mixed":false,"reason":"товары","evidence":"Поставка канцтоваров"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			check := applySubject(t, content)
+			require.Equal(t, entities.QualificationUnknown, check.Verdict)
+		})
+	}
+	require.Equal(
+		t,
+		entities.QualificationUnverifiedFinding,
+		applySubject(
+			t,
+			`{"software_subject":"no","mixed":false,"reason":"товары","evidence":"Поставка канцтоваров"}`,
+		).ReasonCode,
+	)
+}
+
+func TestSubjectFirstNoWithVerbatimQuoteExcludes(t *testing.T) {
+	input := entities.QualificationInput{CardVersion: "v", Card: entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{Title: "Ремонт кровли здания администрации"},
+		Lots: []entities.ProcurementLot{
+			{ID: "1", Items: []entities.ProcurementItem{{Name: "Кровельные работы"}}},
+		},
+	}}
+	evidence := BuildEvidence(input, nil)
+	classifier := newTestSubjectClassifier(t, subjectReply(
+		`{"software_subject":"no","mixed":false,"reason":"ремонт","evidence":"Кровельные работы"}`))
+	facts := entities.QualificationFacts{LotID: "1"}
+	facts.Conditions[softwareIndex] = entities.QualificationCheck{
+		Code: entities.QualificationSoftware, Verdict: entities.QualificationUnknown,
+		ReasonCode: entities.QualificationMissingEvidence,
+	}
+	findings, _, err := classifier.Classify(t.Context(), ModelRequest{
+		Evidence: evidence, Criteria: []string{entities.QualificationSoftware}, LotID: "1",
+	})
+	require.NoError(t, err)
+	check := ApplyFindings(facts, evidence, findings).Conditions[softwareIndex]
+	require.Equal(t, entities.QualificationNo, check.Verdict)
+	require.Equal(t, subjectFirstNoNote, check.Note)
+}
+
+func TestSubjectFirstDoesNotRelaxOtherCriteria(t *testing.T) {
+	evidence := EvidenceSet{
+		Fragments: []EvidenceFragment{{ID: "e1", Source: "card.x", Text: "Участие открыто для всех поставщиков"}},
+	}
+	facts := entities.QualificationFacts{}
+	facts.Conditions[smbIndex] = entities.QualificationCheck{
+		Code:    entities.QualificationSMB,
+		Verdict: entities.QualificationUnknown,
+	}
+	finding := ModelFinding{Code: entities.QualificationSMB, Verdict: entities.QualificationYes,
+		Evidence: []ModelCitation{{ID: "e1", Quote: "Участие открыто для всех поставщиков"}}, subjectFirst: true}
+	require.Equal(
+		t,
+		entities.QualificationYes,
+		ApplyFindings(facts, evidence, []ModelFinding{finding}).Conditions[smbIndex].Verdict,
+	)
+	finding.subjectFirst = false
+	require.Equal(
+		t,
+		entities.QualificationYes,
+		ApplyFindings(facts, evidence, []ModelFinding{finding}).Conditions[smbIndex].Verdict,
+	)
+	require.Empty(t, findingNote(nmcIndex, ModelFinding{subjectFirst: true}, nil))
+}
+
+func TestSubjectClassifierErrors(t *testing.T) {
+	request := ModelRequest{Evidence: subjectEvidence(), Criteria: []string{entities.QualificationSoftware}, LotID: "1"}
+	for name, handler := range map[string]func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error){
+		"rpc error": func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+			return nil, status.Error(codes.Unavailable, "down")
+		},
+		"bad json":      subjectReply(`{"software_subject":"maybe"`),
+		"bad verdict":   subjectReply(`{"software_subject":"maybe","mixed":false,"reason":"x","evidence":""}`),
+		"empty reason":  subjectReply(`{"software_subject":"yes","mixed":false,"reason":" ","evidence":"Лицензия"}`),
+		"unknown field": subjectReply(`{"software_subject":"yes","mixed":false,"reason":"x","evidence":"","extra":1}`),
+		"wrong model": func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+			response := validChatResponse()
+			response.Model, response.Content = "other/model", `{}`
+			return response, nil
+		},
+		"truncated": func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+			response := validChatResponse()
+			response.FinishReason, response.Content = proxyv1.FinishReason_FINISH_REASON_LENGTH, "{}"
+			return response, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := newTestSubjectClassifier(t, handler).Classify(t.Context(), request)
+			require.Error(t, err)
+		})
+	}
+	classifier := newTestSubjectClassifier(t, subjectReply(""))
+	_, _, err := classifier.Classify(t.Context(), ModelRequest{Criteria: []string{entities.QualificationNMC}})
+	require.Error(t, err)
+}
+
+func TestNewSubjectClassifierValidates(t *testing.T) {
+	client := testChatClient(t, subjectReply(""))
+	for _, settings := range []SubjectSettings{
+		{Reasoning: "low", MaxTokens: 1},
+		{Model: testModel, Reasoning: "low"},
+		{Model: testModel, Reasoning: "extreme", MaxTokens: 1},
+		{Model: testModel, Reasoning: "low", MaxTokens: 1, CallTimeout: -1},
+	} {
+		_, err := NewSubjectClassifier(client, testKey, settings)
+		require.Error(t, err)
+	}
+	_, err := NewSubjectClassifier(client, " ", SubjectSettings{Model: testModel, Reasoning: "low", MaxTokens: 1})
+	require.Error(t, err)
+}
+
+func TestSubjectFirstDoesNotChangePipelineVersion(t *testing.T) {
+	settings := testNeuralSettings()
+	before, err := PipelineVersion(settings)
+	require.NoError(t, err)
+	proxy, err := NewNeuralProxy(testChatClient(t, subjectReply("")), testKey, settings)
+	require.NoError(t, err)
+	_, err = NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey,
+		SubjectSettings{Model: testModel, Reasoning: "high", MaxTokens: 8192})
+	require.NoError(t, err)
+	require.Equal(t, before, proxy.Version())
+	require.NotContains(t, subjectPrompt, "rules-v8")
+}
