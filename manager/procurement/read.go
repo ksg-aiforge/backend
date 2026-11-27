@@ -484,7 +484,9 @@ func makeTenderSummary(
 	if pending {
 		status = "processing"
 		effectiveAdmission = entities.QualificationAdmission{
-			State: entities.QualificationReview, Reason: "Анализ ещё выполняется", Conditions: pendingAdmissionConditions(),
+			State:      entities.QualificationReview,
+			Reason:     "Анализ ещё выполняется",
+			Conditions: pendingAdmissionConditions(),
 		}
 	}
 	viewAdmission := tenderAdmission(effectiveAdmission)
@@ -581,6 +583,7 @@ func tenderQualificationPending(
 	qualificationVersion string,
 	admission entities.QualificationAdmission,
 ) bool {
+
 	return procedure.QualificationPending || procedure.CardChanged || procedure.CardUnavailable ||
 		(qualificationVersion != "" && procedure.QualificationVersion != qualificationVersion) ||
 		admission.EvaluationState == entities.QualificationEvaluationPending
@@ -592,6 +595,7 @@ func tenderQuotePrepForAdmission(
 	pending bool,
 	card entities.ProcurementCard,
 ) string {
+
 	if pending {
 		return "not_started"
 	}

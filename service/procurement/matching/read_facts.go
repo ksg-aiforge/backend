@@ -12,7 +12,7 @@ var readInteger = regexp.MustCompile(`[0-9]+`)
 
 // CommercialFacts converts saved matching requirements into the facts used by every read surface.
 func CommercialFacts(values []Fact) entities.ProcurementReadFacts {
-	facts := entities.ProcurementReadFacts{PaymentKind: "unknown", ContractFormat: "unknown"}
+	facts := entities.ProcurementReadFacts{PaymentKind: unknownVerdict, ContractFormat: unknownVerdict}
 	for _, fact := range values {
 		value := strings.TrimSpace(fact.Value)
 		normalized := strings.ToLower(strings.ReplaceAll(value, "ё", "е"))

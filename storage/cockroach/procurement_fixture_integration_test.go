@@ -124,7 +124,11 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	`, productID)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = store.db.ExecContext(context.Background(), "DELETE FROM catalog_products WHERE product_id = $1", productID)
+		_, _ = store.db.ExecContext(
+			context.Background(),
+			"DELETE FROM catalog_products WHERE product_id = $1",
+			productID,
+		)
 	})
 	_, err = store.db.ExecContext(ctx, `
 		INSERT INTO procurement_match(source, external_id, lot, version, scope) VALUES ($1, $2, '', $3, $4)

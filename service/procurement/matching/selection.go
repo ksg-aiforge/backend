@@ -215,7 +215,7 @@ func noOffer(l Line, decisions []Assessment) (string, string) {
 	}
 	for _, a := range decisions {
 		for _, check := range a.Checks {
-			if check.Verdict == "unknown" {
+			if check.Verdict == unknownVerdict {
 				return needsData, "Не подтверждено требование: " + names[check.ID]
 			}
 		}
@@ -432,7 +432,7 @@ func validateChecks(o Option, checks []Check) error {
 			return errors.New("unexpected requirement identifier")
 		}
 		visited[ch.ID] = true
-		if ch.Verdict != "unknown" && len(ch.Evidence) == 0 {
+		if ch.Verdict != unknownVerdict && len(ch.Evidence) == 0 {
 			return errors.New("missing catalog evidence")
 		}
 		for _, e := range ch.Evidence {
