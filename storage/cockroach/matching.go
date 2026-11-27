@@ -277,6 +277,7 @@ func (s *Storage) checkMatch(ctx context.Context, c entities.MatchClaim) error {
 	return err
 }
 
+//nolint:gocognit // Fenced completion persists the work tree and every list projection fact atomically.
 func (s *Storage) CompleteMatch(
 	ctx context.Context,
 	c entities.MatchClaim,

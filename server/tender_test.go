@@ -157,7 +157,7 @@ func TestListTendersWireOmitsDeprecatedTotalAndDecodesLegacy(t *testing.T) {
 	legacyWire = protowire.AppendVarint(legacyWire, 37)
 	legacy := &procurementv1.ListTendersResponse{}
 	require.NoError(t, proto.Unmarshal(legacyWire, legacy))
-	require.Equal(t, int32(37), legacy.GetTotal())
+	require.Equal(t, int32(37), legacy.GetTotal()) //nolint:staticcheck // Verify deprecated wire compatibility.
 }
 
 func TestTenderServerMapsOnlyInvalidPageTokenToInvalidArgument(t *testing.T) {

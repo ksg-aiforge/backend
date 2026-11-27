@@ -109,7 +109,10 @@ func TestTenderReadManagerUsesPublishedQualificationVersionForHydration(t *testi
 		procedures: []entities.ProcurementReadProcedure{procedure},
 		page:       tenderReadPage(procedure.Key, ""), listSettings: &current,
 	}
-	manager := NewTenderReadManager(store, entities.ProcurementFixtureSettings{QualificationVersion: "configured-version"})
+	manager := NewTenderReadManager(
+		store,
+		entities.ProcurementFixtureSettings{QualificationVersion: "configured-version"},
+	)
 	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
 	require.NoError(t, err)
 	require.Len(t, result.Items, 1)

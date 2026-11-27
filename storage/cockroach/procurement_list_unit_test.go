@@ -62,7 +62,7 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 				ProcurementStatus: "open", AnalysisPending: true, QualificationPresent: true,
 				QualificationCurrent: true, AdmissionState: string(entities.QualificationAdmitted),
 				EvaluationState: string(entities.QualificationEvaluationCurrent), NMC: nil,
-				PaymentKind: "prepay", MatchCurrent: true, Vendors: []string{"kaspersky"},
+				PaymentKind: "prepay", MatchCurrent: true, Vendors: []string{tenderListVendorKaspersky},
 			},
 			want: tenderListProjection{
 				Visible: true, PublicStatus: "processing", QueueScore: 1, QueueNMC: 1,
@@ -75,13 +75,13 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 				ProcurementStatus: "unknown", QualificationPresent: true, QualificationCurrent: true,
 				AdmissionState:  string(entities.QualificationAdmitted),
 				EvaluationState: string(entities.QualificationEvaluationCurrent), NMC: floatPtr(125000),
-				PaymentKind: "prepay", MatchCurrent: true, Vendors: []string{"kaspersky"},
+				PaymentKind: "prepay", MatchCurrent: true, Vendors: []string{tenderListVendorKaspersky},
 				ContractFormat: "by_invoice", HasTechSpec: boolPtr(false),
 			},
 			want: tenderListProjection{
 				Visible: true, PublicStatus: "new", Score: intPtr(3), QueueScore: -3,
 				QueueNMC: -125000, PaymentRisk: 0, VendorRisk: 0, VendorSort: intPtr(9),
-				Vendors: []string{"kaspersky"}, StatusRank: 1,
+				Vendors: []string{tenderListVendorKaspersky}, StatusRank: 1,
 			},
 		},
 		{
@@ -113,12 +113,12 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 				AdmissionState:  string(entities.QualificationReview),
 				EvaluationState: string(entities.QualificationEvaluationCurrent),
 				PaymentKind:     "postpay", PaymentDays: intPtr(5), MatchCurrent: true,
-				Vendors: []string{"kaspersky"},
+				Vendors: []string{tenderListVendorKaspersky},
 			},
 			want: tenderListProjection{
 				Visible: true, PublicStatus: "new", QueueScore: 1, QueueNMC: 1,
 				PaymentRisk: 1, VendorRisk: 0, VendorSort: intPtr(9),
-				Vendors: []string{"kaspersky"}, StatusRank: 1,
+				Vendors: []string{tenderListVendorKaspersky}, StatusRank: 1,
 			},
 		},
 		{

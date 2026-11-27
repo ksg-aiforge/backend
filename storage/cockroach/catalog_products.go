@@ -177,10 +177,10 @@ func publicTenderListVendor(value string) string {
 	if value == "" {
 		return ""
 	}
-	if _, ok := tenderListKnownVendors[value]; ok {
+	if tenderListKnownVendor(value) {
 		return value
 	}
-	return "other"
+	return tenderListVendorOther
 }
 
 func (s *Storage) refreshTenderListProjectionsForProduct(ctx context.Context, productID int64) error {

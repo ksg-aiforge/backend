@@ -147,7 +147,7 @@ grep -Fqx -- '--namespace ai-forge wait --for=delete pod/legacy-writer --timeout
 if grep -Fq 'pod/migration-hook' "$fixture/calls"; then exit 1; fi
 
 reset_calls
-[[ $(CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready ]]
+[[ $(CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready-reconcile ]]
 if grep -Fq ' patch deployment ' "$fixture/calls"; then exit 1; fi
 
 # Migration 000015 requires one backfill even when the event-writer cutover completed long ago.
@@ -156,9 +156,9 @@ reset_calls
 grep -Fqx -- '--namespace ai-forge get configmap ai-forge-agent-tender-state-000015 --ignore-not-found -o json' "$fixture/calls"
 if grep -Eq ' (create configmap|patch deployment) ' "$fixture/calls"; then exit 1; fi
 
-# The tiny complete marker makes normal releases skip the full backfill.
+# The complete marker keeps normal releases on the cheap settings guard.
 reset_calls
-[[ $(TENDER_STATE_COMPLETE=true CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready ]]
+[[ $(TENDER_STATE_COMPLETE=true CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready-reconcile ]]
 if grep -Fq 'create configmap ai-forge-agent-tender-state-000015' "$fixture/calls"; then exit 1; fi
 
 # Rollback to a writer without the 000015 capability invalidates the old completion proof.
@@ -262,7 +262,9 @@ if CUTOVER_PENDING=false TENDER_STATE_COMPLETE=false RECONCILE_READY=false recon
 if grep -Fq 'create configmap ai-forge-agent-tender-state-000015' "$fixture/calls"; then exit 1; fi
 
 reset_calls
-if CUTOVER_PENDING=false TENDER_STATE_COMPLETE=true reconcile; then exit 1; fi
+CUTOVER_PENDING=false TENDER_STATE_COMPLETE=true reconcile
+grep -Fq 'exec pod/current-writer' "$fixture/calls"
+if grep -Eq ' (create|delete) configmap ' "$fixture/calls"; then exit 1; fi
 
 reset_calls
 if CUTOVER_PENDING=true RECONCILE_READY=false reconcile; then exit 1; fi
@@ -272,9 +274,6 @@ reset_calls
 if CUTOVER_PENDING=true MARKER_DELETE_READY=false reconcile; then exit 1; fi
 grep -Fq 'exec pod/current-writer' "$fixture/calls"
 grep -Fq 'delete configmap ai-forge-agent-status-writer-cutover' "$fixture/calls"
-
-reset_calls
-if CUTOVER_PENDING=false reconcile; then exit 1; fi
 
 reset_calls
 if CUTOVER_PENDING=true CUTOVER_STATE=broken reconcile; then exit 1; fi

@@ -25,6 +25,7 @@ func (s *tenderStateReconcilerStub) PrepareTenderListProjection(
 	_ bool,
 	forceBatch bool,
 ) (bool, error) {
+
 	s.prepared = true
 	s.forceBatch = forceBatch
 	return s.needed, nil
@@ -50,6 +51,7 @@ func (s *tenderStateReconcilerStub) RebuildTenderState(
 	key entities.ProcurementKey,
 	_ entities.ProcurementFixtureSettings,
 ) error {
+
 	s.full = append(s.full, key)
 	return nil
 }
@@ -58,6 +60,7 @@ func (s *tenderStateReconcilerStub) CompleteTenderListProjection(
 	_ context.Context,
 	_ entities.ProcurementFixtureSettings,
 ) error {
+
 	s.completed = true
 	return nil
 }

@@ -69,6 +69,7 @@ func NewTenderStateReconcileCommand() *cobra.Command {
 	return command
 }
 
+//nolint:gocognit // One loop supports queue-only and explicit pre-projection legacy repair.
 func reconcileTenderStates(
 	ctx context.Context,
 	store tenderStateReconciler,
@@ -91,9 +92,9 @@ func reconcileTenderStates(
 	cursor := entities.ProcurementKey{}
 	count := 0
 	for {
-		keys, err := store.ListTenderStateKeys(ctx, cursor, batchSize)
-		if err != nil {
-			return count, err
+		keys, listErr := store.ListTenderStateKeys(ctx, cursor, batchSize)
+		if listErr != nil {
+			return count, listErr
 		}
 		for _, key := range keys {
 			if full {

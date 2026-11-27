@@ -92,7 +92,7 @@ func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testi
 	require.Equal(t, qualificationVersion, selected["saved"].QualificationVersion)
 	require.Len(t, selected["saved"].Admissions, 1)
 	require.False(t, selected["saved"].QualificationPending)
-	require.Equal(t, []string{"kaspersky"}, selected["saved"].Vendors[""])
+	require.Equal(t, []string{tenderListVendorKaspersky}, selected["saved"].Vendors[""])
 	require.True(t, selected["pending"].QualificationPending)
 	require.Empty(t, selected["pending"].Admissions)
 	require.True(t, selected["pending"].CardUnavailable)

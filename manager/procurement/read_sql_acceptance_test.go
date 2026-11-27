@@ -215,6 +215,33 @@ func TestTenderListSQLMigrationKeepsLegacyProjectionQueryValid(t *testing.T) {
 	require.Zero(t, count)
 }
 
+func TestTenderListSQLMigrationRollsBackAndReapplies(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	down, err := storecockroach.EmbedFS.ReadFile("migrations/000015_procurement_list_queue.down.sql")
+	require.NoError(t, err)
+	up, err := storecockroach.EmbedFS.ReadFile("migrations/000015_procurement_list_queue.up.sql")
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), string(down))
+	require.NoError(t, err)
+
+	var pollErrorColumn bool
+	require.NoError(t, db.GetContext(t.Context(), &pollErrorColumn, `
+		SELECT EXISTS (SELECT 1 FROM information_schema.columns
+			WHERE table_schema=current_schema() AND table_name='procurement_source_state'
+			  AND column_name='last_poll_error')
+	`))
+	require.True(t, pollErrorColumn, "rolling back 000015 must preserve 000014 poll health")
+
+	_, err = db.ExecContext(t.Context(), string(up))
+	require.NoError(t, err)
+	var listColumn bool
+	require.NoError(t, db.GetContext(t.Context(), &listColumn, `
+		SELECT EXISTS (SELECT 1 FROM information_schema.columns
+			WHERE table_schema=current_schema() AND table_name='procurement_list_unit' AND column_name='list_visible')
+	`))
+	require.True(t, listColumn)
+}
+
 func TestTenderListSQLPublishesChangedSettingsAtomically(t *testing.T) {
 	db := tenderListSQLDatabase(t)
 	seedTenderListSQLFixtures(t, db)
@@ -599,6 +626,7 @@ func seedTenderListSQLFixture(
 	store *storecockroach.Storage,
 	settings entities.ProcurementFixtureSettings,
 ) {
+
 	t.Helper()
 	card := entities.ProcurementCard{
 		ProcurementSummary: entities.ProcurementSummary{

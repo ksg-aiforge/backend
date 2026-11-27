@@ -21,11 +21,15 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
-var tenderListKnownVendors = map[string]struct{}{
-	"astra_rusbitech": {}, "basalt_spo": {}, "contentai": {}, "cryptopro": {}, "cyberprotect": {},
-	"drweb": {}, "kaspersky": {}, "other": {}, "positive_technologies": {}, "pro32": {},
-	"redsoft": {}, "usergate": {}, "yandex": {},
-}
+const (
+	tenderListStatusProcessing = "processing"
+	tenderListStatusNew        = "new"
+	tenderListPaymentPrepay    = "prepay"
+	tenderListPaymentPostpay   = "postpay"
+	tenderListContractInvoice  = "by_invoice"
+	tenderListVendorOther      = "other"
+	tenderListVendorKaspersky  = "kaspersky"
+)
 
 type tenderListUnit struct {
 	Lot            string
@@ -74,6 +78,7 @@ type tenderListProjection struct {
 	StatusRank   int
 }
 
+//nolint:gocognit // One projection function keeps the persisted queue tuple internally consistent.
 func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection {
 	result := tenderListProjection{
 		QueueScore:  1,
@@ -89,10 +94,10 @@ func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection
 		input.AdmissionState == ""
 	processing := procedurePending || input.EvaluationState == string(entities.QualificationEvaluationPending)
 	if processing {
-		result.PublicStatus = "processing"
+		result.PublicStatus = tenderListStatusProcessing
 		result.StatusRank = 0
 	} else {
-		result.PublicStatus = "new"
+		result.PublicStatus = tenderListStatusNew
 		result.StatusRank = 1
 	}
 	result.Visible = (input.ProcurementStatus == string(entities.ProcurementStatusOpen) ||
@@ -102,18 +107,19 @@ func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection
 		return result
 	}
 	if input.MatchCurrent {
-		if input.PaymentKind == "prepay" {
+		switch {
+		case input.PaymentKind == tenderListPaymentPrepay:
 			result.PaymentRisk = 0
-		} else if input.PaymentKind == "postpay" && input.PaymentDays != nil && *input.PaymentDays <= 7 {
+		case input.PaymentKind == tenderListPaymentPostpay && input.PaymentDays != nil && *input.PaymentDays <= 7:
 			result.PaymentRisk = 1
-		} else if input.PaymentKind == "postpay" && input.PaymentDays != nil {
+		case input.PaymentKind == tenderListPaymentPostpay && input.PaymentDays != nil:
 			result.PaymentRisk = 2
 		}
 		result.Vendors = sortedClone(input.Vendors)
 		if len(result.Vendors) > 0 {
 			rank := tenderVendorSortRank(result.Vendors[0])
 			result.VendorSort = &rank
-			if !slices.Contains(result.Vendors, "other") {
+			if !slices.Contains(result.Vendors, tenderListVendorOther) {
 				result.VendorRisk = 0
 			}
 		}
@@ -121,18 +127,18 @@ func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection
 	if processing || input.AdmissionState != string(entities.QualificationAdmitted) {
 		return result
 	}
-	list_score := 0
-	if input.ContractFormat == "by_invoice" {
-		list_score++
+	listScore := 0
+	if input.ContractFormat == tenderListContractInvoice {
+		listScore++
 	}
 	if input.HasTechSpec != nil && !*input.HasTechSpec {
-		list_score++
+		listScore++
 	}
-	if input.MatchCurrent && input.PaymentKind == "prepay" {
-		list_score++
+	if input.MatchCurrent && input.PaymentKind == tenderListPaymentPrepay {
+		listScore++
 	}
-	result.Score = &list_score
-	result.QueueScore = -list_score
+	result.Score = &listScore
+	result.QueueScore = -listScore
 	return result
 }
 
@@ -154,7 +160,7 @@ func tenderVendorSortRank(vendor string) int {
 		return 7
 	case "drweb":
 		return 8
-	case "kaspersky":
+	case tenderListVendorKaspersky:
 		return 9
 	case "positive_technologies":
 		return 10
@@ -164,6 +170,18 @@ func tenderVendorSortRank(vendor string) int {
 		return 12
 	default:
 		return 1
+	}
+}
+
+func tenderListKnownVendor(value string) bool {
+	switch value {
+	case "astra_rusbitech", "basalt_spo", "contentai", "cryptopro", "cyberprotect", "drweb",
+		tenderListVendorKaspersky,
+		tenderListVendorOther, "positive_technologies", "pro32", "redsoft", "usergate", "yandex":
+
+		return true
+	default:
+		return false
 	}
 }
 
@@ -202,6 +220,7 @@ func (s *Storage) ReadTenderListSettings(
 	}, row.MatchingScope, nil
 }
 
+//nolint:gocognit // Preparation covers no-op, atomic settings switch, and first bounded rebuild paths.
 func (s *Storage) PrepareTenderListProjection(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
@@ -354,8 +373,8 @@ func normalizeTenderListVendors(values []string) []string {
 		if value == "" {
 			continue
 		}
-		if _, ok := tenderListKnownVendors[value]; !ok {
-			value = "other"
+		if !tenderListKnownVendor(value) {
+			value = tenderListVendorOther
 		}
 		if !slices.Contains(result, value) {
 			result = append(result, value)

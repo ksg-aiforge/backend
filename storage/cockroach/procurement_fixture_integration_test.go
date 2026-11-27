@@ -181,7 +181,7 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	record := findFixtureRecord(records, key)
 	require.Equal(t, admission, record.Admission)
 	require.Len(t, record.MatchRows, 2)
-	require.Equal(t, []string{"kaspersky"}, record.Vendors)
+	require.Equal(t, []string{tenderListVendorKaspersky}, record.Vendors)
 
 	limited, err := store.ReadFixtures(ctx, settings, snapshotAt, 1)
 	require.NoError(t, err)
