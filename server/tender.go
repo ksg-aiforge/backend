@@ -134,8 +134,8 @@ func validateTenderValues(request *procurementv1.ListTendersRequest) error {
 	if request.GetPage() < 0 || request.GetPageSize() < 0 || request.GetPageSize() > 10_000 {
 		return errors.New("invalid pagination")
 	}
-	if request.NmcMin != nil && request.GetNmcMin() < 0 || request.NmcMax != nil && request.GetNmcMax() < 0 {
-		return errors.New("NMC bounds cannot be negative")
+	if invalidAmount(request.NmcMin) || invalidAmount(request.NmcMax) {
+		return errors.New("NMC bounds must be finite non-negative numbers")
 	}
 	if request.NmcMin != nil && request.NmcMax != nil && request.GetNmcMin() > request.GetNmcMax() {
 		return errors.New("nmcMin cannot exceed nmcMax")
@@ -179,6 +179,10 @@ func validateTenderValues(request *procurementv1.ListTendersRequest) error {
 		}
 	}
 	return nil
+}
+
+func invalidAmount(value *float64) bool {
+	return value != nil && (math.IsNaN(*value) || math.IsInf(*value, 0) || *value < 0)
 }
 
 func validateValues(name string, values, allowed []string) error {

@@ -292,7 +292,7 @@ func corsHandler(allowed []string, next http.Handler) http.Handler {
 func knownStub(method, path string) bool {
 	if method == http.MethodGet && (path == "/api/v1/me" || path == "/api/v1/vendors" ||
 		path == "/api/v1/stats/vendors" || path == "/api/v1/tenders/export.xlsx" ||
-		path == "/api/v1/tenders/deadlines" || strings.HasPrefix(path, "/api/v1/catalog/")) {
+		path == "/api/v1/tenders/deadlines" || knownCatalogRead(path)) {
 
 		return true
 	}
@@ -330,4 +330,13 @@ func knownStub(method, path string) bool {
 	}
 	return len(segments) == 4 && segments[1] == "files" &&
 		(segments[3] == "preview.pdf" || segments[3] == "original") && method == http.MethodGet
+}
+
+func knownCatalogRead(path string) bool {
+	const prefix = "/api/v1/catalog/items"
+	if path == prefix {
+		return true
+	}
+	item, found := strings.CutPrefix(path, prefix+"/")
+	return found && item != "" && !strings.Contains(item, "/")
 }

@@ -16,6 +16,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 
 	procurementv1 "git.limits.run/ksg/ai_forge/backend/gen/procurement/v1"
@@ -131,12 +132,26 @@ func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {
 		path   string
 	}{
 		{http.MethodPost, "/api/v1/tenders/id/status"},
+		{http.MethodPost, "/api/v1/tenders/id/comments"},
+		{http.MethodPatch, "/api/v1/tenders/id/comments/comment"},
+		{http.MethodDelete, "/api/v1/tenders/id/comments/comment"},
+		{http.MethodPut, "/api/v1/tenders/id/proposal"},
+		{http.MethodGet, "/api/v1/tenders/id/proposal"},
+		{http.MethodPost, "/api/v1/tenders/id/proposal/render"},
+		{http.MethodDelete, "/api/v1/tenders/id"},
 		{http.MethodGet, "/api/v1/tenders/export.xlsx"},
+		{http.MethodGet, "/api/v1/tenders/deadlines"},
 		{http.MethodGet, "/api/v1/vendors"},
 		{http.MethodGet, "/api/v1/me"},
+		{http.MethodGet, "/api/v1/stats/vendors"},
+		{http.MethodGet, "/api/v1/catalog/items"},
+		{http.MethodGet, "/api/v1/catalog/items/SKU-1"},
+		{http.MethodPut, "/api/v1/tenders/id/files/file"},
 		{http.MethodGet, "/api/v1/tenders/id/files/file/preview.pdf"},
 		{http.MethodGet, "/api/v1/tenders/id/files/file/original"},
 		{http.MethodPost, "/api/v1/tenders/id/decision"},
+		{http.MethodGet, "/api/v1/tenders/id/transitions"},
+		{http.MethodPost, "/api/v1/tenders/id/reanalyze"},
 		{http.MethodPost, "/api/v1/tenders"},
 	} {
 		stub := httptest.NewRecorder()
@@ -155,6 +170,19 @@ func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {
 	invalidUserResult := httptest.NewRecorder()
 	handler.ServeHTTP(invalidUserResult, invalidUser)
 	require.Equal(t, http.StatusBadRequest, invalidUserResult.Code)
+	require.Equal(t, "forbidden", grpcCode(codes.PermissionDenied))
+
+	invalidAmount := httptest.NewRecorder()
+	handler.ServeHTTP(
+		invalidAmount,
+		httptest.NewRequest(http.MethodGet, "/api/v1/tenders?nmcMin=NaN", nil),
+	)
+	require.Equal(t, http.StatusBadRequest, invalidAmount.Code)
+	for _, path := range []string{"/api/v1/catalog/typo", "/api/v1/catalog/items/missing/x"} {
+		result := httptest.NewRecorder()
+		handler.ServeHTTP(result, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusNotFound, result.Code, path)
+	}
 }
 
 func TestTenderHandlerServesNativeGRPCOverSameH2CListener(t *testing.T) {
