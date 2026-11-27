@@ -74,7 +74,6 @@ type TenderReadQuery struct {
 
 type TenderReadResult struct {
 	Items         []TenderSummary
-	Total         int
 	UpdatedAt     time.Time
 	Sources       []TenderSourceStatus
 	Now           time.Time
@@ -351,7 +350,7 @@ func (m *TenderReadManager) List(
 		}
 	}
 	return TenderReadResult{
-		Items: items, Total: page.Total, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
+		Items: items, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
 		NextPageToken: page.NextPageToken,
 	}, nil
 }

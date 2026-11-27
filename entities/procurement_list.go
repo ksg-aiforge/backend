@@ -29,7 +29,6 @@ type TenderListPageRequest struct {
 
 type TenderListPage struct {
 	Keys          []TenderListPageKey
-	Total         int
 	UpdatedAt     time.Time
 	NextPageToken string
 }

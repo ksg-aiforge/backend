@@ -72,14 +72,14 @@ type tenderListProjection struct {
 
 func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection {
 	result := tenderListProjection{
-		QueueScore:  -1,
-		QueueNMC:    -1,
+		QueueScore:  1,
+		QueueNMC:    1,
 		PaymentRisk: 3,
 		VendorRisk:  1,
 		Vendors:     []string{},
 	}
 	if input.NMC != nil {
-		result.QueueNMC = *input.NMC
+		result.QueueNMC = -*input.NMC
 	}
 	procedurePending := input.AnalysisPending || !input.QualificationPresent || !input.QualificationCurrent ||
 		input.AdmissionState == ""
@@ -128,7 +128,7 @@ func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection
 		score++
 	}
 	result.Score = &score
-	result.QueueScore = score
+	result.QueueScore = -score
 	return result
 }
 

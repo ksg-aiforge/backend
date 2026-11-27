@@ -81,7 +81,7 @@ func (s *Storage) updateTenderListMatchingScope(ctx context.Context, index, gene
 			score=CASE WHEN public_status='new' AND admission_state='admitted' THEN
 				(CASE WHEN contract_format='by_invoice' THEN 1 ELSE 0 END +
 				 CASE WHEN has_tech_spec=false THEN 1 ELSE 0 END) END,
-			queue_score=coalesce(CASE WHEN public_status='new' AND admission_state='admitted' THEN
+			queue_score=-coalesce(CASE WHEN public_status='new' AND admission_state='admitted' THEN
 				(CASE WHEN contract_format='by_invoice' THEN 1 ELSE 0 END +
 				 CASE WHEN has_tech_spec=false THEN 1 ELSE 0 END) END,-1),
 			settings_fingerprint=$2

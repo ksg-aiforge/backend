@@ -58,7 +58,7 @@ func (s *tenderReadStore) ReadTenderListPage(
 	if s.page != nil {
 		return *s.page, nil
 	}
-	result := entities.TenderListPage{Total: len(s.procedures)}
+	result := entities.TenderListPage{}
 	for i := range s.procedures {
 		procedure := &s.procedures[i]
 		lot := ""
@@ -417,7 +417,7 @@ func readProcedure(
 }
 
 func tenderReadPage(key entities.ProcurementKey, lots ...string) *entities.TenderListPage {
-	page := &entities.TenderListPage{Total: len(lots)}
+	page := &entities.TenderListPage{}
 	for _, lot := range lots {
 		page.Keys = append(page.Keys, entities.TenderListPageKey{ProcurementKey: key, Lot: lot})
 	}

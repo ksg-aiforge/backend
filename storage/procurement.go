@@ -13,6 +13,7 @@ var (
 	ErrStaleLease                          = errors.New("procurement lease expired or changed owner")
 	ErrAttachmentNotModifiedWithoutVersion = errors.New("attachment returned 304 without a current version")
 	ErrInvalidPageToken                    = errors.New("invalid page token")
+	ErrTenderListNotPrepared               = errors.New("tender list projection is not prepared")
 )
 
 type Procurement interface {

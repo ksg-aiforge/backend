@@ -34,7 +34,6 @@ func tenderListSQLFixedNow() time.Time {
 
 type tenderListSQLExpected struct {
 	Name        string   `json:"name"`
-	Total       int      `json:"total"`
 	IDs         []string `json:"ids"`
 	ItemsSHA256 string   `json:"itemsSha256"`
 }
@@ -93,7 +92,7 @@ func TestTenderListSQLAcceptance(t *testing.T) {
 			ids[i] = result.Items[i].ID
 		}
 		actual = append(actual, tenderListSQLExpected{
-			Name: test.name, Total: result.Total, IDs: ids,
+			Name: test.name, IDs: ids,
 			ItemsSHA256: fmt.Sprintf("%x", sha256.Sum256(items)),
 		})
 	}
@@ -133,12 +132,11 @@ func TestTenderListSQLCursorWalkMatchesOneShot(t *testing.T) {
 			seenIDs := make(map[string]struct{}, len(oneShot.Items))
 			seenTokens := make(map[string]struct{})
 			token := ""
-			for len(items) < oneShot.Total {
+			for {
 				page, pageErr := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
 					Sort: test.sort, Page: 1, PageSize: 2, PageToken: token,
 				})
 				require.NoError(t, pageErr)
-				require.Equal(t, oneShot.Total, page.Total)
 				require.NotEmpty(t, page.Items)
 				for _, item := range page.Items {
 					_, duplicate := seenIDs[item.ID]
@@ -147,15 +145,15 @@ func TestTenderListSQLCursorWalkMatchesOneShot(t *testing.T) {
 					items = append(items, item)
 				}
 
-				if len(items) < oneShot.Total {
+				if page.NextPageToken != "" {
 					require.NotEmpty(
-						t, page.NextPageToken, "cursor ended after %d of %d rows", len(items), oneShot.Total,
+						t, page.NextPageToken, "cursor ended after %d rows", len(items),
 					)
 					_, repeated := seenTokens[page.NextPageToken]
 					require.False(t, repeated, "cursor repeated before the end")
 					seenTokens[page.NextPageToken] = struct{}{}
 				} else {
-					require.Empty(t, page.NextPageToken, "last page must not advertise another page")
+					break
 				}
 				token = page.NextPageToken
 			}
@@ -203,7 +201,7 @@ func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) 
 		Vendors: []string{"kaspersky"}, Page: 1, PageSize: 50,
 	})
 	require.NoError(t, err)
-	require.Equal(t, 1, before.Total)
+	require.Len(t, before.Items, 1)
 
 	_, err = db.ExecContext(t.Context(), `
 		UPDATE catalog_products SET vendor_slug='changed-vendor' WHERE vendor_slug='kaspersky'
@@ -213,12 +211,12 @@ func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) 
 		Vendors: []string{"kaspersky"}, Page: 1, PageSize: 50,
 	})
 	require.NoError(t, err)
-	require.Zero(t, after.Total)
+	require.Empty(t, after.Items)
 	other, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
 		Vendors: []string{"other"}, Page: 1, PageSize: 50,
 	})
 	require.NoError(t, err)
-	require.NotZero(t, other.Total)
+	require.NotEmpty(t, other.Items)
 	_, err = db.ExecContext(t.Context(), `
 		UPDATE catalog_products SET vendor_slug='' WHERE vendor_slug='changed-vendor'
 	`)
@@ -227,7 +225,7 @@ func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) 
 		Vendors: []string{"other"}, Page: 1, PageSize: 50,
 	})
 	require.NoError(t, err)
-	require.Less(t, withoutEmpty.Total, other.Total)
+	require.Less(t, len(withoutEmpty.Items), len(other.Items))
 }
 
 func tenderListSQLDatabase(t *testing.T) *sqlx.DB {

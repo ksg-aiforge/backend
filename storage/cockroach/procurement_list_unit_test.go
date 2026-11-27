@@ -65,7 +65,7 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 				PaymentKind: "prepay", MatchCurrent: true, Vendors: []string{"kaspersky"},
 			},
 			want: tenderListProjection{
-				Visible: true, PublicStatus: "processing", QueueScore: -1, QueueNMC: -1,
+				Visible: true, PublicStatus: "processing", QueueScore: 1, QueueNMC: 1,
 				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 0,
 			},
 		},
@@ -79,8 +79,8 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 				ContractFormat: "by_invoice", HasTechSpec: boolPtr(false),
 			},
 			want: tenderListProjection{
-				Visible: true, PublicStatus: "new", Score: intPtr(3), QueueScore: 3,
-				QueueNMC: 125000, PaymentRisk: 0, VendorRisk: 0, VendorSort: intPtr(9),
+				Visible: true, PublicStatus: "new", Score: intPtr(3), QueueScore: -3,
+				QueueNMC: -125000, PaymentRisk: 0, VendorRisk: 0, VendorSort: intPtr(9),
 				Vendors: []string{"kaspersky"}, StatusRank: 1,
 			},
 		},
@@ -92,7 +92,7 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 				EvaluationState: string(entities.QualificationEvaluationCurrent),
 			},
 			want: tenderListProjection{
-				PublicStatus: "new", QueueScore: -1, QueueNMC: -1,
+				PublicStatus: "new", QueueScore: 1, QueueNMC: 1,
 				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 1,
 			},
 		},
@@ -102,7 +102,7 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 				ProcurementStatus: "awaiting_open", AnalysisPending: true, NMC: floatPtr(10),
 			},
 			want: tenderListProjection{
-				PublicStatus: "processing", QueueScore: -1, QueueNMC: 10,
+				PublicStatus: "processing", QueueScore: 1, QueueNMC: -10,
 				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 0,
 			},
 		},
@@ -116,7 +116,7 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 				Vendors: []string{"kaspersky"},
 			},
 			want: tenderListProjection{
-				Visible: true, PublicStatus: "new", QueueScore: -1, QueueNMC: -1,
+				Visible: true, PublicStatus: "new", QueueScore: 1, QueueNMC: 1,
 				PaymentRisk: 1, VendorRisk: 0, VendorSort: intPtr(9),
 				Vendors: []string{"kaspersky"}, StatusRank: 1,
 			},
@@ -131,7 +131,7 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 				Vendors: []string{"other"},
 			},
 			want: tenderListProjection{
-				Visible: true, PublicStatus: "processing", QueueScore: -1, QueueNMC: -1,
+				Visible: true, PublicStatus: "processing", QueueScore: 1, QueueNMC: 1,
 				PaymentRisk: 2, VendorRisk: 1, VendorSort: intPtr(1),
 				Vendors: []string{"other"}, StatusRank: 0,
 			},
