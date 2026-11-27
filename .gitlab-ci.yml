@@ -137,6 +137,14 @@ catalog_import_template:
   script:
     - bash scripts/deploy/catalog_job.sh publish-template
 
+catalog_search_index_template:
+  extends: .catalog_job
+  resource_group: ai-forge-catalog
+  when: on_success
+  allow_failure: false
+  script:
+    - bash scripts/deploy/catalog_job.sh publish-index-template
+
 catalog_status:
   extends: .catalog_job
   timeout: 7m
@@ -154,3 +162,11 @@ catalog_logs:
   needs: []
   script:
     - bash scripts/deploy/catalog_job.sh logs
+
+catalog_search_index:
+  extends: .catalog_job
+  resource_group: ai-forge-catalog
+  timeout: 3h 5m
+  script:
+    - kubectl --namespace "$NAMESPACE" rollout status statefulset/ai-forge-meilisearch --timeout=60s
+    - bash scripts/deploy/catalog_job.sh search-index

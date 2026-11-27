@@ -1,44 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly import_job=ai-forge-catalog-import legacy=ai-forge-catalog
+readonly import_job=ai-forge-catalog-import index_job=ai-forge-catalog-search-index
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 readonly root
 
-die() { printf '%s\n' "$*" >&2; exit 1; }
-# Client config overrides such as --request-timeout prevent in-cluster fallback.
-kube() { kubectl --namespace "$NAMESPACE" "$@"; }
+source "$root/scripts/deploy/catalog_checks.sh"
 
 check_revision() {
   local live
   live=$(git ls-remote --exit-code origin "refs/heads/${CI_DEFAULT_BRANCH:?}" 2>/dev/null) ||
     die 'Cannot verify the current default-branch revision'
   [[ ${live%%$'\t'*} == "$CI_COMMIT_SHA" ]] || die 'This pipeline has been superseded by a newer default-branch revision'
-}
-
-check_legacy() {
-  local deployment replicasets
-  deployment=$(kube get deployment "$legacy" --ignore-not-found -o json)
-  if [[ -n $deployment ]]; then
-    jq -e '(.status.observedGeneration == .metadata.generation)
-      and (.spec.replicas == 0) and ((.status.replicas // 0) == 0)
-      and ((.status.readyReplicas // 0) == 0) and ((.status.availableReplicas // 0) == 0)' \
-      <<< "$deployment" >/dev/null || die 'The legacy catalog Deployment has not stopped'
-  fi
-
-  replicasets=$(kube get replicasets -o json | jq -ce --arg legacy "$legacy" '
-    .items | select(type == "array") | [ .[]
-      | select(any(.metadata.ownerReferences[]?; .controller and .kind == "Deployment" and .name == $legacy))
-      | .metadata.uid ]')
-  # Keep recognizing orphaned pods if the Deployment or ReplicaSet was already removed.
-  kube get pods -o json | jq -e --arg legacy "$legacy" --argjson replicasets "$replicasets" '
-    def legacy_pod:
-      (.metadata.labels["app.kubernetes.io/instance"] == $legacy and .metadata.labels["app.kubernetes.io/name"] == $legacy)
-      or any(.metadata.ownerReferences[]?;
-        .controller and .kind == "ReplicaSet"
-        and ((.uid as $uid | $replicasets | index($uid)) != null or (.name | startswith($legacy + "-"))));
-    .items | type == "array" and all(.[]; .status.phase == "Succeeded" or .status.phase == "Failed" or (legacy_pod | not))' \
-    >/dev/null || die 'Cannot rule out nonterminal pods of the legacy catalog Deployment'
 }
 
 render_job() (
@@ -57,15 +30,21 @@ render_job() (
   export CATALOG_IMAGE="$repository@$digest"
   CATALOG_ARGS=$(jq -cn '$ARGS.positional' --args -- catalog "$operation" --config /opt/ai-forge/agent.yaml "$@")
   export CATALOG_ARGS
+  local template="$root/.helm/catalog-job.yaml"
+  if [[ $operation == search-index ]]; then
+    template="$root/.helm/catalog-search-index-job.yaml"
+    CATALOG_PREFLIGHT_ARGS=$(jq -cRs '[. + "\ncheck_index_start\n"]' "$root/scripts/deploy/catalog_checks.sh")
+    : "${DOCKER_TAG:?Missing release image tag}"
+    export CATALOG_PREFLIGHT_ARGS
+  fi
   envsubst '$CATALOG_JOB_NAME $CATALOG_OPERATION $CATALOG_DEADLINE $CATALOG_TTL $CATALOG_IMAGE $CATALOG_ARGS
-    $CI_COMMIT_SHA $CI_PIPELINE_ID $PLATFORM_CONFIG_NAME' < "$root/.helm/catalog-job.yaml"
+    $CI_COMMIT_SHA $CI_PIPELINE_ID $PLATFORM_CONFIG_NAME $CATALOG_PREFLIGHT_ARGS $DOCKER_TAG' < "$template"
 )
 
-publish_import_template() {
-  local job
-  job=$(render_job import "$import_job" 172800 86400 \
-    --seed auto --rps 4 --workers 16 --max-failure-ratio 0.5 --failure-pause 10m \
-    --priority-vendors astralinux,contentai,kripto-pro,cyberprotect,drweb,kaspersky,pro32,yandex,basealt,positive-technologies,redsoft,usergate)
+publish_template() {
+  local name=$1 operation=$2 job
+  shift 2
+  job=$(render_job "$operation" "$name" "$@")
   check_revision
   check_legacy
   {
@@ -73,7 +52,7 @@ publish_import_template() {
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: $import_job
+  name: $name
 spec:
   schedule: "0 0 * * *"
   suspend: true
@@ -131,7 +110,13 @@ wait_job() {
 operation=${1:-}
 case $operation in
   publish-template)
-    publish_import_template
+    publish_template "$import_job" import 172800 86400 \
+      --seed auto --rps 4 --workers 16 --max-failure-ratio 0.5 --failure-pause 10m \
+      --priority-vendors astralinux,contentai,kripto-pro,cyberprotect,drweb,kaspersky,pro32,yandex,basealt,positive-technologies,redsoft,usergate
+    exit
+    ;;
+  publish-index-template)
+    publish_template "$index_job" search-index 10900 300
     exit
     ;;
   status)
@@ -146,6 +131,12 @@ case $operation in
       args+=(--publish-latest)
     fi
     ;;
+  search-index)
+    check_revision
+    check_index_start
+    name=$index_job deadline=10900 ttl=300
+    args=()
+    ;;
   logs)
     job=$(kube get job "$import_job" -o json)
     jq '{active: .status.active, succeeded: .status.succeeded, failed: .status.failed,
@@ -153,7 +144,7 @@ case $operation in
     logs_for_uid "$(job_uid <<< "$job")"
     exit
     ;;
-  *) die 'Usage: catalog_job.sh publish-template|status|feed|logs';;
+  *) die 'Usage: catalog_job.sh publish-template|publish-index-template|status|feed|search-index|logs';;
 esac
 
 manifest=$(render_job "$operation" "$name" "$deadline" "$ttl" "${args[@]}")

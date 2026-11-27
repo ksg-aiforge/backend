@@ -12,6 +12,8 @@ import (
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
 
+	"git.limits.run/ksg/ai_forge/backend/storage/meilisearch"
+
 	"git.limits.run/ksg/ai_forge/backend/pkg/cockroach"
 	"git.limits.run/ksg/ai_forge/backend/pkg/health"
 	"git.limits.run/ksg/ai_forge/backend/pkg/metricserver"
@@ -42,6 +44,7 @@ func (f *Flags) Logger() *slog.Logger {
 }
 
 type Config struct {
+	Search      *meilisearch.Config       `yaml:"meilisearch"`
 	Cockroach   *cockroach.Config         `yaml:"cockroach"`
 	S3          *s3.Config                `yaml:"s3"`
 	Health      *health.HTTPConfig        `yaml:"health"`
@@ -60,6 +63,8 @@ type Schedule struct {
 
 type ProcurementConfig struct {
 	Schedule `yaml:",inline"`
+
+	MatchingWorkers int `yaml:"matchingWorkers"`
 
 	Sources              []SourceConfig       `yaml:"sources"`
 	AllowPartialSources  bool                 `yaml:"allowPartialSources"`
@@ -151,7 +156,7 @@ func (c *ProcurementConfig) applyDefaults() error {
 		Overlap:           time.Hour,
 	})
 
-	if c.CardWorkers < 0 || c.AttachmentWorkers < 0 {
+	if c.CardWorkers < 0 || c.AttachmentWorkers < 0 || c.MatchingWorkers < 0 {
 		return errors.New("worker counts cannot be negative")
 	}
 	if c.CardWorkers == 0 {

@@ -18,3 +18,5 @@ type ProcurementQualification interface {
 		entities.QualificationInput, []entities.QualificationAdmission, error,
 	)
 }
+
+var ErrMatchingCallExhausted = errors.New("matching model call budget exhausted")

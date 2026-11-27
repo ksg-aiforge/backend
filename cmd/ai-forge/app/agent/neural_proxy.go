@@ -18,6 +18,7 @@ type NeuralProxyConfig struct {
 }
 
 type LLMStageConfig struct {
+	KeyFile   string `yaml:"keyFile"`
 	Provider  string `yaml:"provider"`
 	Model     string `yaml:"model"`
 	Reasoning string `yaml:"reasoning"`

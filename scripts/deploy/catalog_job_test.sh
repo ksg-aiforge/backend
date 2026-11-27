@@ -7,7 +7,7 @@ trap 'rm -rf -- "$fixture"' EXIT
 
 export PATH="$fixture:$PATH"
 export CATALOG_TEST_FIXTURE="$fixture"
-export NAMESPACE=ai-forge CI_DEFAULT_BRANCH=main CI_PIPELINE_ID=17 CI_JOB_ID=42
+export NAMESPACE=ai-forge CI_DEFAULT_BRANCH=main CI_PIPELINE_ID=17 CI_JOB_ID=42 DOCKER_TAG=01234567
 export CI_COMMIT_SHA=0123456789012345678901234567890123456789
 export PLATFORM_CONFIG_NAME=ai-forge-agent-config-012345678901234567890123
 repo=registry.example.org/limits-registry/ai-forge-backend
@@ -31,13 +31,30 @@ fi
 cd -- "$CATALOG_TEST_FIXTURE"
 printf '%s\n' "$*" >> calls
 case "$1 $2" in
+  'get statefulset')
+    jq -n --argjson ready "${MEILI_READY:-1}" '{metadata:{generation:1},spec:{replicas:1},
+      status:{observedGeneration:1,readyReplicas:$ready,updatedReplicas:1}}'
+    ;;
   'get deployment')
+    if [[ $3 == ai-forge-agent ]]; then
+      jq -n --arg config "${AGENT_TEST_CONFIG:-$PLATFORM_CONFIG_NAME}" --arg image "backend:${AGENT_TAG:-$DOCKER_TAG}" '{metadata:{generation:1},
+        spec:{replicas:1,template:{spec:{containers:[{args:["agent"],image:$image}],volumes:[{name:"config",configMap:{name:$config}}]}}},
+        status:{observedGeneration:1,replicas:1,updatedReplicas:1}}'
+      exit
+    fi
     if [[ ${LEGACY_MODE:-} == active ]]; then
       printf '%s\n' '{"metadata":{"generation":2},"spec":{"replicas":1},"status":{"observedGeneration":2,"replicas":1}}'
     elif [[ ${LEGACY_MODE:-} == stale ]]; then
       printf '%s\n' '{"metadata":{"generation":2},"spec":{"replicas":0},"status":{"observedGeneration":1}}'
     elif [[ ${LEGACY_MODE:-} == stopped || ${LEGACY_MODE:-} == custom ]]; then
       printf '%s\n' '{"metadata":{"generation":2},"spec":{"replicas":0},"status":{"observedGeneration":2}}'
+    fi
+    ;;
+  'get jobs')
+    if [[ ${IMPORT_TEST_STATE:-} == active ]]; then
+      printf '%s\n' '{"items":[{"status":{"active":1}}]}'
+    else
+      printf '%s\n' '{"items":[]}'
     fi
     ;;
   'get replicasets')
@@ -56,7 +73,7 @@ case "$1 $2" in
     ;;
   'apply -f')
     cat > manifest
-    printf '%s\n' 'cronjob.batch/ai-forge-catalog-import configured'
+    printf '%s\n' 'cronjob configured'
     ;;
   'create -f')
     cat > manifest
@@ -127,4 +144,47 @@ grep -Fq '"--publish-latest"' "$fixture/manifest"
 output=$(LOG_MODE=missing run status)
 grep -Fq 'Complete' <<< "$output"
 run logs | grep -Fq 'catalog report'
-printf '%s\n' 'Catalog Job delivery tests passed'
+
+: > "$fixture/calls"
+if AGENT_TEST_CONFIG=stale run search-index; then exit 1; fi
+absent '^create ' "$fixture/calls"
+if IMPORT_TEST_STATE=active run search-index; then exit 1; fi
+absent '^create ' "$fixture/calls"
+run search-index
+grep -Fq 'secretName: ai-forge-matching-indexer' "$fixture/manifest"
+grep -Fq '"catalog","search-index","--config","/opt/ai-forge/agent.yaml"' "$fixture/manifest"
+grep -Fq "image: $repo@$digest" "$fixture/manifest"
+
+
+: > "$fixture/calls"
+IMPORT_TEST_STATE=active run publish-index-template
+grep -Fqx '  name: ai-forge-catalog-search-index' "$fixture/manifest"
+grep -Fqx '  suspend: true' "$fixture/manifest"
+absent '^create ' "$fixture/calls"
+python3 - "$fixture/manifest" "$fixture/check-index" <<'PYTHON'
+import sys, yaml
+from pathlib import Path
+cron = yaml.safe_load(Path(sys.argv[1]).read_text())
+assert cron['kind'] == 'CronJob' and cron['spec']['concurrencyPolicy'] == 'Forbid'
+job = cron['spec']['jobTemplate']
+assert 'name' not in job['metadata']
+assert job['spec']['backoffLimit'] == 0 and job['spec']['activeDeadlineSeconds'] == 10900
+pod = job['spec']['template']['spec']
+indexer, = pod['containers']
+guard, = pod['initContainers']
+assert indexer['args'] == ['catalog','search-index','--config','/opt/ai-forge/agent.yaml']
+assert pod['automountServiceAccountToken'] is False
+assert [m['name'] for m in guard['volumeMounts']] == ['cluster-read']
+assert 'cluster-read' not in {m['name'] for m in indexer['volumeMounts']}
+assert 'sha256:' in indexer['image'] and pod['serviceAccountName'] == 'ai-forge-index-preflight'
+Path(sys.argv[2]).write_text(guard['args'][0])
+PYTHON
+(cd "$fixture" && bash "$fixture/check-index")
+if (cd "$fixture" && IMPORT_TEST_STATE=active bash "$fixture/check-index"); then exit 1; fi
+if (cd "$fixture" && AGENT_TEST_CONFIG=stale bash "$fixture/check-index"); then exit 1; fi
+: > "$fixture/calls"
+if REMOTE_SHA=stale run publish-index-template; then exit 1; fi
+absent '^(apply|create) ' "$fixture/calls"
+if (cd "$fixture" && AGENT_TAG=old bash "$fixture/check-index"); then exit 1; fi
+if (cd "$fixture" && MEILI_READY=0 bash "$fixture/check-index"); then exit 1; fi
+printf 'Catalog Job delivery tests passed\n'
