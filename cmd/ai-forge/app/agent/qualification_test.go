@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 )
 
 func TestQualificationServicesDisabled(t *testing.T) {
@@ -88,4 +90,56 @@ func TestQualificationRequiresInlineStageKey(t *testing.T) {
 	_, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
 	require.ErrorContains(t, err, "llmStages.procurementQualification.key")
 	require.Nil(t, closeModel)
+}
+
+func subjectFirstTestConfig(subject SubjectFirstConfig) *Config {
+	return &Config{
+		Procurement: ProcurementConfig{
+			QualificationWorkers: 1,
+			Qualification: &QualificationConfig{
+				ConverterURL: "http://converter.example.invalid", SubjectFirst: subject,
+			},
+		},
+		NeuralProxy: &NeuralProxyConfig{Endpoint: "neural-proxy.example.invalid:9090"},
+		LLMStages: map[string]LLMStageConfig{
+			qualificationLLMStage: {
+				Provider: "openrouter", Model: "openai/gpt-oss-20b", Reasoning: "low", MaxTokens: 2800,
+				Key: "test-qualification-key",
+			},
+		},
+	}
+}
+
+func TestQualificationSubjectFirstKeepsPipelineVersion(t *testing.T) {
+	stage := subjectFirstTestConfig(SubjectFirstConfig{}).LLMStages[qualificationLLMStage]
+	want, err := qualification.PipelineVersion(qualification.NeuralSettings{
+		Provider: stage.Provider, Model: stage.Model, Reasoning: stage.Reasoning, MaxTokens: stage.MaxTokens,
+	})
+	require.NoError(t, err)
+	for _, subject := range []SubjectFirstConfig{
+		{},
+		{Percent: 20, Reasoning: "high", MaxTokens: 8192},
+	} {
+		cfg := subjectFirstTestConfig(subject)
+		model, classifier, closeModel, buildErr := qualificationModel(cfg.NeuralProxy, cfg.LLMStages, subject)
+		require.NoError(t, buildErr)
+		t.Cleanup(closeModel)
+		require.Equal(t, want, model.Version())
+		require.Equal(t, subject.Percent != 0, classifier != nil)
+	}
+}
+
+func TestQualificationSubjectFirstBuildsAndValidates(t *testing.T) {
+	cfg := subjectFirstTestConfig(SubjectFirstConfig{Percent: 20})
+	services, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(closeModel)
+	require.Len(t, services, 2)
+
+	_, _, err = qualificationServices(
+		subjectFirstTestConfig(SubjectFirstConfig{Percent: 101}), slog.Default(), nil, nil)
+	require.ErrorContains(t, err, "subjectFirst.percent")
+	_, _, err = qualificationServices(
+		subjectFirstTestConfig(SubjectFirstConfig{Percent: 10, Reasoning: "extreme"}), slog.Default(), nil, nil)
+	require.ErrorContains(t, err, "subjectFirst.reasoning")
 }

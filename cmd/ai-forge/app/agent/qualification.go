@@ -23,7 +23,47 @@ const (
 )
 
 type QualificationConfig struct {
-	ConverterURL string `yaml:"converterUrl"`
+	ConverterURL string             `yaml:"converterUrl"`
+	SubjectFirst SubjectFirstConfig `yaml:"subjectFirst"`
+}
+
+const (
+	subjectFirstDefaultReasoning = "low"
+	subjectFirstDefaultMaxTokens = 2800
+	subjectFirstHighMaxTokens    = 8192
+)
+
+// SubjectFirstConfig enables the software-subject-first canary: Percent per cent of
+// procurements (by hash of source and external id) get the subject criterion from a
+// dedicated call on the short lot text. The model comes from llmStages.procurementQualification.
+type SubjectFirstConfig struct {
+	Percent   int    `yaml:"percent"`
+	Reasoning string `yaml:"reasoning"`
+	MaxTokens int32  `yaml:"maxTokens"`
+}
+
+func (c *SubjectFirstConfig) applyDefaults() error {
+	if c.Percent < 0 || c.Percent > 100 {
+		return errors.New("procurement.qualification.subjectFirst.percent must be between 0 and 100")
+	}
+	if c.MaxTokens < 0 {
+		return errors.New("procurement.qualification.subjectFirst.maxTokens cannot be negative")
+	}
+	if c.Reasoning == "" {
+		c.Reasoning = subjectFirstDefaultReasoning
+	}
+	switch c.Reasoning {
+	case "off", "minimal", "low", "medium", "high":
+	default:
+		return errors.New("procurement.qualification.subjectFirst.reasoning must be off, minimal, low, medium or high")
+	}
+	if c.MaxTokens == 0 {
+		c.MaxTokens = subjectFirstDefaultMaxTokens
+		if c.Reasoning == "high" {
+			c.MaxTokens = subjectFirstHighMaxTokens
+		}
+	}
+	return nil
 }
 
 func qualificationServices(
@@ -45,7 +85,11 @@ func qualificationServices(
 	if err != nil {
 		return nil, nil, fmt.Errorf("configuring qualification converter: %w", err)
 	}
-	model, closeModel, err := qualificationModel(config.NeuralProxy, config.LLMStages)
+	subjectSettings := settings.SubjectFirst
+	if err = subjectSettings.applyDefaults(); err != nil {
+		return nil, nil, err
+	}
+	model, subject, closeModel, err := qualificationModel(config.NeuralProxy, config.LLMStages, subjectSettings)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configuring qualification model: %w", err)
 	}
@@ -56,8 +100,12 @@ func qualificationServices(
 			return http.ErrUseLastResponse
 		},
 	}
+	var options []procurement.QualificationOption
+	if subject != nil {
+		options = append(options, procurement.WithSubjectFirst(subject, subjectSettings.Percent))
+	}
 	handler := procurement.NewQualificationManager(
-		db, qualification.NewConverter(client, converterURL, signer), model, model.Version(), log,
+		db, qualification.NewConverter(client, converterURL, signer), model, model.Version(), log, options...,
 	)
 	services := []runtime.Service{
 		worker.NewScheduler(log, "scheduling qualification", handler.Schedule, 15*time.Second),
@@ -68,28 +116,31 @@ func qualificationServices(
 	return services, closeModel, nil
 }
 
+// qualificationModel builds the qualification model and, when the subject-first canary is on,
+// the subject classifier sharing its connection and key. The classifier is nil at percent 0.
 func qualificationModel(
-	proxy *NeuralProxyConfig, stages map[string]LLMStageConfig,
-) (*qualification.NeuralProxy, func(), error) {
+	proxy *NeuralProxyConfig, stages map[string]LLMStageConfig, subjectFirst SubjectFirstConfig,
+) (*qualification.NeuralProxy, *qualification.SubjectClassifier, func(), error) {
 
 	stage, ok := stages[qualificationLLMStage]
 	if !ok {
-		return nil, nil, errors.New("llmStages.procurementQualification is required")
+		return nil, nil, nil, errors.New("llmStages.procurementQualification is required")
 	}
 	key, err := stageKey(stage)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if key == "" {
-		return nil, nil, errors.New("llmStages.procurementQualification.key is required")
+		return nil, nil, nil, errors.New("llmStages.procurementQualification.key is required")
 	}
 	connection, err := openNeuralProxyConnection(proxy)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	closeModel := func() { _ = connection.Close() }
+	client := proxyv1.NewNeuralProxyAPIClient(connection)
 	model, err := qualification.NewNeuralProxy(
-		proxyv1.NewNeuralProxyAPIClient(connection), key, qualification.NeuralSettings{
+		client, key, qualification.NeuralSettings{
 			Provider:    stage.Provider,
 			Model:       stage.Model,
 			Reasoning:   stage.Reasoning,
@@ -99,10 +150,23 @@ func qualificationModel(
 	)
 	if err != nil {
 		closeModel()
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	if subjectFirst.Percent == 0 {
+		return model, nil, closeModel, nil
+	}
+	subject, err := qualification.NewSubjectClassifier(client, key, qualification.SubjectSettings{
+		Model:       stage.Model,
+		Reasoning:   subjectFirst.Reasoning,
+		MaxTokens:   subjectFirst.MaxTokens,
+		CallTimeout: proxy.CallTimeout,
+	})
+	if err != nil {
+		closeModel()
+		return nil, nil, nil, err
 	}
 
-	return model, closeModel, nil
+	return model, subject, closeModel, nil
 }
 
 func qualificationURL(raw string) (*url.URL, error) {
