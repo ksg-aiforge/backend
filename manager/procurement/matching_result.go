@@ -1,3 +1,4 @@
+//nolint:goconst // Matching state strings are persisted wire values.
 package procurement
 
 import (

@@ -4,6 +4,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/agent"
+	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/api"
 	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/catalog"
 	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/initial"
 )
@@ -21,6 +22,7 @@ func NewCommand(version string) *cobra.Command {
 		initial.NewCommand(version),
 		catalog.NewCommand(version),
 		agent.NewFixtureExportCommand(),
+		api.NewCommand(version),
 	)
 
 	return command

@@ -429,51 +429,6 @@ func (x *GetTenderRequest) GetId() string {
 	return ""
 }
 
-// GetTenderResponse wraps a strict detail and its server clock.
-type GetTenderResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Tender        *TenderDetail          `protobuf:"bytes,1,opt,name=tender,proto3" json:"tender,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetTenderResponse) Reset() {
-	*x = GetTenderResponse{}
-	mi := &file_procurement_v1_tender_api_proto_msgTypes[6]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetTenderResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetTenderResponse) ProtoMessage() {}
-
-func (x *GetTenderResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_procurement_v1_tender_api_proto_msgTypes[6]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetTenderResponse.ProtoReflect.Descriptor instead.
-func (*GetTenderResponse) Descriptor() ([]byte, []int) {
-	return file_procurement_v1_tender_api_proto_rawDescGZIP(), []int{6}
-}
-
-func (x *GetTenderResponse) GetTender() *TenderDetail {
-	if x != nil {
-		return x.Tender
-	}
-	return nil
-}
-
 var File_procurement_v1_tender_api_proto protoreflect.FileDescriptor
 
 const file_procurement_v1_tender_api_proto_rawDesc = "" +
@@ -515,13 +470,11 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\x05error\x18\x03 \x01(\tH\x00R\x05error\x88\x01\x01B\b\n" +
 	"\x06_error\"\"\n" +
 	"\x10GetTenderRequest\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"I\n" +
-	"\x11GetTenderResponse\x124\n" +
-	"\x06tender\x18\x01 \x01(\v2\x1c.procurement.v1.TenderDetailR\x06tender2\xc5\x02\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id2\xc0\x02\n" +
 	"\tTenderAPI\x12W\n" +
 	"\x04Ping\x12\x1b.procurement.v1.PingRequest\x1a\x1c.procurement.v1.PingResponse\"\x14\x82\xd3\xe4\x93\x02\x0e\x12\f/api/v1/ping\x12o\n" +
-	"\vListTenders\x12\".procurement.v1.ListTendersRequest\x1a#.procurement.v1.ListTendersResponse\"\x17\x82\xd3\xe4\x93\x02\x11\x12\x0f/api/v1/tenders\x12n\n" +
-	"\tGetTender\x12 .procurement.v1.GetTenderRequest\x1a!.procurement.v1.GetTenderResponse\"\x1c\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/tenders/{id}BFZDgit.limits.run/ksg/ai_forge/backend/gen/procurement/v1;procurementv1b\x06proto3"
+	"\vListTenders\x12\".procurement.v1.ListTendersRequest\x1a#.procurement.v1.ListTendersResponse\"\x17\x82\xd3\xe4\x93\x02\x11\x12\x0f/api/v1/tenders\x12i\n" +
+	"\tGetTender\x12 .procurement.v1.GetTenderRequest\x1a\x1c.procurement.v1.TenderDetail\"\x1c\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/tenders/{id}BFZDgit.limits.run/ksg/ai_forge/backend/gen/procurement/v1;procurementv1b\x06proto3"
 
 var (
 	file_procurement_v1_tender_api_proto_rawDescOnce sync.Once
@@ -535,7 +488,7 @@ func file_procurement_v1_tender_api_proto_rawDescGZIP() []byte {
 	return file_procurement_v1_tender_api_proto_rawDescData
 }
 
-var file_procurement_v1_tender_api_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_procurement_v1_tender_api_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_procurement_v1_tender_api_proto_goTypes = []any{
 	(*PingRequest)(nil),           // 0: procurement.v1.PingRequest
 	(*PingResponse)(nil),          // 1: procurement.v1.PingResponse
@@ -543,29 +496,27 @@ var file_procurement_v1_tender_api_proto_goTypes = []any{
 	(*ListTendersResponse)(nil),   // 3: procurement.v1.ListTendersResponse
 	(*SourceStatus)(nil),          // 4: procurement.v1.SourceStatus
 	(*GetTenderRequest)(nil),      // 5: procurement.v1.GetTenderRequest
-	(*GetTenderResponse)(nil),     // 6: procurement.v1.GetTenderResponse
-	(*timestamppb.Timestamp)(nil), // 7: google.protobuf.Timestamp
-	(*Tender)(nil),                // 8: procurement.v1.Tender
-	(*TenderDetail)(nil),          // 9: procurement.v1.TenderDetail
+	(*timestamppb.Timestamp)(nil), // 6: google.protobuf.Timestamp
+	(*Tender)(nil),                // 7: procurement.v1.Tender
+	(*TenderDetail)(nil),          // 8: procurement.v1.TenderDetail
 }
 var file_procurement_v1_tender_api_proto_depIdxs = []int32{
-	7, // 0: procurement.v1.PingResponse.now:type_name -> google.protobuf.Timestamp
-	8, // 1: procurement.v1.ListTendersResponse.items:type_name -> procurement.v1.Tender
-	7, // 2: procurement.v1.ListTendersResponse.updated_at:type_name -> google.protobuf.Timestamp
+	6, // 0: procurement.v1.PingResponse.now:type_name -> google.protobuf.Timestamp
+	7, // 1: procurement.v1.ListTendersResponse.items:type_name -> procurement.v1.Tender
+	6, // 2: procurement.v1.ListTendersResponse.updated_at:type_name -> google.protobuf.Timestamp
 	4, // 3: procurement.v1.ListTendersResponse.sources:type_name -> procurement.v1.SourceStatus
-	7, // 4: procurement.v1.ListTendersResponse.now:type_name -> google.protobuf.Timestamp
-	9, // 5: procurement.v1.GetTenderResponse.tender:type_name -> procurement.v1.TenderDetail
-	0, // 6: procurement.v1.TenderAPI.Ping:input_type -> procurement.v1.PingRequest
-	2, // 7: procurement.v1.TenderAPI.ListTenders:input_type -> procurement.v1.ListTendersRequest
-	5, // 8: procurement.v1.TenderAPI.GetTender:input_type -> procurement.v1.GetTenderRequest
-	1, // 9: procurement.v1.TenderAPI.Ping:output_type -> procurement.v1.PingResponse
-	3, // 10: procurement.v1.TenderAPI.ListTenders:output_type -> procurement.v1.ListTendersResponse
-	6, // 11: procurement.v1.TenderAPI.GetTender:output_type -> procurement.v1.GetTenderResponse
-	9, // [9:12] is the sub-list for method output_type
-	6, // [6:9] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	6, // 4: procurement.v1.ListTendersResponse.now:type_name -> google.protobuf.Timestamp
+	0, // 5: procurement.v1.TenderAPI.Ping:input_type -> procurement.v1.PingRequest
+	2, // 6: procurement.v1.TenderAPI.ListTenders:input_type -> procurement.v1.ListTendersRequest
+	5, // 7: procurement.v1.TenderAPI.GetTender:input_type -> procurement.v1.GetTenderRequest
+	1, // 8: procurement.v1.TenderAPI.Ping:output_type -> procurement.v1.PingResponse
+	3, // 9: procurement.v1.TenderAPI.ListTenders:output_type -> procurement.v1.ListTendersResponse
+	8, // 10: procurement.v1.TenderAPI.GetTender:output_type -> procurement.v1.TenderDetail
+	8, // [8:11] is the sub-list for method output_type
+	5, // [5:8] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_procurement_v1_tender_api_proto_init() }
@@ -582,7 +533,7 @@ func file_procurement_v1_tender_api_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_procurement_v1_tender_api_proto_rawDesc), len(file_procurement_v1_tender_api_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -1,3 +1,4 @@
+//nolint:goconst // Stored qualification state strings intentionally match persisted values.
 package cockroach
 
 import (

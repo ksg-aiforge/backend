@@ -35,7 +35,7 @@ type TenderAPIClient interface {
 	// ListTenders returns a filtered, sorted page of admission units.
 	ListTenders(ctx context.Context, in *ListTendersRequest, opts ...grpc.CallOption) (*ListTendersResponse, error)
 	// GetTender returns the complete card for a public tender identifier.
-	GetTender(ctx context.Context, in *GetTenderRequest, opts ...grpc.CallOption) (*GetTenderResponse, error)
+	GetTender(ctx context.Context, in *GetTenderRequest, opts ...grpc.CallOption) (*TenderDetail, error)
 }
 
 type tenderAPIClient struct {
@@ -66,9 +66,9 @@ func (c *tenderAPIClient) ListTenders(ctx context.Context, in *ListTendersReques
 	return out, nil
 }
 
-func (c *tenderAPIClient) GetTender(ctx context.Context, in *GetTenderRequest, opts ...grpc.CallOption) (*GetTenderResponse, error) {
+func (c *tenderAPIClient) GetTender(ctx context.Context, in *GetTenderRequest, opts ...grpc.CallOption) (*TenderDetail, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(GetTenderResponse)
+	out := new(TenderDetail)
 	err := c.cc.Invoke(ctx, TenderAPI_GetTender_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
@@ -87,7 +87,7 @@ type TenderAPIServer interface {
 	// ListTenders returns a filtered, sorted page of admission units.
 	ListTenders(context.Context, *ListTendersRequest) (*ListTendersResponse, error)
 	// GetTender returns the complete card for a public tender identifier.
-	GetTender(context.Context, *GetTenderRequest) (*GetTenderResponse, error)
+	GetTender(context.Context, *GetTenderRequest) (*TenderDetail, error)
 	mustEmbedUnimplementedTenderAPIServer()
 }
 
@@ -104,7 +104,7 @@ func (UnimplementedTenderAPIServer) Ping(context.Context, *PingRequest) (*PingRe
 func (UnimplementedTenderAPIServer) ListTenders(context.Context, *ListTendersRequest) (*ListTendersResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListTenders not implemented")
 }
-func (UnimplementedTenderAPIServer) GetTender(context.Context, *GetTenderRequest) (*GetTenderResponse, error) {
+func (UnimplementedTenderAPIServer) GetTender(context.Context, *GetTenderRequest) (*TenderDetail, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetTender not implemented")
 }
 func (UnimplementedTenderAPIServer) mustEmbedUnimplementedTenderAPIServer() {}

@@ -52,6 +52,25 @@ type Config struct {
 	Procurement ProcurementConfig         `yaml:"procurement"`
 	NeuralProxy *NeuralProxyConfig        `yaml:"neuralProxy"`
 	LLMStages   map[string]LLMStageConfig `yaml:"llmStages"`
+	API         *APIConfig                `yaml:"api"`
+	ReadAPI     TenderReadConfig          `yaml:"readAPI"`
+}
+
+type APIConfig struct {
+	Address         string        `yaml:"address"`
+	AllowedOrigins  []string      `yaml:"allowedOrigins"`
+	DefaultUserName string        `yaml:"defaultUserName"`
+	ReadTimeout     time.Duration `yaml:"readTimeout"`
+	WriteTimeout    time.Duration `yaml:"writeTimeout"`
+	IdleTimeout     time.Duration `yaml:"idleTimeout"`
+	MaxReceiveBytes int           `yaml:"maxReceiveBytes"`
+	MaxSendBytes    int           `yaml:"maxSendBytes"`
+}
+
+type TenderReadConfig struct {
+	QualificationVersion string `yaml:"qualificationVersion"`
+	Index                string `yaml:"index"`
+	MatchingPipeline     string `yaml:"matchingPipeline"`
 }
 
 type Schedule struct {
@@ -127,6 +146,30 @@ func DecodeConfigNode(node *yaml.Node) (*Config, error) {
 	}
 	if config.Metrics == nil {
 		config.Metrics = &metricserver.HTTPConfig{Address: ":9090"}
+	}
+	if config.API == nil {
+		config.API = &APIConfig{}
+	}
+	if config.API.Address == "" {
+		config.API.Address = ":8080"
+	}
+	if len(config.API.AllowedOrigins) == 0 {
+		config.API.AllowedOrigins = []string{"https://softline.ksg.rocks"}
+	}
+	if config.API.DefaultUserName == "" {
+		config.API.DefaultUserName = "Менеджер"
+	}
+	if config.API.ReadTimeout == 0 {
+		config.API.ReadTimeout = 10 * time.Second
+	}
+	if config.API.IdleTimeout == 0 {
+		config.API.IdleTimeout = 60 * time.Second
+	}
+	if config.API.MaxReceiveBytes == 0 {
+		config.API.MaxReceiveBytes = 4 << 20
+	}
+	if config.API.MaxSendBytes == 0 {
+		config.API.MaxSendBytes = 64 << 20
 	}
 	if config.Health.Address == "" {
 		config.Health.Address = ":8081"

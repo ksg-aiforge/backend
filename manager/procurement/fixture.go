@@ -1,3 +1,4 @@
+//nolint:goconst // Fixture wire values intentionally mirror the frontend schema.
 package procurement
 
 import (

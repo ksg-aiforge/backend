@@ -1,0 +1,290 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	procurementv1 "git.limits.run/ksg/ai_forge/backend/gen/procurement/v1"
+	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
+)
+
+type tenderReader struct {
+	query    manager.TenderReadQuery
+	list     manager.TenderReadResult
+	detail   manager.TenderDetail
+	found    bool
+	err      error
+	userName string
+}
+
+func (r *tenderReader) List(
+	ctx context.Context,
+	_ time.Time,
+	query manager.TenderReadQuery,
+) (manager.TenderReadResult, error) {
+
+	r.query = query
+	r.userName = UserName(ctx)
+	return r.list, r.err
+}
+
+func (r *tenderReader) Get(context.Context, time.Time, string) (manager.TenderDetail, bool, error) {
+	return r.detail, r.found, r.err
+}
+
+func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	summary := transportSummary(now)
+	reader := &tenderReader{
+		list: manager.TenderReadResult{
+			Items: []manager.TenderSummary{summary}, Total: 1, UpdatedAt: now.Add(-time.Minute),
+			Sources: []manager.TenderSourceStatus{}, Now: now,
+		},
+		detail: manager.TenderDetail{
+			TenderSummary: summary,
+			Items:         []manager.TenderItem{},
+			Files:         []manager.TenderFile{},
+			Proposal: manager.TenderProposal{System: manager.TenderProposalDraft{
+				Rows: []manager.TenderProposalRow{}, Payment: nil, DeliveryDate: nil, ValidUntil: nil,
+			}},
+			Comments: []manager.TenderFeedEntry{}, DecisionHistory: []manager.TenderDecision{}, Now: now,
+		},
+		found: true,
+	}
+	service, handler := testTenderHandler(t, reader, now)
+	require.NotNil(t, service)
+	httpServer := httptest.NewServer(handler)
+	t.Cleanup(httpServer.Close)
+
+	request, err := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodGet,
+		httpServer.URL+"/api/v1/tenders?source=tektorg&source=click&score=5&score=none&sort=offer:desc&page=2&pageSize=50",
+		nil,
+	)
+	require.NoError(t, err)
+	request.Header.Set("Origin", "https://softline.ksg.rocks")
+	request.Header.Set("X-User-Name", url.QueryEscape("Иван Иванов"))
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	require.Equal(t, "https://softline.ksg.rocks", response.Header.Get("Access-Control-Allow-Origin"))
+	body := decodeJSON(t, response.Body)
+	require.InDelta(t, 1, body["total"], 0)
+	require.Equal(t, now.Format(time.RFC3339), body["now"])
+	row := body["items"].([]any)[0].(map[string]any)
+	require.Nil(t, row["decision"])
+	require.Nil(t, row["score"])
+	require.Nil(t, row["offerRub"])
+	require.Equal(t, []any{}, body["sources"])
+	require.Equal(t, []string{"tektorg", "click"}, reader.query.Sources)
+	require.Equal(t, []string{"5", "none"}, reader.query.Scores)
+	require.Equal(t, manager.TenderSort{Key: "offer", Direction: "desc"}, reader.query.Sort)
+	require.Equal(t, 2, reader.query.Page)
+	require.Equal(t, 50, reader.query.PageSize)
+	require.Equal(t, "Иван Иванов", reader.userName)
+
+	detailResponse, err := http.Get(httpServer.URL + "/api/v1/tenders/id-1")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, detailResponse.StatusCode)
+	detail := decodeJSON(t, detailResponse.Body)
+	require.Equal(t, "id-1", detail["id"])
+	require.NotContains(t, detail, "tender")
+	require.Equal(t, []any{}, detail["items"])
+	require.Equal(t, []any{}, detail["comments"])
+	proposal := detail["proposal"].(map[string]any)
+	require.Nil(t, proposal["saved"])
+	system := proposal["system"].(map[string]any)
+	require.Nil(t, system["payment"])
+	require.Nil(t, system["deliveryDate"])
+	require.Nil(t, system["validUntil"])
+}
+
+func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	_, handler := testTenderHandler(t, &tenderReader{}, now)
+	preflight := httptest.NewRequest(http.MethodOptions, "/api/v1/tenders/id/status", nil)
+	preflight.Header.Set("Origin", "https://softline.ksg.rocks")
+	preflight.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	preflight.Header.Set("Access-Control-Request-Headers", "Content-Type, X-User-Name")
+	preflightResult := httptest.NewRecorder()
+	handler.ServeHTTP(preflightResult, preflight)
+	require.Equal(t, http.StatusNoContent, preflightResult.Code)
+	require.Contains(t, preflightResult.Header().Get("Access-Control-Allow-Headers"), "X-User-Name")
+
+	for _, route := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/tenders/id/status"},
+		{http.MethodGet, "/api/v1/tenders/export.xlsx"},
+		{http.MethodGet, "/api/v1/vendors"},
+		{http.MethodGet, "/api/v1/me"},
+		{http.MethodGet, "/api/v1/tenders/id/files/file/preview.pdf"},
+		{http.MethodGet, "/api/v1/tenders/id/files/file/original"},
+		{http.MethodPost, "/api/v1/tenders/id/decision"},
+		{http.MethodPost, "/api/v1/tenders"},
+	} {
+		stub := httptest.NewRecorder()
+		handler.ServeHTTP(stub, httptest.NewRequest(route.method, route.path, nil))
+		require.Equal(t, http.StatusNotImplemented, stub.Code, route)
+		require.Equal(t, "not_implemented", decodeJSONBytes(t, stub.Body.Bytes())["code"])
+	}
+
+	unknown := httptest.NewRecorder()
+	handler.ServeHTTP(unknown, httptest.NewRequest(http.MethodGet, "/api/v1/unknown", nil))
+	require.Equal(t, http.StatusNotFound, unknown.Code)
+	require.Equal(t, "not_found", decodeJSONBytes(t, unknown.Body.Bytes())["code"])
+
+	invalidUser := httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil)
+	invalidUser.Header.Set("X-User-Name", "%FF")
+	invalidUserResult := httptest.NewRecorder()
+	handler.ServeHTTP(invalidUserResult, invalidUser)
+	require.Equal(t, http.StatusBadRequest, invalidUserResult.Code)
+}
+
+func TestTenderHandlerServesNativeGRPCOverSameH2CListener(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	summary := transportSummary(now)
+	reader := &tenderReader{found: true, detail: manager.TenderDetail{
+		TenderSummary: summary, Items: []manager.TenderItem{}, Files: []manager.TenderFile{},
+		Proposal: manager.TenderProposal{System: manager.TenderProposalDraft{Rows: []manager.TenderProposalRow{}}},
+		Comments: []manager.TenderFeedEntry{}, DecisionHistory: []manager.TenderDecision{}, Now: now,
+	}}
+	service := NewTenderServer(reader, func() time.Time { return now })
+	grpcServer := grpc.NewServer()
+	procurementv1.RegisterTenderAPIServer(grpcServer, service)
+	handler, err := NewHandler(t.Context(), service, grpcServer, nil, "Менеджер")
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	httpServer := &http.Server{Handler: h2c.NewHandler(handler, &http2.Server{})}
+	go func() { _ = httpServer.Serve(listener) }()
+	t.Cleanup(func() { _ = httpServer.Shutdown(context.Background()) })
+
+	connection, err := grpc.NewClient(
+		listener.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = connection.Close() })
+	client := procurementv1.NewTenderAPIClient(connection)
+	response, err := client.Ping(t.Context(), &procurementv1.PingRequest{})
+	require.NoError(t, err)
+	require.Equal(t, now, response.GetNow().AsTime())
+	grpcDetail, err := client.GetTender(t.Context(), &procurementv1.GetTenderRequest{Id: "id-1"})
+	require.NoError(t, err)
+	require.Equal(t, "id-1", grpcDetail.GetTender().GetId())
+	httpResponse, err := http.Get("http://" + listener.Addr().String() + "/api/v1/tenders/id-1")
+	require.NoError(t, err)
+	require.Equal(t, "id-1", decodeJSON(t, httpResponse.Body)["id"])
+}
+
+func TestTenderHandlerCarriesTenThousandRowsWithinClientTimeout(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	items := make([]manager.TenderSummary, 10_000)
+	for i := range items {
+		items[i] = transportSummary(now)
+		items[i].ID = fmt.Sprintf("id-%05d", i)
+	}
+	reader := &tenderReader{list: manager.TenderReadResult{
+		Items: items, Total: len(items), UpdatedAt: now, Sources: []manager.TenderSourceStatus{}, Now: now,
+	}}
+	service := NewTenderServer(reader, func() time.Time { return now })
+	grpcServer := grpc.NewServer(grpc.MaxSendMsgSize(64 << 20))
+	procurementv1.RegisterTenderAPIServer(grpcServer, service)
+	handler, err := NewHandler(t.Context(), service, grpcServer, nil, "Менеджер")
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	httpServer := &http.Server{Handler: h2c.NewHandler(handler, &http2.Server{})}
+	go func() { _ = httpServer.Serve(listener) }()
+	t.Cleanup(func() { _ = httpServer.Shutdown(context.Background()) })
+
+	connection, err := grpc.NewClient(
+		listener.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = connection.Close() })
+	requestCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	response, err := procurementv1.NewTenderAPIClient(connection).ListTenders(
+		requestCtx,
+		&procurementv1.ListTendersRequest{Page: 1, PageSize: 10_000},
+	)
+	require.NoError(t, err)
+	require.Len(t, response.GetItems(), 10_000)
+}
+
+func testTenderHandler(t *testing.T, reader *tenderReader, now time.Time) (*TenderServer, http.Handler) {
+	t.Helper()
+	service := NewTenderServer(reader, func() time.Time { return now })
+	grpcServer := grpc.NewServer()
+	procurementv1.RegisterTenderAPIServer(grpcServer, service)
+	handler, err := NewHandler(
+		t.Context(), service, grpcServer, []string{"https://softline.ksg.rocks"}, "Менеджер",
+	)
+	require.NoError(t, err)
+	return service, handler
+}
+
+func transportSummary(now time.Time) manager.TenderSummary {
+	return manager.TenderSummary{
+		ID:          "id-1",
+		Listings:    []manager.TenderListing{{Source: "tektorg", Number: "42", URL: "https://example.test"}},
+		Title:       "Tender",
+		Customer:    manager.TenderCustomer{Name: "Customer"},
+		NMC:         manager.TenderNMC{AmountRub: nil, State: "absent", VAT: "unknown"},
+		PublishedAt: now.Add(-time.Hour),
+		DeadlineAt:  now.Add(time.Hour),
+		Status:      "processing",
+		Admission: manager.TenderAdmission{
+			State:      "review",
+			Reason:     "pending",
+			Conditions: []manager.TenderAdmissionCondition{},
+		},
+		ScoreConditions: []manager.TenderScoreCondition{
+			{Code: "prepayment", Verdict: "unknown"}, {Code: "by_invoice", Verdict: "unknown"},
+			{Code: "no_attached_spec", Verdict: "unknown"}, {Code: "time_to_submit", Verdict: "unknown"},
+			{Code: "time_to_deliver", Verdict: "unknown"},
+		},
+		ScoreExplanation: "pending",
+		Payment:          manager.TenderPayment{Kind: "unknown", Days: nil},
+		QuotePrep:        "not_started",
+		Recommendation:   "check",
+		Risks:            []string{},
+		Vendors:          []string{},
+		ContractFormat:   "unknown",
+	}
+}
+
+func decodeJSON(t *testing.T, body io.ReadCloser) map[string]any {
+	t.Helper()
+	defer func() { require.NoError(t, body.Close()) }()
+	data, err := io.ReadAll(body)
+	require.NoError(t, err)
+	return decodeJSONBytes(t, data)
+}
+
+func decodeJSONBytes(t *testing.T, data []byte) map[string]any {
+	t.Helper()
+	var value map[string]any
+	require.NoError(t, json.Unmarshal(data, &value), string(data))
+	return value
+}
