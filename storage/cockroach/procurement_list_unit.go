@@ -37,7 +37,7 @@ func tenderListUnits(
 	if card.Deadline == nil {
 		return nil
 	}
-	publicSource := tenderListSourceValue(card.Key.Source)
+	publicSource := listing.SourceValue(card.Key.Source)
 	var publishedNano *int64
 	if card.PublishedAt != nil {
 		value := card.PublishedAt.UnixNano()
@@ -79,7 +79,7 @@ func tenderListUnits(
 			NMC:            tenderListCardNMC(unitCard),
 			LotNumber:      lotNumber,
 			SearchText:     strings.ToLower(strings.Join([]string{title, customer, card.Number}, " ")),
-			SourceSort:     listing.TextSortKey(tenderListSourceLabel(publicSource)),
+			SourceSort:     listing.TextSortKey(listing.SourceLabel(publicSource)),
 			TitleSort:      listing.TextSortKey(title),
 			CustomerSort:   listing.TextSortKey(customer),
 			ContractFormat: qualification.ContractFormat(card.Properties),
@@ -199,26 +199,4 @@ func tenderListRUB(currency string) bool {
 	default:
 		return false
 	}
-}
-
-func tenderListSourceValue(source string) string {
-	switch source {
-	case "clickmarket":
-		return "click"
-	case "sberb2b":
-		return "sber"
-	default:
-		return source
-	}
-}
-
-func tenderListSourceLabel(source string) string {
-	labels := map[string]string{
-		"tektorg": "ТЭК-Торг", "click": "Click", "bidzaar": "Bidzaar", "rts": "РТС",
-		"mosreg": "Мосрег", "sber": "Сбербанк", "roseltorg": "Росэлторг", "fabrikant": "Фабрикант",
-	}
-	if label := labels[source]; label != "" {
-		return label
-	}
-	return source
 }
