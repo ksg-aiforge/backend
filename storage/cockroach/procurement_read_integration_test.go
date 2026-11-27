@@ -138,7 +138,7 @@ func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testi
 	for _, procedure := range legacy {
 		if procedure.Key == selected["saved"].Key {
 			require.True(t, procedure.QualificationPending)
-			require.Equal(t, selected["saved"].Admissions, procedure.Admissions, "pending keeps stable lot IDs")
+			require.Empty(t, procedure.Admissions, "pending units come from the compact current card")
 		}
 	}
 	_, err = store.db.ExecContext(ctx, `

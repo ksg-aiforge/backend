@@ -70,23 +70,8 @@ type tenderListBaseRow struct {
 	ExternalID           string                     `db:"external_id"`
 	Status               entities.ProcurementStatus `db:"status"`
 	CardVersion          string                     `db:"card_version"`
-	Number               string                     `db:"number"`
-	URL                  string                     `db:"url"`
-	Channel              string                     `db:"channel"`
-	CardURL              string                     `db:"card_url"`
-	Title                string                     `db:"title"`
-	OriginalStatus       string                     `db:"original_status"`
-	PublishedAt          *time.Time                 `db:"published_at"`
-	InitialPrice         *string                    `db:"initial_price"`
-	SmallBusinessesOnly  *bool                      `db:"small_businesses_only"`
-	CustomerName         string                     `db:"customer_name"`
-	Deadline             *time.Time                 `db:"deadline"`
-	Kind                 string                     `db:"kind"`
-	Organizer            []byte                     `db:"organizer"`
-	Price                *string                    `db:"price"`
-	Currency             string                     `db:"currency"`
+	Card                 []byte                     `db:"card"`
 	ContractFormat       string                     `db:"contract_format"`
-	Partial              bool                       `db:"partial"`
 	SeparateLots         bool                       `db:"separate_lots"`
 	SnapshotReady        bool                       `db:"snapshot_ready"`
 	InputVersion         string                     `db:"input_version"`
@@ -104,17 +89,6 @@ type tenderListDocumentFact struct {
 	ExternalID  string `db:"external_id"`
 	LotID       string `db:"lot_id"`
 	HasTechSpec bool   `db:"has_tech_spec"`
-}
-
-type tenderListLotRow struct {
-	Source         string  `db:"source"`
-	ExternalID     string  `db:"external_id"`
-	ID             string  `db:"id"`
-	Number         string  `db:"number"`
-	Subject        string  `db:"subject"`
-	Price          *string `db:"price"`
-	OriginalStatus string  `db:"original_status"`
-	Customers      []byte  `db:"customers"`
 }
 
 func (s *Storage) ReadTenderProcedures(
@@ -145,7 +119,7 @@ func (s *Storage) ReadTenderProcedure(
 
 // ReadTenderListProcedures projects only compact fields used by list summaries.
 //
-//nolint:gocognit,funlen // Three compact batches are assembled without loading detail payloads.
+//nolint:gocognit // Compact batches are assembled without loading detail payloads.
 func (s *Storage) ReadTenderListProcedures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
@@ -161,18 +135,9 @@ func (s *Storage) ReadTenderListProcedures(
 			return nil, fmt.Errorf("tender list snapshot is unavailable for %s/%s", row.Source, row.ExternalID)
 		}
 	}
-	lots, err := s.readTenderListLots(ctx)
-	if err != nil {
-		return nil, err
-	}
 	documentFacts, err := s.readTenderListDocumentFacts(ctx)
 	if err != nil {
 		return nil, err
-	}
-	lotsByKey := make(map[entities.ProcurementKey][]tenderListLotRow)
-	for _, lot := range lots {
-		key := entities.ProcurementKey{Source: lot.Source, ExternalID: lot.ExternalID}
-		lotsByKey[key] = append(lotsByKey[key], lot)
 	}
 	documentsByKey := make(map[entities.ProcurementKey]map[string]bool)
 	for _, fact := range documentFacts {
@@ -186,7 +151,7 @@ func (s *Storage) ReadTenderListProcedures(
 	byKey := make(map[entities.ProcurementKey]*entities.ProcurementReadProcedure, len(rows))
 	for _, row := range rows {
 		key := entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}
-		card, cardErr := tenderListCard(row, lotsByKey[key])
+		card, cardErr := tenderListCard(row)
 		if cardErr != nil {
 			return nil, fmt.Errorf("projecting tender list card %s/%s: %w", row.Source, row.ExternalID, cardErr)
 		}
@@ -432,41 +397,19 @@ func (s *Storage) readTenderListBaseRows(
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
 		SELECT p.source, p.external_id, p.status, p.last_seen,
 			coalesce(p.card_hash, '') AS card_version,
-			coalesce(projected.card->>'number', '') AS number,
-			coalesce(projected.card->>'url', '') AS url,
-			coalesce(projected.card->>'channel', '') AS channel,
-			coalesce(projected.card->>'cardUrl', '') AS card_url,
-			coalesce(projected.card->>'title', '') AS title,
-			coalesce(projected.card->>'originalStatus', '') AS original_status,
-			nullif(projected.card->>'publishedAt', '')::TIMESTAMPTZ AS published_at,
-			projected.card->>'initialPrice' AS initial_price,
-			(projected.card->>'smallBusinessesOnly')::BOOL AS small_businesses_only,
-			coalesce(projected.card->>'customerName', '') AS customer_name,
-			nullif(projected.card->>'deadline', '')::TIMESTAMPTZ AS deadline,
-			coalesce(projected.card->>'kind', '') AS kind,
-			coalesce(projected.card->'organizer', '{}'::JSONB) AS organizer,
-			projected.card->>'price' AS price,
-			coalesce(projected.card->>'currency', '') AS currency,
+			projected.card,
 			coalesce(projected.read->>'contractFormat', 'unknown') AS contract_format,
-			coalesce((projected.card->>'partial')::BOOL, false) AS partial,
 			coalesce((projected.read->>'separateLots')::BOOL, false) AS separate_lots,
 			(coalesce(p.card_hash, '') = '' OR projected.read IS NOT NULL) AS snapshot_ready,
 			coalesce(q.input_version, '') AS input_version,
 			coalesce(q.pipeline_version, '') AS qualification_version,
-			coalesce(q.admission, 'null'::JSONB) AS admission, p.analysis_pending,
+			CASE WHEN p.analysis_pending = false AND q.source IS NOT NULL
+				AND ($1 = '' OR q.pipeline_version = $1) AND q.admission IS NOT NULL AND q.retry_at IS NULL
+				THEN q.admission ELSE 'null'::JSONB END AS admission,
+			p.analysis_pending,
 			(p.analysis_pending IS DISTINCT FROM false OR q.source IS NULL OR ($1 <> '' AND q.pipeline_version <> $1)
 				OR q.admission IS NULL OR q.retry_at IS NOT NULL) AS qualification_pending,
-			CASE WHEN p.qualification_summary IS NOT NULL THEN
-				((p.qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (p.summary - 'updatedAt')
-			ELSE (card_work.retry_at IS NOT NULL OR card_work.last_error IS NOT NULL) AND (
-				p.next_refresh IS NOT NULL OR coalesce(p.summary->>'status' <> p.status, false)
-				OR coalesce(p.summary->>'title' <> projected.card->>'title', false)
-				OR coalesce(p.summary->>'deadline' <> projected.card->>'deadline', false)
-				OR coalesce(p.summary->>'initialPrice' <> projected.card->>'initialPrice', false)
-				OR coalesce(p.summary->>'smallBusinessesOnly' <> projected.card->>'smallBusinessesOnly', false)
-			) END AS card_changed,
-			(card_work.source IS NOT NULL AND card_work.retry_at IS NULL AND card_work.last_error IS NOT NULL
-				AND (p.card_hash IS NULL OR p.card_hash = '')) AS card_unavailable
+			false AS card_changed, false AS card_unavailable
 		FROM procurement p
 		CROSS JOIN LATERAL (
 			SELECT p.qualification_summary->'read' AS read,
@@ -474,35 +417,11 @@ func (s *Storage) readTenderListBaseRows(
 		) AS projected
 		LEFT JOIN procurement_qualification q
 		  ON (q.source, q.external_id) = (p.source, p.external_id)
-		LEFT JOIN procurement_work card_work
-		  ON (card_work.source,card_work.external_id,card_work.stage,card_work.file_key) =
-		     (p.source,p.external_id,'card','')
 		WHERE p.status IN ('open', 'unknown')
 		ORDER BY p.source, p.external_id
 	`, qualificationVersion)
 	if err != nil {
 		return nil, fmt.Errorf("projecting tender list procedures: %w", err)
-	}
-	return rows, nil
-}
-
-func (s *Storage) readTenderListLots(ctx context.Context) ([]tenderListLotRow, error) {
-	var rows []tenderListLotRow
-	err := s.connection(ctx).SelectContext(ctx, &rows, `
-		SELECT p.source, p.external_id,
-			coalesce(lot->>'id', '') AS id, coalesce(lot->>'number', '') AS number,
-			coalesce(lot->>'subject', '') AS subject, lot->>'price' AS price,
-			coalesce(lot->>'originalStatus', '') AS original_status,
-			coalesce(lot->'customers', '[]'::JSONB) AS customers
-		FROM procurement p
-		CROSS JOIN LATERAL jsonb_array_elements(
-			coalesce(coalesce(p.qualification_summary->'read'->'card', p.summary)->'lots', '[]'::JSONB)
-		) WITH ORDINALITY AS expanded(lot, ordinal)
-		WHERE p.status IN ('open', 'unknown')
-		ORDER BY p.source, p.external_id, ordinal
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("projecting tender list lots: %w", err)
 	}
 	return rows, nil
 }
@@ -549,35 +468,13 @@ func (s *Storage) readTenderListDocumentFacts(ctx context.Context) ([]tenderList
 	return rows, nil
 }
 
-func tenderListCard(
-	row tenderListBaseRow,
-	lots []tenderListLotRow,
-) (entities.ProcurementCard, error) {
-
+func tenderListCard(row tenderListBaseRow) (entities.ProcurementCard, error) {
 	key := entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}
-	card := entities.ProcurementCard{
-		ProcurementSummary: entities.ProcurementSummary{
-			Key: key, Number: row.Number, URL: row.URL, Channel: row.Channel, CardURL: row.CardURL,
-			Title: row.Title, Status: row.Status, OriginalStatus: row.OriginalStatus,
-			PublishedAt: row.PublishedAt, InitialPrice: row.InitialPrice,
-			SmallBusinessesOnly: row.SmallBusinessesOnly, CustomerName: row.CustomerName, Deadline: row.Deadline,
-		},
-		Kind: row.Kind, Price: row.Price, Currency: row.Currency, Partial: row.Partial,
-		Lots: make([]entities.ProcurementLot, 0, len(lots)),
+	var card entities.ProcurementCard
+	if err := json.Unmarshal(row.Card, &card); err != nil {
+		return entities.ProcurementCard{}, fmt.Errorf("decoding tender list card: %w", err)
 	}
-	if err := json.Unmarshal(row.Organizer, &card.Organizer); err != nil {
-		return entities.ProcurementCard{}, fmt.Errorf("decoding tender list organizer: %w", err)
-	}
-	for _, rowLot := range lots {
-		lot := entities.ProcurementLot{
-			ID: rowLot.ID, Number: rowLot.Number, Subject: rowLot.Subject,
-			Price: rowLot.Price, OriginalStatus: rowLot.OriginalStatus,
-		}
-		if err := json.Unmarshal(rowLot.Customers, &lot.Customers); err != nil {
-			return entities.ProcurementCard{}, fmt.Errorf("decoding tender list lot customers: %w", err)
-		}
-		card.Lots = append(card.Lots, lot)
-	}
+	card.Key, card.Status = key, row.Status
 	return card, nil
 }
 
