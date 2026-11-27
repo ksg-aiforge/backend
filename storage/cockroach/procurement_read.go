@@ -322,7 +322,7 @@ func (s *Storage) readTenderListBaseRows(
 					SELECT 1 FROM jsonb_each_text(
 						coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)
 					) AS property
-					WHERE lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%договор%'
+					WHERE lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%договор%'
 					  AND (lower(property.key || ' ' || property.value) LIKE '%заказчик%'
 					       OR lower(property.key || ' ' || property.value) LIKE '%покупател%')
 				) THEN 'customer_template'
@@ -330,7 +330,7 @@ func (s *Storage) readTenderListBaseRows(
 					SELECT 1 FROM jsonb_each_text(
 						coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)
 					) AS property
-					WHERE lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%договор%'
+					WHERE lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%договор%'
 					  AND (lower(property.key || ' ' || property.value) LIKE '%поставщик%'
 					       OR lower(property.key || ' ' || property.value) LIKE '%наш шаблон%')
 				) THEN 'supplier_template'
@@ -338,9 +338,9 @@ func (s *Storage) readTenderListBaseRows(
 					SELECT 1 FROM jsonb_each_text(
 						coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)
 					) AS property
-					WHERE lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%по счет%'
-					   OR (lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%счет%'
-					       AND lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%без договор%')
+					WHERE lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%по счет%'
+					   OR (lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%счет%'
+					       AND lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%без договор%')
 				) THEN 'by_invoice'
 				ELSE 'unknown'
 			END AS contract_format,
@@ -406,10 +406,10 @@ func (s *Storage) readTenderListDocumentFacts(ctx context.Context) ([]tenderList
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
 		SELECT f.source, f.external_id, coalesce(f.file->>'lotId', '') AS lot_id,
 			bool_or(
-				lower(replace(coalesce(f.file->>'name', ''), 'ё', 'е')) LIKE '%техническ%'
-				OR lower(replace(coalesce(f.file->>'name', ''), 'ё', 'е')) LIKE '%техзадан%'
-				OR lower(replace(coalesce(f.file->>'name', ''), 'ё', 'е')) ~
-				   '(^|[^а-яa-z])(тз|т\\.з\\.)([^а-яa-z]|$)'
+				lower(replace(replace(coalesce(f.file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) LIKE '%техническ%'
+				OR lower(replace(replace(coalesce(f.file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) LIKE '%техзадан%'
+				OR lower(replace(replace(coalesce(f.file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) ~
+				   '(^|[^[:alnum:]])тз([^[:alnum:]]|$)'
 			) AS has_tech_spec
 		FROM procurement_file f
 		JOIN procurement p ON (p.source,p.external_id) = (f.source,f.external_id)
@@ -808,6 +808,12 @@ func (s *Storage) projectTenderVendors(
 
 var techSpecName = regexp.MustCompile(`(^|[^[:alnum:]])тз([^[:alnum:]]|$)`)
 
+func tenderDocumentHasTechSpec(name string) bool {
+	name = strings.ReplaceAll(strings.ToLower(name), "ё", "е")
+	return strings.Contains(name, "техническ") || strings.Contains(name, "техзадан") ||
+		techSpecName.MatchString(name)
+}
+
 func tenderHasTechSpec(
 	card entities.ProcurementCard,
 	documents []entities.QualificationDocument,
@@ -821,10 +827,7 @@ func tenderHasTechSpec(
 			continue
 		}
 		considered++
-		name := strings.ToLower(strings.ReplaceAll(document.File.Name, "ё", "е"))
-		if strings.Contains(name, "техническ") || strings.Contains(name, "техзадан") ||
-			techSpecName.MatchString(name) {
-
+		if tenderDocumentHasTechSpec(document.File.Name) {
 			value := true
 			return &value
 		}

@@ -769,21 +769,26 @@ func tenderDeadlineTZVerified(source string) bool {
 }
 
 func tenderContractFormat(card entities.ProcurementCard) string {
+	customerTemplate, supplierTemplate, byInvoice := false, false, false
 	for key, value := range card.Properties {
 		text := strings.ToLower(strings.ReplaceAll(key+" "+value, "ё", "е"))
-		switch {
-		case strings.Contains(text, "договор") &&
-			(strings.Contains(text, "заказчик") || strings.Contains(text, "покупател")):
-			return "customer_template"
-		case strings.Contains(text, "договор") &&
-			(strings.Contains(text, "поставщик") || strings.Contains(text, "наш шаблон")):
-			return "supplier_template"
-		case strings.Contains(text, "по счет") ||
-			(strings.Contains(text, "счет") && strings.Contains(text, "без договор")):
-			return "by_invoice"
-		}
+		customerTemplate = customerTemplate || strings.Contains(text, "договор") &&
+			(strings.Contains(text, "заказчик") || strings.Contains(text, "покупател"))
+		supplierTemplate = supplierTemplate || strings.Contains(text, "договор") &&
+			(strings.Contains(text, "поставщик") || strings.Contains(text, "наш шаблон"))
+		byInvoice = byInvoice || strings.Contains(text, "по счет") ||
+			(strings.Contains(text, "счет") && strings.Contains(text, "без договор"))
 	}
-	return "unknown"
+	switch {
+	case customerTemplate:
+		return "customer_template"
+	case supplierTemplate:
+		return "supplier_template"
+	case byInvoice:
+		return "by_invoice"
+	default:
+		return "unknown"
+	}
 }
 
 func tenderQuotePrep(

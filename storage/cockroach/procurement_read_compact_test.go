@@ -10,6 +10,25 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/entities"
 )
 
+type tenderTechSpecCase struct {
+	name string
+	want bool
+}
+
+func tenderTechSpecCases() []tenderTechSpecCase {
+	return []tenderTechSpecCase{
+		{name: "ТЗ", want: true},
+		{name: "Документ_ТЗ_final.pdf", want: true},
+		{name: "тз-описание.docx", want: true},
+		{name: "Техническое задание.pdf", want: true},
+		{name: "ТЁХЗАДАНИЕ.doc", want: true},
+		{name: "т.з..pdf", want: false},
+		{name: "атз.pdf", want: true},
+		{name: "тз1.pdf", want: false},
+		{name: "1тз.pdf", want: false},
+	}
+}
+
 func TestTenderListCardMapsSummaryFieldsWithoutHeavyDetails(t *testing.T) {
 	published := time.Date(2026, 11, 27, 8, 0, 0, 0, time.UTC)
 	deadline := published.Add(8 * time.Hour)
@@ -55,4 +74,84 @@ func TestTenderListCompactQueries(t *testing.T) {
 	_ = rows
 	_ = lots
 	_ = documents
+
+	tests := tenderTechSpecCases()
+	names := make([]string, 0, len(tests))
+	for _, test := range tests {
+		names = append(names, test.name)
+	}
+	var classified []struct {
+		Name        string `db:"name"`
+		HasTechSpec bool   `db:"has_tech_spec"`
+	}
+	err = store.db.SelectContext(t.Context(), &classified, `
+		SELECT name,
+			lower(replace(replace(name, 'ё', 'е'), 'Ё', 'Е')) LIKE '%техническ%'
+			OR lower(replace(replace(name, 'ё', 'е'), 'Ё', 'Е')) LIKE '%техзадан%'
+			OR lower(replace(replace(name, 'ё', 'е'), 'Ё', 'Е')) ~ '(^|[^[:alnum:]])тз([^[:alnum:]]|$)'
+			AS has_tech_spec
+		FROM unnest($1::STRING[]) AS names(name)
+	`, names)
+	require.NoError(t, err)
+	byName := make(map[string]bool, len(classified))
+	for _, row := range classified {
+		byName[row.Name] = row.HasTechSpec
+	}
+	for _, test := range tests {
+		require.Equal(t, test.want, byName[test.name], test.name)
+	}
+
+	contractCases := []struct {
+		properties map[string]string
+		want       string
+	}{
+		{properties: map[string]string{}, want: "unknown"},
+		{properties: map[string]string{"Оплата": "по счёту"}, want: "by_invoice"},
+		{
+			properties: map[string]string{"Оплата": "по счету", "Договор": "наш шаблон поставщика"},
+			want:       "supplier_template",
+		},
+		{
+			properties: map[string]string{
+				"Оплата": "по счету", "Поставщик": "договор по нашему шаблону",
+				"Заказчик": "договор по шаблону покупателя",
+			},
+			want: "customer_template",
+		},
+	}
+	for _, test := range contractCases {
+		properties, marshalErr := json.Marshal(test.properties)
+		require.NoError(t, marshalErr)
+		var got string
+		err = store.db.GetContext(t.Context(), &got, `
+			SELECT CASE
+				WHEN EXISTS (SELECT 1 FROM jsonb_each_text($1::JSONB) AS property
+					WHERE lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%договор%'
+					  AND (lower(property.key || ' ' || property.value) LIKE '%заказчик%'
+					       OR lower(property.key || ' ' || property.value) LIKE '%покупател%'))
+					THEN 'customer_template'
+				WHEN EXISTS (SELECT 1 FROM jsonb_each_text($1::JSONB) AS property
+					WHERE lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%договор%'
+					  AND (lower(property.key || ' ' || property.value) LIKE '%поставщик%'
+					       OR lower(property.key || ' ' || property.value) LIKE '%наш шаблон%'))
+					THEN 'supplier_template'
+				WHEN EXISTS (SELECT 1 FROM jsonb_each_text($1::JSONB) AS property
+					WHERE lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%по счет%'
+					   OR (lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%счет%'
+					       AND lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%без договор%'))
+					THEN 'by_invoice'
+				ELSE 'unknown'
+			END
+		`, string(properties))
+		require.NoError(t, err)
+		require.Equal(t, test.want, got)
+	}
+}
+
+func TestTenderDocumentHasTechSpecMatchesQualificationBoundary(t *testing.T) {
+	for _, test := range tenderTechSpecCases() {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, tenderDocumentHasTechSpec(test.name))
+		})
+	}
 }

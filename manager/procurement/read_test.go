@@ -331,6 +331,39 @@ func TestTenderQuotePrepUsesQualificationEvidenceCeiling(t *testing.T) {
 	}, card, admission))
 }
 
+func TestTenderContractFormatUsesDeterministicPriority(t *testing.T) {
+	tests := []struct {
+		name       string
+		properties map[string]string
+		want       string
+	}{
+		{name: "unknown", properties: nil, want: "unknown"},
+		{name: "invoice normalizes yo", properties: map[string]string{"Оплата": "Работа по счёту"}, want: "by_invoice"},
+		{
+			name: "supplier beats invoice",
+			properties: map[string]string{
+				"Оплата": "по счету", "Договор": "используется наш шаблон поставщика",
+			},
+			want: "supplier_template",
+		},
+		{
+			name: "customer beats all",
+			properties: map[string]string{
+				"Оплата": "по счету", "Поставщик": "договор по нашему шаблону",
+				"Заказчик": "договор по шаблону покупателя",
+			},
+			want: "customer_template",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			for range 100 {
+				require.Equal(t, test.want, tenderContractFormat(entities.ProcurementCard{Properties: test.properties}))
+			}
+		})
+	}
+}
+
 func TestTenderReadManagerPagesTenThousandAfterFullSort(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	procedures := make([]entities.ProcurementReadProcedure, 10_001)
