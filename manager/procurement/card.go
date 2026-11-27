@@ -40,6 +40,12 @@ func (m *Manager) processCard(
 	card.AttachmentsComplete = card.AttachmentsComplete && !card.Partial
 	card.Raw = raw
 	now := time.Now().UTC()
+	if claim.CurrentStatus == entities.ProcurementStatusAwaitingOpen &&
+		(card.Status == entities.ProcurementStatusUnknown ||
+			card.Status == entities.ProcurementStatusOpen && card.SubmissionClosed(now)) {
+
+		card.Status = entities.ProcurementStatusAwaitingOpen
+	}
 	setRefresh(&card, settings, now)
 
 	if err = m.store.SaveProcurementCard(ctx, claim, card); err != nil {
@@ -50,19 +56,25 @@ func (m *Manager) processCard(
 }
 
 func setRefresh(card *entities.ProcurementCard, settings Settings, now time.Time) {
+	card.Status = card.StatusForImport(now)
 	if card.Status == entities.ProcurementStatusClosed {
 		return
 	}
 	if card.Deadline != nil {
 		if !card.Deadline.After(now) {
-			card.Status = entities.ProcurementStatusUnconfirmed
+			if card.Status == entities.ProcurementStatusAwaitingOpen {
+				card.RefreshAt = nil
+			} else {
+				card.Status = entities.ProcurementStatusUnconfirmed
+			}
 			return
 		}
 
 		card.RefreshAt = card.Deadline
 	}
 	if card.Partial || !settings.Connector.Capabilities().UpdatesKnownRecords ||
-		card.Status == entities.ProcurementStatusUnknown || len(card.Files) > 0 {
+		card.Status == entities.ProcurementStatusUnknown || card.Status == entities.ProcurementStatusAwaitingOpen ||
+		len(card.Files) > 0 {
 
 		recheck := now.Add(settings.RefreshInterval)
 		if card.RefreshAt == nil || card.RefreshAt.After(recheck) {

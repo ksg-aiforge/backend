@@ -45,7 +45,7 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 			SELECT source, external_id,
 				coalesce(qualification_summary->'read' ? 'techSpecLots', false) AS tech_spec_ready
 			FROM procurement
-			WHERE (source, external_id) > ($1, $2)
+			WHERE status <> 'awaiting_open' AND (source, external_id) > ($1, $2)
 			ORDER BY source, external_id LIMIT $3
 		`, cursor.Source, cursor.ExternalID, limit); err != nil {
 			return fmt.Errorf("listing qualification candidates: %w", err)
@@ -293,10 +293,10 @@ func (s *Storage) ListTenderStateKeys(
 func (s *Storage) RebuildTenderState(
 	ctx context.Context,
 	key entities.ProcurementKey,
-	pipeline string,
+	settings entities.ProcurementFixtureSettings,
 ) error {
 
-	if pipeline == "" {
+	if settings.QualificationVersion == "" {
 		return errors.New("qualification pipeline version is required")
 	}
 	return s.RunInTx(ctx, func(ctx context.Context) error {
@@ -311,7 +311,7 @@ func (s *Storage) RebuildTenderState(
 		if err != nil {
 			return fmt.Errorf("locking tender state: %w", err)
 		}
-		input, err := s.qualificationInput(ctx, key, pipeline)
+		input, err := s.qualificationInput(ctx, key, settings.QualificationVersion)
 		if err != nil {
 			return err
 		}
@@ -319,12 +319,17 @@ func (s *Storage) RebuildTenderState(
 			if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card, input.Documents); err != nil {
 				return err
 			}
+		} else if err = s.saveTenderListSummaryUnit(ctx, input.Card.ProcurementSummary); err != nil {
+			return err
 		}
 		current, err := s.qualificationResultCurrent(ctx, input)
 		if err != nil {
 			return err
 		}
-		return s.setTenderAnalysisPending(ctx, input.Key, !current)
+		if err = s.setTenderAnalysisPending(ctx, input.Key, !current); err != nil {
+			return err
+		}
+		return s.rebuildTenderListMatchingState(ctx, input.Key, settings)
 	})
 }
 
@@ -343,7 +348,8 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 		err := s.connection(ctx).GetContext(ctx, &row, `
 			WITH due AS (
 				SELECT q.source, q.external_id FROM procurement_qualification q
-				WHERE q.pipeline_version = $1 AND q.retry_at <= now() AND q.attempts < 3
+				JOIN procurement p USING (source, external_id)
+				WHERE p.status <> 'awaiting_open' AND q.pipeline_version = $1 AND q.retry_at <= now() AND q.attempts < 3
 				  AND (q.lease_until IS NULL OR q.lease_until <= now())
 				ORDER BY q.retry_at, q.source, q.external_id LIMIT 1
 			)
@@ -418,6 +424,9 @@ func (s *Storage) SaveQualification(
 		}
 		if changed != 1 {
 			return storage.ErrStaleQualification
+		}
+		if err = s.rebuildTenderListAdmissionState(ctx, input.Key); err != nil {
+			return err
 		}
 		return s.setTenderAnalysisPending(ctx, input.Key, retryAt != nil)
 	})

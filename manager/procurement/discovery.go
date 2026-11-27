@@ -27,11 +27,16 @@ func (m *Manager) Poll(ctx context.Context, id string, mode entities.Procurement
 	}
 
 	complete, err := m.readPages(ctx, settings, poll)
+	outcome := entities.ProcurementPollResult{Complete: complete && err == nil}
+	outcome.Interrupted = errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled)
+	if err != nil && !outcome.Interrupted {
+		outcome.ErrorCode = pollErrorCode(err)
+	}
 
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	finishErr := m.store.FinishProcurementPoll(closeCtx, poll, complete && err == nil)
+	finishErr := m.store.FinishProcurementPoll(closeCtx, poll, outcome)
 	err = errors.Join(err, finishErr)
 	m.observePoll(poll, err)
 	if err != nil {
@@ -39,6 +44,20 @@ func (m *Manager) Poll(ctx context.Context, id string, mode entities.Procurement
 	}
 
 	return true, nil
+}
+
+func pollErrorCode(err error) string {
+	var response *source.HTTPError
+	switch {
+	case errors.As(err, &response):
+		return fmt.Sprintf("http_%d", response.Status)
+	case errors.Is(err, source.ErrBodyTooLarge):
+		return "size_limit"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "source_or_storage_error"
+	}
 }
 
 func (m *Manager) beginPoll(
@@ -115,6 +134,10 @@ func (m *Manager) readPage(
 		pageErr = errors.New("source returned an invalid next cursor")
 	}
 	if pageErr == nil {
+		now := time.Now()
+		for i := range page.Observations {
+			page.Observations[i].Status = page.Observations[i].StatusForImport(now)
+		}
 		cutoff := query.PublishedSince
 		if query.From.After(cutoff) {
 			cutoff = query.From

@@ -159,16 +159,11 @@ func (c *Connector) summary(record trade) (entities.ProcurementSummary, bool) {
 	}
 	id := strconv.FormatInt(record.ID, 10)
 	deadline := source.ParseMoscowDate(record.Deadline)
-	status := entities.ProcurementStatusUnknown
-	if deadline != nil && deadline.After(time.Now()) {
-		// The list is read from the "actual" tab; the card confirms the exact stage.
-		status = entities.ProcurementStatusOpen
-	}
 
 	return entities.ProcurementSummary{
 		Key:    entities.ProcurementKey{Source: ID, ExternalID: id},
 		Number: id, URL: cardURL.String(), CardURL: cardURL.String(),
-		Status:       status,
+		Status:       entities.ProcurementStatusUnknown,
 		PublishedAt:  source.ParseMoscowDate(record.Published),
 		Deadline:     deadline,
 		InitialPrice: rublePrice(plainText(record.Price), ""),

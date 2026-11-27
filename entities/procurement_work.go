@@ -19,6 +19,12 @@ type ProcurementPoll struct {
 	Cursor           string
 }
 
+type ProcurementPollResult struct {
+	Complete    bool // The requested range was exhausted. A bounded poll can succeed without this.
+	ErrorCode   string
+	Interrupted bool // Preserve the previous result after a shutdown cancellation.
+}
+
 type ProcurementObject struct {
 	DownloadName string `json:"downloadName,omitempty"`
 	Key          string `json:"key"`
@@ -35,17 +41,18 @@ type ProcurementListObservation struct {
 }
 
 type ProcurementClaim struct {
-	Key          ProcurementKey
-	Stage        ProcurementStage
-	Token        string
-	Attempt      int
-	FileKey      string
-	URL          string
-	CardURL      string
-	Summary      ProcurementSummary
-	File         ProcurementFile
-	ETag         string
-	LastModified string
+	Key           ProcurementKey
+	Stage         ProcurementStage
+	Token         string
+	Attempt       int
+	FileKey       string
+	URL           string
+	CardURL       string
+	Summary       ProcurementSummary
+	CurrentStatus ProcurementStatus
+	File          ProcurementFile
+	ETag          string
+	LastModified  string
 }
 
 type ProcurementAttachment struct {

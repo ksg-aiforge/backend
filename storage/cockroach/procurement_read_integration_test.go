@@ -165,7 +165,7 @@ func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testi
 		}
 	}
 	require.WithinDuration(t, now, state.UpdatedAt, time.Microsecond)
-	require.Equal(t, "http_503", state.Error)
+	require.Empty(t, state.Error, "card and attachment work must not set list health")
 
 	_, err = store.db.ExecContext(ctx, `
 		UPDATE procurement_qualification SET input_version = 'stale-version'

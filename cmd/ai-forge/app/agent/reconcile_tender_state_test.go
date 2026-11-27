@@ -35,7 +35,7 @@ func (s *tenderStateReconcilerStub) ListTenderStateKeys(
 func (s *tenderStateReconcilerStub) RebuildTenderState(
 	_ context.Context,
 	key entities.ProcurementKey,
-	_ string,
+	_ entities.ProcurementFixtureSettings,
 ) error {
 
 	s.rebuilt = append(s.rebuilt, key)
@@ -49,7 +49,9 @@ func TestReconcileTenderStatesRebuildsEveryVisibleKeyOnce(t *testing.T) {
 		{Source: "b", ExternalID: "1"},
 	}}
 
-	count, err := reconcileTenderStates(t.Context(), store, "qualification-v1", 2)
+	count, err := reconcileTenderStates(t.Context(), store, entities.ProcurementFixtureSettings{
+		QualificationVersion: "qualification-v1",
+	}, 2)
 
 	require.NoError(t, err)
 	require.Equal(t, 3, count)

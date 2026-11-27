@@ -84,7 +84,9 @@ func (m *MatchingManager) admissions(
 	if err != nil {
 		return nil, err
 	}
-	if input.CardVersion == "" || input.Card.SubmissionClosed(time.Now()) {
+	if input.CardVersion == "" || input.Card.Status == entities.ProcurementStatusAwaitingOpen ||
+		input.Card.SubmissionClosed(time.Now()) {
+
 		return result, nil
 	}
 	units := qualificationInputs(input)

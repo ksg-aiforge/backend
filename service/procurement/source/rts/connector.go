@@ -18,11 +18,12 @@ import (
 )
 
 const (
-	ID          = "rts"
-	DefaultURL  = "https://www.b2b-center.ru"
-	channel     = "b2b-center"
-	cardClass   = "card-item"
-	listTimeout = 90 * time.Second
+	ID            = "rts"
+	DefaultURL    = "https://www.b2b-center.ru"
+	channel       = "b2b-center"
+	cardClass     = "card-item"
+	listTimeout   = 90 * time.Second
+	listBodyLimit = 32 << 20
 )
 
 type Connector struct {
@@ -50,7 +51,9 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	address := c.endpoint.JoinPath("search/etps/rts-tender")
 	address.Path += "/"
 	address.RawQuery = url.Values{"page": {strconv.Itoa(page)}}.Encode()
-	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: address})
+	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{
+		Method: http.MethodGet, URL: address, SuccessBodyLimit: listBodyLimit,
+	})
 	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
 	if err != nil {
 		return result, fmt.Errorf(
@@ -101,6 +104,7 @@ func (c *Connector) confirmStatuses(
 ) ([]entities.ProcurementSummary, error) {
 
 	confirmed := make([]entities.ProcurementSummary, 0, len(records))
+	now := time.Now()
 	for _, record := range records {
 		if !publishedSince.IsZero() && record.PublishedAt != nil && record.PublishedAt.Before(publishedSince) {
 			confirmed = append(confirmed, record)
@@ -120,7 +124,9 @@ func (c *Connector) confirmStatuses(
 			record.Status = card.Record.Status
 			record.OriginalStatus = card.Record.OriginalStatus
 			record.PublishedAt = cmp.Or(record.PublishedAt, card.Record.PublishedAt)
+			record.Deadline = cmp.Or(card.Record.Deadline, record.Deadline)
 		}
+		record.Status = record.StatusForImport(now)
 		if record.Status != entities.ProcurementStatusUnknown {
 			confirmed = append(confirmed, record)
 		}

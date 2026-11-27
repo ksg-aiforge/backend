@@ -1,0 +1,649 @@
+package procurement
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/require"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	pkgcockroach "git.limits.run/ksg/ai_forge/backend/pkg/cockroach"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
+	"git.limits.run/ksg/ai_forge/backend/storage"
+	storecockroach "git.limits.run/ksg/ai_forge/backend/storage/cockroach"
+)
+
+const tenderListSQLGolden = "testdata/tender_list_sql_acceptance.json"
+
+func tenderListSQLFixedNow() time.Time {
+	return time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+}
+
+type tenderListSQLExpected struct {
+	Name        string   `json:"name"`
+	Total       int      `json:"total"`
+	IDs         []string `json:"ids"`
+	ItemsSHA256 string   `json:"itemsSha256"`
+}
+
+type tenderListSQLFixture struct {
+	Source         string
+	ExternalID     string
+	Title          string
+	Customer       string
+	Deadline       time.Time
+	Published      time.Time
+	Price          *string
+	Currency       string
+	ContractFormat string
+	Status         entities.ProcurementStatus
+	Pending        bool
+	Admissions     []entities.QualificationAdmission
+	Lots           []entities.ProcurementLot
+	SeparateLots   bool
+	TechSpecLots   []string
+	Matches        map[string]tenderListSQLMatch
+}
+
+type tenderListSQLMatch struct {
+	Payment string
+	Vendor  string
+	Total   string
+	Ready   bool
+}
+
+type tenderListSQLSortCase struct {
+	name string
+	sort TenderSort
+}
+
+// TestTenderListSQLAcceptance compares the public manager contract with a golden
+// captured from the pre-SQL list algorithm. It deliberately exercises the real
+// Cockroach storage boundary used by the candidate implementation.
+func TestTenderListSQLAcceptance(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+
+	manager := NewTenderReadManager(
+		storecockroach.New(slog.Default(), db),
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	)
+	queries := tenderListSQLQueries()
+	actual := make([]tenderListSQLExpected, 0, len(queries))
+	for _, test := range queries {
+		result, err := manager.List(t.Context(), tenderListSQLFixedNow(), test.query)
+		require.NoError(t, err, test.name)
+		items, err := json.Marshal(result.Items)
+		require.NoError(t, err, test.name)
+		ids := make([]string, len(result.Items))
+		for i := range result.Items {
+			ids[i] = result.Items[i].ID
+		}
+		actual = append(actual, tenderListSQLExpected{
+			Name: test.name, Total: result.Total, IDs: ids,
+			ItemsSHA256: fmt.Sprintf("%x", sha256.Sum256(items)),
+		})
+	}
+
+	if os.Getenv("UPDATE_TENDER_LIST_SQL_GOLDEN") == "1" {
+		encoded, err := json.MarshalIndent(actual, "", "  ")
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Clean(tenderListSQLGolden), append(encoded, '\n'), 0o644))
+	}
+
+	expectedRaw, err := os.ReadFile(filepath.Clean(tenderListSQLGolden))
+	require.NoError(t, err, "generate the baseline with UPDATE_TENDER_LIST_SQL_GOLDEN=1")
+	var expected []tenderListSQLExpected
+	require.NoError(t, json.Unmarshal(expectedRaw, &expected))
+	require.Len(t, actual, len(expected))
+	for i := range expected {
+		require.Equal(t, expected[i], actual[i], expected[i].Name)
+	}
+}
+
+func TestTenderListSQLCursorWalkMatchesOneShot(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	manager := NewTenderReadManager(
+		storecockroach.New(slog.Default(), db),
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	)
+
+	for _, test := range tenderListSQLSortCases() {
+		t.Run(test.name, func(t *testing.T) {
+			oneShot, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+				Sort: test.sort, Page: 1, PageSize: 10_000,
+			})
+			require.NoError(t, err)
+
+			items := make([]TenderSummary, 0, len(oneShot.Items))
+			seenIDs := make(map[string]struct{}, len(oneShot.Items))
+			seenTokens := make(map[string]struct{})
+			token := ""
+			for len(items) < oneShot.Total {
+				page, pageErr := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+					Sort: test.sort, Page: 1, PageSize: 2, PageToken: token,
+				})
+				require.NoError(t, pageErr)
+				require.Equal(t, oneShot.Total, page.Total)
+				require.NotEmpty(t, page.Items)
+				for _, item := range page.Items {
+					_, duplicate := seenIDs[item.ID]
+					require.False(t, duplicate, "duplicate tender %s", item.ID)
+					seenIDs[item.ID] = struct{}{}
+					items = append(items, item)
+				}
+
+				if len(items) < oneShot.Total {
+					require.NotEmpty(
+						t, page.NextPageToken, "cursor ended after %d of %d rows", len(items), oneShot.Total,
+					)
+					_, repeated := seenTokens[page.NextPageToken]
+					require.False(t, repeated, "cursor repeated before the end")
+					seenTokens[page.NextPageToken] = struct{}{}
+				} else {
+					require.Empty(t, page.NextPageToken, "last page must not advertise another page")
+				}
+				token = page.NextPageToken
+			}
+
+			require.Equal(t, oneShot.Items, items)
+		})
+	}
+}
+
+func TestTenderListSQLRejectsMalformedAndForeignPageTokens(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	manager := NewTenderReadManager(
+		storecockroach.New(slog.Default(), db),
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	)
+
+	_, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Page: 1, PageSize: 2, PageToken: "not-a-page-token",
+	})
+	require.ErrorIs(t, err, storage.ErrInvalidPageToken)
+
+	first, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{Page: 1, PageSize: 2})
+	require.NoError(t, err)
+	require.NotEmpty(t, first.NextPageToken)
+	for _, query := range []TenderReadQuery{
+		{Sort: TenderSort{Key: "title", Direction: "asc"}, Page: 1, PageSize: 2},
+		{Sources: []string{"click"}, Page: 1, PageSize: 2},
+	} {
+		query.PageToken = first.NextPageToken
+		_, err = manager.List(t.Context(), tenderListSQLFixedNow(), query)
+		require.ErrorIs(t, err, storage.ErrInvalidPageToken)
+	}
+}
+
+func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	manager := NewTenderReadManager(
+		storecockroach.New(slog.Default(), db),
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	)
+
+	before, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Vendors: []string{"kaspersky"}, Page: 1, PageSize: 50,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, before.Total)
+
+	_, err = db.ExecContext(t.Context(), `
+		UPDATE catalog_products SET vendor_slug='changed-vendor' WHERE vendor_slug='kaspersky'
+	`)
+	require.NoError(t, err)
+	after, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Vendors: []string{"kaspersky"}, Page: 1, PageSize: 50,
+	})
+	require.NoError(t, err)
+	require.Zero(t, after.Total)
+	other, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Vendors: []string{"other"}, Page: 1, PageSize: 50,
+	})
+	require.NoError(t, err)
+	require.NotZero(t, other.Total)
+	_, err = db.ExecContext(t.Context(), `
+		UPDATE catalog_products SET vendor_slug='' WHERE vendor_slug='changed-vendor'
+	`)
+	require.NoError(t, err)
+	withoutEmpty, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Vendors: []string{"other"}, Page: 1, PageSize: 50,
+	})
+	require.NoError(t, err)
+	require.Less(t, withoutEmpty.Total, other.Total)
+}
+
+func tenderListSQLDatabase(t *testing.T) *sqlx.DB {
+	t.Helper()
+	dsn := os.Getenv("TEST_CRDB_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_CRDB_DSN to the local qa_audit_1127 CockroachDB")
+	}
+	parsed, err := url.Parse(dsn)
+	require.NoError(t, err)
+	require.True(t, tenderListSQLDSNAllowed(parsed), "refusing non-local or non-QA database %q", parsed.Redacted())
+
+	admin, err := sqlx.ConnectContext(t.Context(), "pgx", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = admin.Close() })
+
+	random := make([]byte, 6)
+	_, err = rand.Read(random)
+	require.NoError(t, err)
+	schema := "qa_keyset_parity_" + hex.EncodeToString(random)
+	_, err = admin.ExecContext(t.Context(), `CREATE SCHEMA "`+schema+`"`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = admin.ExecContext(context.Background(), `DROP SCHEMA "`+schema+`" CASCADE`)
+	})
+
+	query := parsed.Query()
+	query.Set("options", "-csearch_path="+schema)
+	parsed.RawQuery = query.Encode()
+	migrationDB, err := sqlx.ConnectContext(t.Context(), "pgx", parsed.String())
+	require.NoError(t, err)
+	require.NoError(t, pkgcockroach.Migrate(
+		storecockroach.EmbedFS,
+		migrationDB.DB,
+		"migrations",
+		"qa_audit_1127",
+	))
+	db, err := sqlx.ConnectContext(t.Context(), "pgx", parsed.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func tenderListSQLDSNAllowed(parsed *url.URL) bool {
+	return (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost") &&
+		strings.TrimPrefix(parsed.Path, "/") == "qa_audit_1127"
+}
+
+func tenderListSQLQueries() []struct {
+	name  string
+	query TenderReadQuery
+} {
+
+	from := "2026-11-28"
+	to := "2026-11-28"
+	minNMC, maxNMC := 200.0, 900.0
+	queries := []struct {
+		name  string
+		query TenderReadQuery
+	}{
+		{"default", TenderReadQuery{Page: 1, PageSize: 50}},
+		{"page-size-1-first", TenderReadQuery{Page: 1, PageSize: 1}},
+		{"page-size-1-second", TenderReadQuery{Page: 2, PageSize: 1}},
+		{"page-size-50", TenderReadQuery{Page: 1, PageSize: 50}},
+		{"page-size-10000", TenderReadQuery{Page: 1, PageSize: 10_000}},
+		{"page-out-of-range", TenderReadQuery{Page: 10_000, PageSize: 1}},
+		{"text-ru-yo-number", TenderReadQuery{Text: "ёлка 10", Page: 1, PageSize: 50}},
+		{"source-alias", TenderReadQuery{Sources: []string{"click"}, Page: 1, PageSize: 50}},
+		{"status-processing", TenderReadQuery{Statuses: []string{"processing"}, Page: 1, PageSize: 50}},
+		{"score-none", TenderReadQuery{Scores: []string{"none"}, Page: 1, PageSize: 50}},
+		{"score-union", TenderReadQuery{Scores: []string{"1", "2", "none"}, Page: 1, PageSize: 50}},
+		{"vendor", TenderReadQuery{Vendors: []string{"kaspersky"}, Page: 1, PageSize: 50}},
+		{"deadline-moscow-date", TenderReadQuery{DeadlineFrom: &from, DeadlineTo: &to, Page: 1, PageSize: 50}},
+		{"nmc-bounds", TenderReadQuery{NMCMin: &minNMC, NMCMax: &maxNMC, Page: 1, PageSize: 50}},
+		{"combined", TenderReadQuery{Text: "закупка", Sources: []string{"tektorg"},
+			Statuses: []string{"new"}, Scores: []string{"1", "2"}, NMCMin: &minNMC, NMCMax: &maxNMC,
+			Page: 1, PageSize: 2}},
+		{"archive-default", TenderReadQuery{Page: 1, PageSize: 50}},
+		{"archive-included", TenderReadQuery{IncludeArchived: true, Page: 1, PageSize: 50}},
+	}
+	for _, test := range tenderListSQLSortCases()[1:] {
+		queries = append(queries, struct {
+			name  string
+			query TenderReadQuery
+		}{test.name, TenderReadQuery{Sort: test.sort, Page: 1, PageSize: 10_000}})
+	}
+	return queries
+}
+
+func tenderListSQLSortCases() []tenderListSQLSortCase {
+	result := []tenderListSQLSortCase{{name: "default"}}
+	for _, key := range []string{
+		"score", "deadline", "nmc", "offer", "published", "title", "vendor", "customer", "source", "status",
+	} {
+		for _, direction := range []string{"asc", "desc"} {
+			result = append(result, tenderListSQLSortCase{
+				name: key + ":" + direction,
+				sort: TenderSort{Key: key, Direction: direction},
+			})
+		}
+	}
+	return result
+}
+
+func seedTenderListSQLFixtures(t *testing.T, db *sqlx.DB) {
+	t.Helper()
+	now := tenderListSQLFixedNow()
+	fixtures := []tenderListSQLFixture{
+		fixtureSQL("tektorg", "tie-2", "Закупка Елка 2", "Заказчик 2", now.Add(12*time.Hour), "900"),
+		fixtureSQL("tektorg", "tie-10", "Закупка Ёлка 10", "Заказчик 10", now.Add(12*time.Hour), "900"),
+		fixtureSQL("clickmarket", "click-1", "Закупка Click", "Альфа", now.Add(3*time.Hour), "250"),
+		fixtureSQL(
+			"clickmarket", "reserve-short", "Закупка порог 3 часа", "Альфа",
+			now.Add(3*time.Hour-time.Nanosecond), "251",
+		),
+		fixtureSQL("bidzaar", "null-price", "Закупка без НМЦ", "Бета", now.Add(4*time.Hour), ""),
+		fixtureSQL("roseltorg", "latin", "Shared software 3", "Customer", now.Add(27*time.Hour), "300"),
+		fixtureSQL(
+			"clickmarket", "source-tie", "Одинаковая закупка", "Одинаковый заказчик",
+			now.Add(16*time.Hour), "650",
+		),
+		fixtureSQL(
+			"tektorg", "source-tie", "Одинаковая закупка", "Одинаковый заказчик",
+			now.Add(16*time.Hour), "650",
+		),
+		fixtureSQL("fabrikant", "archive-edge", "Архив ровно 30 дней", "Гамма", now.Add(-30*24*time.Hour), "400"),
+		fixtureSQL(
+			"fabrikant", "archive-inside", "Не архив на границе", "Гамма",
+			now.Add(-30*24*time.Hour+time.Nanosecond), "401",
+		),
+		fixtureSQL("sberb2b", "expired", "Истёкшая подача", "Дельта", now.Add(-time.Second), "500"),
+		fixtureSQL("mosreg", "unknown-status", "Неизвестный статус", "Еpsilon", now.Add(48*time.Hour), "600"),
+	}
+	for i := range fixtures {
+		switch fixtures[i].ExternalID {
+		case "null-price":
+			fixtures[i].Admissions = []entities.QualificationAdmission{
+				tenderListSQLAdmission("", entities.QualificationReview),
+			}
+		case "unknown-status":
+			fixtures[i].Status = entities.ProcurementStatusUnknown
+		}
+	}
+
+	pending := fixtureSQL("tektorg", "pending", "Закупка в обработке", "Жета", now.Add(5*time.Hour), "700")
+	pending.Pending, pending.Admissions = true, nil
+	fixtures = append(fixtures, pending)
+
+	excluded := fixtureSQL("tektorg", "excluded", "Скрытый отказ", "Зета", now.Add(6*time.Hour), "800")
+	excluded.Admissions = []entities.QualificationAdmission{
+		tenderListSQLAdmission("", entities.QualificationExcluded),
+	}
+	fixtures = append(fixtures, excluded)
+
+	multi := fixtureSQL("tektorg", "multi", "Общая закупка", "Иота", now.Add(18*time.Hour), "1000")
+	multi.SeparateLots = true
+	lot2, lot10 := "200", "100"
+	multi.Lots = []entities.ProcurementLot{
+		{ID: "lot-2", Number: "2", Subject: "Лот Елка 2", Price: &lot2},
+		{ID: "lot-10", Number: "10", Subject: "Лот Ёлка 10", Price: &lot10},
+	}
+	multi.Admissions = []entities.QualificationAdmission{
+		tenderListSQLAdmission("lot-2", entities.QualificationAdmitted),
+		tenderListSQLAdmission("lot-10", entities.QualificationReview),
+	}
+	multi.TechSpecLots = []string{"lot-10"}
+	fixtures = append(fixtures, multi)
+
+	multiTie := fixtureSQL("tektorg", "multi-tie", "Одинаковые лоты", "Иота", now.Add(19*time.Hour), "1000")
+	multiTie.SeparateLots = true
+	tiePrice := "150"
+	multiTie.Lots = []entities.ProcurementLot{
+		{ID: "tie-2", Number: "2", Subject: "Одинаковый лот", Price: &tiePrice},
+		{ID: "tie-10", Number: "10", Subject: "Одинаковый лот", Price: &tiePrice},
+	}
+	multiTie.Admissions = []entities.QualificationAdmission{
+		tenderListSQLAdmission("tie-2", entities.QualificationAdmitted),
+		tenderListSQLAdmission("tie-10", entities.QualificationAdmitted),
+	}
+	fixtures = append(fixtures, multiTie)
+
+	prepay := fixtureSQL("tektorg", "prepay", "Закупка предоплата", "Каппа", now.Add(20*time.Hour), "850")
+	prepay.ContractFormat = "by_invoice"
+	prepay.Matches = map[string]tenderListSQLMatch{"": {
+		Payment: "Предоплата 5 дней", Vendor: "kaspersky", Total: "800.00", Ready: true,
+	}}
+	fixtures = append(fixtures, prepay)
+
+	postpay := fixtureSQL("tektorg", "postpay", "Закупка постоплата", "Лямбда", now.Add(20*time.Hour), "850")
+	postpay.ContractFormat = "customer_template"
+	postpay.Matches = map[string]tenderListSQLMatch{"": {
+		Payment: "Постоплата 14 дней", Vendor: "unknown_vendor", Total: "820.00", Ready: true,
+	}}
+	fixtures = append(fixtures, postpay)
+
+	unready := fixtureSQL("tektorg", "unready", "Закупка без доступного КП", "Мю", now.Add(20*time.Hour), "850")
+	unready.Matches = map[string]tenderListSQLMatch{"": {Payment: "Постоплата 5 дней", Ready: false}}
+	fixtures = append(fixtures, unready)
+
+	closed := fixtureSQL("tektorg", "closed", "Закрытая", "Ню", now.Add(24*time.Hour), "900")
+	closed.Status = entities.ProcurementStatusClosed
+	fixtures = append(fixtures, closed)
+
+	for _, fixture := range fixtures {
+		seedTenderListSQLFixture(t, db, fixture)
+	}
+}
+
+func fixtureSQL(
+	source, externalID, title, customer string,
+	deadline time.Time,
+	price string,
+) tenderListSQLFixture {
+
+	published := deadline.Add(-24 * time.Hour)
+	fixture := tenderListSQLFixture{
+		Source: source, ExternalID: externalID, Title: title, Customer: customer,
+		Deadline: deadline, Published: published, Currency: "RUB", ContractFormat: "unknown",
+		Status: entities.ProcurementStatusOpen,
+		Admissions: []entities.QualificationAdmission{
+			tenderListSQLAdmission("", entities.QualificationAdmitted),
+		},
+	}
+	if price != "" {
+		fixture.Price = &price
+	}
+	return fixture
+}
+
+func tenderListSQLAdmission(lot string, state entities.QualificationState) entities.QualificationAdmission {
+	conditions := []entities.QualificationCheck{
+		{Code: entities.QualificationSoftware, Verdict: entities.QualificationYes, Note: "ПО"},
+		{Code: entities.QualificationNMC, Verdict: entities.QualificationYes, Note: "НМЦ"},
+		{Code: entities.QualificationSubmission, Verdict: entities.QualificationYes, Note: "КП"},
+		{Code: entities.QualificationSMB, Verdict: entities.QualificationYes, Note: "МСП"},
+	}
+	if state == entities.QualificationReview {
+		conditions[2].Verdict = entities.QualificationUnknown
+	}
+	return entities.QualificationAdmission{
+		LotID: lot, State: state, Reason: "saved " + string(state), Conditions: conditions,
+		EvaluationState: entities.QualificationEvaluationCurrent,
+	}
+}
+
+func seedTenderListSQLFixture(t *testing.T, db *sqlx.DB, fixture tenderListSQLFixture) {
+	t.Helper()
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{
+			Key:    entities.ProcurementKey{Source: fixture.Source, ExternalID: fixture.ExternalID},
+			Number: fixture.ExternalID, URL: "https://example.test/" + fixture.ExternalID,
+			Title: fixture.Title, Status: fixture.Status, PublishedAt: &fixture.Published,
+			Deadline: &fixture.Deadline, InitialPrice: fixture.Price, CustomerName: fixture.Customer,
+		},
+		Currency: fixture.Currency, Lots: fixture.Lots,
+	}
+	card.Properties = map[string]string{}
+	if fixture.SeparateLots {
+		card.Properties["Порядок подачи предложений"] = "По отдельным лотам"
+	}
+	switch fixture.ContractFormat {
+	case "by_invoice":
+		card.Properties["Оплата"] = "по счёту"
+	case "supplier_template":
+		card.Properties["Договор"] = "наш шаблон поставщика"
+	case "customer_template":
+		card.Properties["Заказчик"] = "договор по шаблону покупателя"
+	}
+	read := map[string]any{
+		"card": card, "contractFormat": fixture.ContractFormat,
+		"separateLots": fixture.SeparateLots, "techSpecLots": fixture.TechSpecLots,
+	}
+	summary := mustJSON(t, card.ProcurementSummary)
+	snapshot := mustJSON(t, map[string]any{"read": read})
+	_, err := db.ExecContext(t.Context(), `
+		INSERT INTO procurement(
+			source, external_id, number, summary, last_seen, status, card_hash,
+			qualification_summary, analysis_pending
+		) VALUES ($1,$2,$3,$4::JSONB,$5,$6,'card-v1',$7::JSONB,$8)
+	`, fixture.Source, fixture.ExternalID, fixture.ExternalID, summary,
+		fixture.Published.Add(time.Minute), fixture.Status, snapshot, fixture.Pending)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO procurement_card_version(source,external_id,hash,card)
+		VALUES($1,$2,'card-v1',$3::JSONB)
+	`, fixture.Source, fixture.ExternalID, mustJSON(t, card))
+	require.NoError(t, err)
+
+	if !fixture.Pending {
+		_, err = db.ExecContext(t.Context(), `
+			INSERT INTO procurement_qualification(
+				source, external_id, input_version, pipeline_version, admission
+			) VALUES ($1,$2,'input-v1','qualification-v1',$3::JSONB)
+		`, fixture.Source, fixture.ExternalID, mustJSON(t, fixture.Admissions))
+		require.NoError(t, err)
+	}
+	for lot, match := range fixture.Matches {
+		seedTenderListSQLMatch(t, db, fixture, lot, match)
+	}
+	store := storecockroach.New(slog.Default(), db)
+	require.NoError(t, store.RebuildTenderState(
+		t.Context(), entities.ProcurementKey{Source: fixture.Source, ExternalID: fixture.ExternalID},
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	))
+	_, err = db.ExecContext(t.Context(), `
+		UPDATE procurement SET analysis_pending=$3,
+			qualification_summary=qualification_summary || jsonb_build_object(
+				'read',(qualification_summary->'read') || jsonb_build_object('techSpecLots',$4::JSONB)
+			)
+		WHERE (source,external_id)=($1,$2)
+	`, fixture.Source, fixture.ExternalID, fixture.Pending, mustJSON(t, fixture.TechSpecLots))
+	require.NoError(t, err)
+	if len(fixture.TechSpecLots) > 0 {
+		_, err = db.ExecContext(t.Context(), `
+			UPDATE procurement_list_unit SET has_tech_spec=true
+			WHERE (source,external_id)=($1,$2) AND lot=ANY($3::STRING[])
+		`, fixture.Source, fixture.ExternalID, fixture.TechSpecLots)
+		require.NoError(t, err)
+	}
+	for lot, match := range fixture.Matches {
+		facts := matching.CommercialFacts([]matching.Fact{{Target: "lot", Field: "payment", Value: match.Payment}})
+		productIDs := []int64{}
+		if match.Ready {
+			require.NoError(t, db.SelectContext(t.Context(), &productIDs, `
+				SELECT product_id FROM catalog_products WHERE sku=$1 ORDER BY product_id
+			`, "SKU-"+fixture.ExternalID))
+		}
+		_, err = db.ExecContext(t.Context(), `
+			UPDATE procurement_list_unit SET match_input_version='input-v1',
+				payment_kind=$4,payment_days=$5,required_delivery_days=$6,
+				offer_validity_days=$7,payment_terms=$8,vendor_product_ids=$9
+			WHERE (source,external_id,lot)=($1,$2,$3)
+		`, fixture.Source, fixture.ExternalID, lot, facts.PaymentKind, facts.PaymentDays,
+			facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms, productIDs)
+		require.NoError(t, err)
+	}
+}
+
+func seedTenderListSQLMatch(
+	t *testing.T,
+	db *sqlx.DB,
+	fixture tenderListSQLFixture,
+	lot string,
+	match tenderListSQLMatch,
+) {
+
+	t.Helper()
+	version, scope := "match-v1", "scope-v1"
+	_, err := db.ExecContext(t.Context(), `
+		INSERT INTO procurement_match(source,external_id,lot,version,scope) VALUES($1,$2,$3,$4,$5)
+	`, fixture.Source, fixture.ExternalID, lot, version, scope)
+	require.NoError(t, err)
+
+	facts := []matching.Fact{}
+	if match.Payment != "" {
+		facts = append(facts, matching.Fact{Target: "lot", Field: "payment", Value: match.Payment})
+	}
+	requirements := matching.RequirementSet{Complete: true, LotFacts: facts}
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO procurement_match_work(
+			source,external_id,lot,unit,input,output,reason,done
+		) VALUES($1,$2,$3,'','{}'::JSONB,$4::JSONB,'',$5)
+	`, fixture.Source, fixture.ExternalID, lot, mustJSON(t, requirements), match.Ready)
+	require.NoError(t, err)
+	if !match.Ready {
+		return
+	}
+
+	productID := int64(1000 + len(fixture.ExternalID)*31 + len(lot))
+	for {
+		result, insertErr := db.ExecContext(t.Context(), `
+			INSERT INTO catalog_products(product_id,vendor_slug,sku,name,price,has_vat)
+			VALUES($1,$2,$3,$4,100,true) ON CONFLICT(product_id) DO NOTHING
+		`, productID, match.Vendor, "SKU-"+fixture.ExternalID, fixture.Title)
+		require.NoError(t, insertErr)
+		affected, rowsErr := result.RowsAffected()
+		require.NoError(t, rowsErr)
+		if affected > 0 {
+			break
+		}
+		productID++
+	}
+	price := "100"
+	hasVAT := true
+	line := matching.LineMatch{State: "matched", Quote: &matching.Quote{
+		Total: match.Total,
+		Components: []matching.Component{{
+			ProductID: productID, SKU: "SKU-" + fixture.ExternalID, Name: fixture.Title,
+			Quantity: 1, Price: &price, HasVAT: &hasVAT,
+		}},
+	}}
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO procurement_match_work(
+			source,external_id,lot,unit,input,output,reason,done
+		) VALUES($1,$2,$3,'row-1','{}'::JSONB,$4::JSONB,'',true)
+	`, fixture.Source, fixture.ExternalID, lot, mustJSON(t, line))
+	require.NoError(t, err)
+}
+
+func mustJSON(t *testing.T, value any) string {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	require.NoError(t, err)
+	return string(encoded)
+}
+
+func TestTenderListSQLAcceptanceDSNGuard(t *testing.T) {
+	for _, dsn := range []string{
+		"postgresql://root@example.com/qa_audit_1127?sslmode=disable",
+		"postgresql://root@127.0.0.1:32780/other?sslmode=disable",
+	} {
+		parsed, err := url.Parse(dsn)
+		require.NoError(t, err)
+		require.False(t, tenderListSQLDSNAllowed(parsed))
+	}
+	allowed, err := url.Parse("postgresql://root@localhost:32780/qa_audit_1127?sslmode=disable")
+	require.NoError(t, err)
+	require.True(t, tenderListSQLDSNAllowed(allowed))
+}

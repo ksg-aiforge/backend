@@ -586,7 +586,9 @@ func TestRebuildTenderStateRepairsLegacyCardWithoutChangingQualificationWork(t *
 	`, key.Source, key.ExternalID, newVersion)
 	require.NoError(t, err)
 
-	require.NoError(t, db.RebuildTenderState(ctx, key, pipeline))
+	require.NoError(t, db.RebuildTenderState(ctx, key, entities.ProcurementFixtureSettings{
+		QualificationVersion: pipeline,
+	}))
 	requireAnalysisPending(t, db, key, boolPointer(true))
 	var snapshotTitle string
 	require.NoError(t, db.db.GetContext(ctx, &snapshotTitle, `

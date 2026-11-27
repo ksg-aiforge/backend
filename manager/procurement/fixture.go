@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/listing"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 )
@@ -314,14 +315,7 @@ func fixturePublishedAt(card entities.ProcurementCard, observedAt time.Time) tim
 }
 
 func fixtureSource(source string) string {
-	switch source {
-	case sourceClickmarket:
-		return "click"
-	case "sberb2b":
-		return "sber"
-	default:
-		return source
-	}
+	return listing.SourceValue(source)
 }
 
 func fixtureURL(card entities.ProcurementCard) string {

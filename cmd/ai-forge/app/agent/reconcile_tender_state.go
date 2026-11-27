@@ -17,7 +17,7 @@ const tenderStateBatchSize = 100
 
 type tenderStateReconciler interface {
 	ListTenderStateKeys(context.Context, entities.ProcurementKey, int) ([]entities.ProcurementKey, error)
-	RebuildTenderState(context.Context, entities.ProcurementKey, string) error
+	RebuildTenderState(context.Context, entities.ProcurementKey, entities.ProcurementFixtureSettings) error
 }
 
 func NewTenderStateReconcileCommand() *cobra.Command {
@@ -49,7 +49,7 @@ func NewTenderStateReconcileCommand() *cobra.Command {
 			defer func() { _ = database.Close() }()
 
 			count, err := reconcileTenderStates(
-				cmd.Context(), storage.New(log, database), settings.QualificationVersion, tenderStateBatchSize,
+				cmd.Context(), storage.New(log, database), settings, tenderStateBatchSize,
 			)
 			if err != nil {
 				return err
@@ -65,7 +65,7 @@ func NewTenderStateReconcileCommand() *cobra.Command {
 func reconcileTenderStates(
 	ctx context.Context,
 	store tenderStateReconciler,
-	pipeline string,
+	settings entities.ProcurementFixtureSettings,
 	batchSize int,
 ) (int, error) {
 
@@ -80,7 +80,7 @@ func reconcileTenderStates(
 			return count, err
 		}
 		for _, key := range keys {
-			if err = store.RebuildTenderState(ctx, key, pipeline); err != nil {
+			if err = store.RebuildTenderState(ctx, key, settings); err != nil {
 				return count, fmt.Errorf("rebuilding tender state %s/%s: %w", key.Source, key.ExternalID, err)
 			}
 			cursor = key

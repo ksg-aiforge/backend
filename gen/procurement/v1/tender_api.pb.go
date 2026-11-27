@@ -121,6 +121,7 @@ type ListTendersRequest struct {
 	Sort            string                 `protobuf:"bytes,11,opt,name=sort,proto3" json:"sort,omitempty"`
 	Page            int32                  `protobuf:"varint,12,opt,name=page,proto3" json:"page,omitempty"`
 	PageSize        int32                  `protobuf:"varint,13,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	PageToken       *string                `protobuf:"bytes,14,opt,name=page_token,json=pageToken,proto3,oneof" json:"page_token,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -246,6 +247,13 @@ func (x *ListTendersRequest) GetPageSize() int32 {
 	return 0
 }
 
+func (x *ListTendersRequest) GetPageToken() string {
+	if x != nil && x.PageToken != nil {
+		return *x.PageToken
+	}
+	return ""
+}
+
 // ListTendersResponse is the stable frontend list envelope.
 type ListTendersResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -254,6 +262,7 @@ type ListTendersResponse struct {
 	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	Sources       []*SourceStatus        `protobuf:"bytes,4,rep,name=sources,proto3" json:"sources,omitempty"`
 	Now           *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=now,proto3" json:"now,omitempty"`
+	NextPageToken *string                `protobuf:"bytes,6,opt,name=next_page_token,json=nextPageToken,proto3,oneof" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -321,6 +330,13 @@ func (x *ListTendersResponse) GetNow() *timestamppb.Timestamp {
 		return x.Now
 	}
 	return nil
+}
+
+func (x *ListTendersResponse) GetNextPageToken() string {
+	if x != nil && x.NextPageToken != nil {
+		return *x.NextPageToken
+	}
+	return ""
 }
 
 // SourceStatus reports source freshness without failing an otherwise successful list.
@@ -436,7 +452,7 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\x1fprocurement/v1/tender_api.proto\x12\x0eprocurement.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1bprocurement/v1/tender.proto\"\r\n" +
 	"\vPingRequest\"<\n" +
 	"\fPingResponse\x12,\n" +
-	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\"\x8a\x03\n" +
+	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\"\xbd\x03\n" +
 	"\x12ListTendersRequest\x12\f\n" +
 	"\x01q\x18\x01 \x01(\tR\x01q\x12\x16\n" +
 	"\x06source\x18\x02 \x03(\tR\x06source\x12\x16\n" +
@@ -452,18 +468,23 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	" \x01(\bR\x0fincludeArchived\x12\x12\n" +
 	"\x04sort\x18\v \x01(\tR\x04sort\x12\x12\n" +
 	"\x04page\x18\f \x01(\x05R\x04page\x12\x1b\n" +
-	"\tpage_size\x18\r \x01(\x05R\bpageSizeB\n" +
+	"\tpage_size\x18\r \x01(\x05R\bpageSize\x12\"\n" +
+	"\n" +
+	"page_token\x18\x0e \x01(\tH\x02R\tpageToken\x88\x01\x01B\n" +
 	"\n" +
 	"\b_nmc_minB\n" +
 	"\n" +
-	"\b_nmc_max\"\xfa\x01\n" +
+	"\b_nmc_maxB\r\n" +
+	"\v_page_token\"\xbb\x02\n" +
 	"\x13ListTendersResponse\x12,\n" +
 	"\x05items\x18\x01 \x03(\v2\x16.procurement.v1.TenderR\x05items\x12\x14\n" +
 	"\x05total\x18\x02 \x01(\x05R\x05total\x129\n" +
 	"\n" +
 	"updated_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x126\n" +
 	"\asources\x18\x04 \x03(\v2\x1c.procurement.v1.SourceStatusR\asources\x12,\n" +
-	"\x03now\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\"[\n" +
+	"\x03now\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\x12+\n" +
+	"\x0fnext_page_token\x18\x06 \x01(\tH\x00R\rnextPageToken\x88\x01\x01B\x12\n" +
+	"\x10_next_page_token\"[\n" +
 	"\fSourceStatus\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x0e\n" +
 	"\x02ok\x18\x02 \x01(\bR\x02ok\x12\x19\n" +
@@ -526,6 +547,7 @@ func file_procurement_v1_tender_api_proto_init() {
 	}
 	file_procurement_v1_tender_proto_init()
 	file_procurement_v1_tender_api_proto_msgTypes[2].OneofWrappers = []any{}
+	file_procurement_v1_tender_api_proto_msgTypes[3].OneofWrappers = []any{}
 	file_procurement_v1_tender_api_proto_msgTypes[4].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
