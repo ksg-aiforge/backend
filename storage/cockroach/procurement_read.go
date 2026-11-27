@@ -87,6 +87,7 @@ type tenderListBaseRow struct {
 	ContractFormat       string                     `db:"contract_format"`
 	Partial              bool                       `db:"partial"`
 	SeparateLots         bool                       `db:"separate_lots"`
+	SnapshotReady        bool                       `db:"snapshot_ready"`
 	InputVersion         string                     `db:"input_version"`
 	QualificationVersion string                     `db:"qualification_version"`
 	Admission            []byte                     `db:"admission"`
@@ -153,6 +154,11 @@ func (s *Storage) ReadTenderListProcedures(
 	rows, err := s.readTenderListBaseRows(ctx, settings.QualificationVersion)
 	if err != nil {
 		return nil, err
+	}
+	for _, row := range rows {
+		if !row.SnapshotReady {
+			return nil, fmt.Errorf("tender list snapshot is unavailable for %s/%s", row.Source, row.ExternalID)
+		}
 	}
 	lots, err := s.readTenderListLots(ctx)
 	if err != nil {
@@ -357,7 +363,7 @@ func (s *Storage) readTenderBaseRows(
 			(p.analysis_pending IS DISTINCT FROM false OR q.source IS NULL OR ($1 <> '' AND q.pipeline_version <> $1)
 				OR q.admission IS NULL OR q.retry_at IS NOT NULL)
 				AS qualification_pending,
-			CASE WHEN p.qualification_summary IS NOT NULL THEN
+			CASE WHEN p.qualification_summary->'observed' IS NOT NULL THEN
 				((p.qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (p.summary - 'updatedAt')
 			ELSE (w.retry_at IS NOT NULL OR w.last_error IS NOT NULL) AND (
 				p.next_refresh IS NOT NULL OR coalesce(p.summary->>'status' <> p.status, false)
@@ -394,64 +400,26 @@ func (s *Storage) readTenderListBaseRows(
 	var rows []tenderListBaseRow
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
 		SELECT p.source, p.external_id, p.status, p.last_seen,
-			coalesce(v.hash, '') AS card_version,
-			coalesce(coalesce(v.card, p.summary)->>'number', '') AS number,
-			coalesce(coalesce(v.card, p.summary)->>'url', '') AS url,
-			coalesce(coalesce(v.card, p.summary)->>'channel', '') AS channel,
-			coalesce(coalesce(v.card, p.summary)->>'cardUrl', '') AS card_url,
-			coalesce(coalesce(v.card, p.summary)->>'title', '') AS title,
-			coalesce(coalesce(v.card, p.summary)->>'originalStatus', '') AS original_status,
-			nullif(coalesce(v.card, p.summary)->>'publishedAt', '')::TIMESTAMPTZ AS published_at,
-			coalesce(v.card, p.summary)->>'initialPrice' AS initial_price,
-			(coalesce(v.card, p.summary)->>'smallBusinessesOnly')::BOOL AS small_businesses_only,
-			coalesce(coalesce(v.card, p.summary)->>'customerName', '') AS customer_name,
-			nullif(coalesce(v.card, p.summary)->>'deadline', '')::TIMESTAMPTZ AS deadline,
-			coalesce(coalesce(v.card, p.summary)->>'kind', '') AS kind,
-			coalesce(coalesce(v.card, p.summary)->'organizer', '{}'::JSONB) AS organizer,
-			coalesce(v.card, p.summary)->>'price' AS price,
-			coalesce(coalesce(v.card, p.summary)->>'currency', '') AS currency,
-			CASE
-				WHEN EXISTS (
-					SELECT 1 FROM jsonb_each_text(
-						coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)
-					) AS property
-					WHERE lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%договор%'
-					  AND (lower(property.key || ' ' || property.value) LIKE '%заказчик%'
-					       OR lower(property.key || ' ' || property.value) LIKE '%покупател%')
-				) THEN 'customer_template'
-				WHEN EXISTS (
-					SELECT 1 FROM jsonb_each_text(
-						coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)
-					) AS property
-					WHERE lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%договор%'
-					  AND (lower(property.key || ' ' || property.value) LIKE '%поставщик%'
-					       OR lower(property.key || ' ' || property.value) LIKE '%наш шаблон%')
-				) THEN 'supplier_template'
-				WHEN EXISTS (
-					SELECT 1 FROM jsonb_each_text(
-						coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)
-					) AS property
-					WHERE lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%по счет%'
-					   OR (lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%счет%'
-					       AND lower(replace(replace(property.key || ' ' || property.value, 'ё', 'е'), 'Ё', 'Е')) LIKE '%без договор%')
-				) THEN 'by_invoice'
-				ELSE 'unknown'
-			END AS contract_format,
-			coalesce((coalesce(v.card, p.summary)->>'partial')::BOOL, false) AS partial,
-			coalesce((
-				SELECT lower(replace(replace(property.value, 'ё', 'е'), 'Ё', 'Е')) IN (
-					'разрешена подача по отдельным лотам', 'допускается подача по отдельным лотам',
-					'по отдельным лотам'
-				)
-				FROM jsonb_each_text(coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)) AS property
-				WHERE lower(replace(replace(property.key, 'ё', 'е'), 'Ё', 'Е')) IN (
-					'порядок подачи предложений', 'подача по лотам', 'порядок подачи'
-				)
-				ORDER BY CASE lower(replace(replace(property.key, 'ё', 'е'), 'Ё', 'Е'))
-					WHEN 'порядок подачи предложений' THEN 1 WHEN 'подача по лотам' THEN 2 ELSE 3 END,
-					property.key
-				LIMIT 1
-			), false) AS separate_lots,
+			coalesce(p.card_hash, '') AS card_version,
+			coalesce(projected.card->>'number', '') AS number,
+			coalesce(projected.card->>'url', '') AS url,
+			coalesce(projected.card->>'channel', '') AS channel,
+			coalesce(projected.card->>'cardUrl', '') AS card_url,
+			coalesce(projected.card->>'title', '') AS title,
+			coalesce(projected.card->>'originalStatus', '') AS original_status,
+			nullif(projected.card->>'publishedAt', '')::TIMESTAMPTZ AS published_at,
+			projected.card->>'initialPrice' AS initial_price,
+			(projected.card->>'smallBusinessesOnly')::BOOL AS small_businesses_only,
+			coalesce(projected.card->>'customerName', '') AS customer_name,
+			nullif(projected.card->>'deadline', '')::TIMESTAMPTZ AS deadline,
+			coalesce(projected.card->>'kind', '') AS kind,
+			coalesce(projected.card->'organizer', '{}'::JSONB) AS organizer,
+			projected.card->>'price' AS price,
+			coalesce(projected.card->>'currency', '') AS currency,
+			coalesce(projected.read->>'contractFormat', 'unknown') AS contract_format,
+			coalesce((projected.card->>'partial')::BOOL, false) AS partial,
+			coalesce((projected.read->>'separateLots')::BOOL, false) AS separate_lots,
+			(coalesce(p.card_hash, '') = '' OR projected.read IS NOT NULL) AS snapshot_ready,
 			coalesce(q.input_version, '') AS input_version,
 			coalesce(q.pipeline_version, '') AS qualification_version,
 			coalesce(q.admission, 'null'::JSONB) AS admission, p.analysis_pending,
@@ -461,16 +429,18 @@ func (s *Storage) readTenderListBaseRows(
 				((p.qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (p.summary - 'updatedAt')
 			ELSE (card_work.retry_at IS NOT NULL OR card_work.last_error IS NOT NULL) AND (
 				p.next_refresh IS NOT NULL OR coalesce(p.summary->>'status' <> p.status, false)
-				OR coalesce(p.summary->>'title' <> v.card->>'title', false)
-				OR coalesce(p.summary->>'deadline' <> v.card->>'deadline', false)
-				OR coalesce(p.summary->>'initialPrice' <> v.card->>'initialPrice', false)
-				OR coalesce(p.summary->>'smallBusinessesOnly' <> v.card->>'smallBusinessesOnly', false)
+				OR coalesce(p.summary->>'title' <> projected.card->>'title', false)
+				OR coalesce(p.summary->>'deadline' <> projected.card->>'deadline', false)
+				OR coalesce(p.summary->>'initialPrice' <> projected.card->>'initialPrice', false)
+				OR coalesce(p.summary->>'smallBusinessesOnly' <> projected.card->>'smallBusinessesOnly', false)
 			) END AS card_changed,
 			(card_work.source IS NOT NULL AND card_work.retry_at IS NULL AND card_work.last_error IS NOT NULL
 				AND (p.card_hash IS NULL OR p.card_hash = '')) AS card_unavailable
 		FROM procurement p
-		LEFT JOIN procurement_card_version v
-		  ON (v.source, v.external_id, v.hash) = (p.source, p.external_id, p.card_hash)
+		CROSS JOIN LATERAL (
+			SELECT p.qualification_summary->'read' AS read,
+				coalesce(p.qualification_summary->'read'->'card', p.summary) AS card
+		) AS projected
 		LEFT JOIN procurement_qualification q
 		  ON (q.source, q.external_id) = (p.source, p.external_id)
 		LEFT JOIN procurement_work card_work
@@ -494,10 +464,8 @@ func (s *Storage) readTenderListLots(ctx context.Context) ([]tenderListLotRow, e
 			coalesce(lot->>'originalStatus', '') AS original_status,
 			coalesce(lot->'customers', '[]'::JSONB) AS customers
 		FROM procurement p
-		LEFT JOIN procurement_card_version v
-		  ON (v.source, v.external_id, v.hash) = (p.source, p.external_id, p.card_hash)
 		CROSS JOIN LATERAL jsonb_array_elements(
-			coalesce(coalesce(v.card, p.summary)->'lots', '[]'::JSONB)
+			coalesce(coalesce(p.qualification_summary->'read'->'card', p.summary)->'lots', '[]'::JSONB)
 		) WITH ORDINALITY AS expanded(lot, ordinal)
 		WHERE p.status IN ('open', 'unknown')
 		ORDER BY p.source, p.external_id, ordinal
@@ -512,44 +480,36 @@ func (s *Storage) readTenderListDocumentFacts(ctx context.Context) ([]tenderList
 	var rows []tenderListDocumentFact
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
 		WITH expected AS (
-			SELECT p.source, p.external_id, coalesce(actual.file, expected.file) AS file
+			SELECT p.source, p.external_id,
+				coalesce(stored.file->>'lotId', expected.document->>'lotId', '') AS lot_id,
+				coalesce(stored.file->>'name', expected.document->>'name', '') AS name
 			FROM procurement p
-			JOIN procurement_card_version v
-			  ON (v.source,v.external_id,v.hash) = (p.source,p.external_id,p.card_hash)
-			CROSS JOIN LATERAL jsonb_array_elements(coalesce(v.card->'files', '[]'::JSONB)) AS expected(file)
-			LEFT JOIN LATERAL (
-				SELECT stored.file FROM procurement_file stored
-				WHERE (stored.source,stored.external_id) = (p.source,p.external_id) AND stored.active
-				  AND coalesce(stored.file->>'lotId', '') = coalesce(expected.file->>'lotId', '')
-				  AND (
-					(coalesce(expected.file->>'id', '') <> '' AND stored.file->>'id' = expected.file->>'id')
-					OR (coalesce(expected.file->>'id', '') = '' AND coalesce(stored.file->>'id', '') = ''
-						AND split_part(split_part(coalesce(stored.file->>'url', ''), '?', 1), '#', 1) =
-							split_part(split_part(coalesce(expected.file->>'url', ''), '?', 1), '#', 1))
-				  )
-				ORDER BY stored.file_key LIMIT 1
-			) AS actual ON true
+			CROSS JOIN LATERAL jsonb_array_elements(
+				coalesce(p.qualification_summary->'read'->'documents', '[]'::JSONB)
+			) AS expected(document)
+			LEFT JOIN procurement_file stored
+			  ON (stored.source,stored.external_id,stored.file_key) =
+			     (p.source,p.external_id,expected.document->>'key') AND stored.active
 			WHERE p.status IN ('open', 'unknown')
 		), partial_active AS (
-			SELECT p.source, p.external_id, f.file
+			SELECT p.source, p.external_id, coalesce(f.file->>'lotId', '') AS lot_id,
+				coalesce(f.file->>'name', '') AS name
 			FROM procurement p
-			JOIN procurement_card_version v
-			  ON (v.source,v.external_id,v.hash) = (p.source,p.external_id,p.card_hash)
 			JOIN procurement_file f ON (f.source,f.external_id) = (p.source,p.external_id)
 			WHERE p.status IN ('open', 'unknown') AND f.active
-			  AND coalesce((v.card->>'partial')::BOOL, false)
+			  AND coalesce((p.qualification_summary->'read'->'card'->>'partial')::BOOL, false)
 		), considered AS (
 			SELECT * FROM expected UNION ALL SELECT * FROM partial_active
 		)
-		SELECT source, external_id, coalesce(file->>'lotId', '') AS lot_id,
+		SELECT source, external_id, lot_id,
 			bool_or(
-				lower(replace(replace(coalesce(file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) LIKE '%техническ%'
-				OR lower(replace(replace(coalesce(file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) LIKE '%техзадан%'
-				OR lower(replace(replace(coalesce(file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) ~
+				lower(replace(replace(name, 'ё', 'е'), 'Ё', 'Е')) LIKE '%техническ%'
+				OR lower(replace(replace(name, 'ё', 'е'), 'Ё', 'Е')) LIKE '%техзадан%'
+				OR lower(replace(replace(name, 'ё', 'е'), 'Ё', 'Е')) ~
 				   '(^|[^[:alnum:]])тз([^[:alnum:]]|$)'
 			) AS has_tech_spec
 		FROM considered
-		GROUP BY source, external_id, coalesce(file->>'lotId', '')
+		GROUP BY source, external_id, lot_id
 		ORDER BY source, external_id, lot_id
 	`)
 	if err != nil {

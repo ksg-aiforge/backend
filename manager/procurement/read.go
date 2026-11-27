@@ -838,26 +838,7 @@ func tenderDeadlineTZVerified(source string) bool {
 }
 
 func tenderContractFormat(card entities.ProcurementCard) string {
-	customerTemplate, supplierTemplate, byInvoice := false, false, false
-	for key, value := range card.Properties {
-		text := strings.ToLower(strings.ReplaceAll(key+" "+value, "ё", "е"))
-		customerTemplate = customerTemplate || strings.Contains(text, "договор") &&
-			(strings.Contains(text, "заказчик") || strings.Contains(text, "покупател"))
-		supplierTemplate = supplierTemplate || strings.Contains(text, "договор") &&
-			(strings.Contains(text, "поставщик") || strings.Contains(text, "наш шаблон"))
-		byInvoice = byInvoice || strings.Contains(text, "по счет") ||
-			(strings.Contains(text, "счет") && strings.Contains(text, "без договор"))
-	}
-	switch {
-	case customerTemplate:
-		return "customer_template"
-	case supplierTemplate:
-		return "supplier_template"
-	case byInvoice:
-		return "by_invoice"
-	default:
-		return "unknown"
-	}
+	return qualification.ContractFormat(card.Properties)
 }
 
 func tenderQuotePrep(

@@ -29,6 +29,12 @@ func TestAdmissionLotIDsMatchQualificationUnits(t *testing.T) {
 			properties: map[string]string{"Порядок подачи предложений": "По отдельным лотам"},
 			want:       []string{"lot-1", "lot-2"},
 		},
+		{
+			name:       "separate submission trims whitespace",
+			lots:       []entities.ProcurementLot{{ID: "lot-1"}, {ID: "lot-2"}},
+			properties: map[string]string{" Порядок подачи предложений ": " По отдельным лотам "},
+			want:       []string{"lot-1", "lot-2"},
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -112,12 +112,10 @@ func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testi
 	require.True(t, compactByID["pending"].QualificationPending)
 	pendingCard := selected["pending"].Card
 	pendingCard.Lots = []entities.ProcurementLot{{ID: "lot-a"}, {ID: "lot-b"}}
-	pendingCard.Properties = map[string]string{"Порядок подачи предложений": "По отдельным лотам"}
-	pendingPayload, err := json.Marshal(pendingCard)
+	pendingCard.Properties = map[string]string{" Порядок подачи предложений ": " По отдельным лотам "}
+	pendingVersion, pendingPayload, err := encodeCard(pendingCard)
 	require.NoError(t, err)
-	_, err = store.db.ExecContext(ctx, `
-		UPDATE procurement SET summary=$3::JSONB WHERE source=$1 AND external_id=$2
-	`, source, "pending", string(pendingPayload))
+	_, err = store.saveCardVersion(ctx, pendingCard.Key, pendingCard, pendingVersion, pendingPayload)
 	require.NoError(t, err)
 	compact, err = store.ReadTenderListProcedures(ctx, settings, now)
 	require.NoError(t, err)
@@ -196,7 +194,9 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	t.Cleanup(func() { cleanupTenderReadData(t, store, source) })
 	insertTenderReadProcedure(t, store, source, externalID, deadline, qualificationVersion, false)
 
-	file := entities.ProcurementFile{ID: "terms", Name: "terms.pdf", URL: "https://example.test/terms.pdf"}
+	file := entities.ProcurementFile{
+		Name: "terms.pdf", URL: "https://example.test/terms.pdf?document=expected",
+	}
 	key := entities.ProcurementKey{Source: source, ExternalID: externalID}
 	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
 		Key: key, Number: externalID, URL: "https://example.test/" + externalID, Title: "Document change",
@@ -209,7 +209,7 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	fileKey := fingerprint([]byte(procurementFileID(file)))
 	require.NoError(t, store.saveFile(ctx, key, fileKey, file, false))
 	unexpected, err := json.Marshal(entities.ProcurementFile{
-		ID: "unexpected", Name: "ТЗ from unrelated active row.pdf", URL: "https://example.test/unexpected.pdf",
+		Name: "ТЗ from unrelated active row.pdf", URL: "https://example.test/terms.pdf?document=extra",
 	})
 	require.NoError(t, err)
 	_, err = store.db.ExecContext(ctx, `

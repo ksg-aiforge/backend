@@ -146,6 +146,10 @@ func (s *Storage) saveCardVersion(
 		}
 		return false, nil
 	}
+	listSnapshot, err := encodeTenderListSnapshot(card)
+	if err != nil {
+		return false, err
+	}
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO procurement_card_version (source, external_id, hash, card)
 		VALUES ($1, $2, $3, $4::JSONB)
@@ -159,13 +163,13 @@ func (s *Storage) saveCardVersion(
 		UPDATE procurement SET
 		    analysis_pending = CASE WHEN card_hash IS DISTINCT FROM $3 THEN true ELSE analysis_pending END,
 		    card_hash = $3, next_refresh = $4, status = $5, last_seen = now(),
-		    qualification_summary = CASE
+		    qualification_summary = coalesce(CASE
 		        WHEN ((qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (summary - 'updatedAt')
 		        THEN jsonb_build_object('observed', summary,
 		            'fingerprint', coalesce(qualification_summary->'fingerprint', summary))
-		        ELSE qualification_summary END
+		        ELSE qualification_summary END, '{}'::JSONB) || jsonb_build_object('read', $6::JSONB)
 		WHERE source = $1 AND external_id = $2
-	`, key.Source, key.ExternalID, hash, card.RefreshAt, card.Status)
+	`, key.Source, key.ExternalID, hash, card.RefreshAt, card.Status, string(listSnapshot))
 	if err != nil {
 		return false, fmt.Errorf("setting current procurement card: %w", err)
 	}

@@ -64,6 +64,35 @@ func TestTenderListCardMapsSummaryFieldsWithoutHeavyDetails(t *testing.T) {
 	require.Empty(t, card.Raw)
 }
 
+func TestTenderListSnapshotKeepsOnlyCompactCardAndExactDocumentIdentity(t *testing.T) {
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{Title: "Software"},
+		Lots: []entities.ProcurementLot{{
+			ID: "lot-1", Subject: "License", Items: []entities.ProcurementItem{{Description: "heavy item"}},
+			DeliveryPlaces: []string{"heavy delivery"},
+		}},
+		Files: []entities.ProcurementFile{
+			{LotID: "lot-1", Name: "Expected", URL: "https://example.test/file?document=expected"},
+			{LotID: "lot-1", Name: "Extra", URL: "https://example.test/file?document=extra"},
+		},
+		Properties: map[string]string{
+			" Порядок подачи предложений ": " По отдельным лотам ",
+			"Договор": "Шаблон заказчика",
+			"Heavy":   "unrelated long property",
+		},
+	}
+
+	snapshot := newTenderListSnapshot(card)
+	require.Empty(t, snapshot.Card.Files)
+	require.Empty(t, snapshot.Card.Properties)
+	require.Empty(t, snapshot.Card.Lots[0].Items)
+	require.Empty(t, snapshot.Card.Lots[0].DeliveryPlaces)
+	require.True(t, snapshot.SeparateLots)
+	require.Equal(t, "customer_template", snapshot.ContractFormat)
+	require.Len(t, snapshot.Documents, 2)
+	require.NotEqual(t, snapshot.Documents[0].Key, snapshot.Documents[1].Key)
+}
+
 func TestTenderListCompactQueries(t *testing.T) {
 	store := procurementTestStore(t)
 	rows, err := store.readTenderListBaseRows(t.Context(), "qualification-v1")

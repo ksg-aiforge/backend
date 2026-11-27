@@ -60,6 +60,9 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 				continue
 			}
 			if input.WaitingForImport() {
+				if err = s.scheduleQualificationInput(ctx, input); err != nil {
+					return err
+				}
 				continue
 			}
 			if err = s.setTenderAnalysisPending(ctx, input.Key, true); err != nil {
@@ -89,13 +92,14 @@ func (s *Storage) scheduleQualificationInput(ctx context.Context, input entities
 		VALUES ($1, $2, $3, $4, CASE WHEN $5::BOOL THEN now() END)
 		ON CONFLICT (source, external_id) DO UPDATE SET
 			input_version = excluded.input_version, pipeline_version = excluded.pipeline_version,
-			retry_at = excluded.retry_at, attempts = 0, lease_token = NULL, lease_until = NULL
+			retry_at = excluded.retry_at, attempts = 0, lease_token = NULL, lease_until = NULL, admission = NULL
 		WHERE procurement_qualification.input_version <> excluded.input_version
 		   OR procurement_qualification.pipeline_version <> excluded.pipeline_version
 		   OR ($5 AND procurement_qualification.retry_at IS NULL
 		          AND procurement_qualification.admission IS NULL AND procurement_qualification.attempts = 0)
 		   OR ($5 AND (procurement_qualification.lease_until IS NULL OR procurement_qualification.lease_until <= now())
 		          AND procurement_qualification.admission @> '[{"conditions":[{"reasonCode":"truncated_evidence"}]}]'::JSONB)
+		   OR (NOT $5 AND procurement_qualification.admission IS NOT NULL)
 		   OR (NOT $5 AND procurement_qualification.retry_at IS NOT NULL)
 	`, input.Key.Source, input.Key.ExternalID, input.Version, input.PipelineVersion, ready)
 	if err != nil {
@@ -191,7 +195,10 @@ func (s *Storage) ReconcileLegacyTenderAnalysis(
 		var keys []qualificationKey
 		if err := s.connection(ctx).SelectContext(ctx, &keys, `
 			SELECT source, external_id FROM procurement
-			WHERE status IN ('open', 'unknown') AND analysis_pending IS NULL
+			WHERE status IN ('open', 'unknown') AND (
+				analysis_pending IS NULL OR
+				(coalesce(card_hash, '') <> '' AND qualification_summary->'read' IS NULL)
+			)
 			ORDER BY source, external_id LIMIT $1 FOR UPDATE SKIP LOCKED
 		`, limit); err != nil {
 			return fmt.Errorf("listing legacy tender analysis rows: %w", err)
@@ -201,27 +208,27 @@ func (s *Storage) ReconcileLegacyTenderAnalysis(
 			if err != nil {
 				return err
 			}
+			if input.CardVersion != "" {
+				if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card); err != nil {
+					return err
+				}
+			}
 			current, err := s.qualificationResultCurrent(ctx, input)
 			if err != nil {
 				return err
 			}
-			result, err := s.connection(ctx).ExecContext(ctx, `
-				UPDATE procurement SET analysis_pending=$3
-				WHERE (source,external_id)=($1,$2) AND analysis_pending IS NULL
-			`, key.Source, key.ExternalID, !current)
-			if err != nil {
-				return fmt.Errorf("classifying legacy tender analysis row: %w", err)
+			if err = s.setTenderAnalysisPending(ctx, input.Key, !current); err != nil {
+				return err
 			}
-			changed, err := result.RowsAffected()
-			if err != nil {
-				return fmt.Errorf("checking legacy tender analysis update: %w", err)
-			}
-			processed += int(changed)
+			processed++
 		}
 		if err := s.connection(ctx).GetContext(ctx, &remaining, `
 			SELECT EXISTS (
 				SELECT 1 FROM procurement
-				WHERE status IN ('open', 'unknown') AND analysis_pending IS NULL
+				WHERE status IN ('open', 'unknown') AND (
+					analysis_pending IS NULL OR
+					(coalesce(card_hash, '') <> '' AND qualification_summary->'read' IS NULL)
+				)
 			)
 		`); err != nil {
 			return fmt.Errorf("checking legacy tender analysis rows: %w", err)

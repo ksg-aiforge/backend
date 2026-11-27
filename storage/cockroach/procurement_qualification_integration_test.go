@@ -532,6 +532,10 @@ func TestQualificationRequeuesHistoricalTruncatedVerdicts(t *testing.T) {
 		require.NoError(t, db.db.GetContext(ctx, &admission, `
 			SELECT admission FROM procurement_qualification WHERE (source,external_id)=($1,$2)
 		`, origin, test.id))
-		require.NotEmpty(t, admission, "pending must retain per-lot admission identity")
+		if test.pending {
+			require.Empty(t, admission, "pending input must not expose a verdict to an older reader")
+		} else {
+			require.NotEmpty(t, admission)
+		}
 	}
 }
