@@ -153,6 +153,12 @@ func fillDetailJSON(object map[string]any) {
 			tender[key] = []any{}
 		}
 	}
+	items, _ := tender["items"].([]any)
+	for _, item := range items {
+		if row, ok := item.(map[string]any); ok && row["catalogMatch"] == nil {
+			delete(row, "catalogMatch")
+		}
+	}
 	proposal, _ := tender["proposal"].(map[string]any)
 	if proposal == nil {
 		proposal = map[string]any{}

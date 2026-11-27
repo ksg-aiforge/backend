@@ -35,20 +35,26 @@ func TestTenderListCardMapsSummaryFieldsWithoutHeavyDetails(t *testing.T) {
 	deadline := published.Add(8 * time.Hour)
 	initialPrice, lotPrice := "900000", "450000"
 	smb := false
+	packed, err := json.Marshal(entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{
+			Number: "42", URL: "https://example.test/list/42", Channel: "public",
+			CardURL: "https://example.test/42", Title: "Software", Status: entities.ProcurementStatusClosed,
+			OriginalStatus: "Прием заявок", PublishedAt: &published, Deadline: &deadline,
+			InitialPrice: &initialPrice, SmallBusinessesOnly: &smb, CustomerName: "Customer",
+		},
+		Kind: "request", Organizer: entities.ProcurementParty{Name: "Organizer", INN: "7700000000"},
+		Currency: "RUB", Lots: []entities.ProcurementLot{{
+			ID: "lot-1", Number: "1", Subject: "License", Price: &lotPrice, OriginalStatus: "active",
+			Customers: []entities.ProcurementParty{{Name: "Lot customer"}},
+		}},
+	})
+	require.NoError(t, err)
 	row := tenderListBaseRow{
 		Source: "tektorg", ExternalID: "42", Status: entities.ProcurementStatusOpen,
-		Number: "42", URL: "https://example.test/list/42", Channel: "public", CardURL: "https://example.test/42",
-		Title: "Software", OriginalStatus: "Прием заявок", PublishedAt: &published, Deadline: &deadline,
-		InitialPrice: &initialPrice, SmallBusinessesOnly: &smb, CustomerName: "Customer",
-		Kind: "request", Organizer: json.RawMessage(`{"name":"Organizer","inn":"7700000000"}`),
-		Currency: "RUB", ContractFormat: "by_invoice",
+		Card: packed, ContractFormat: "by_invoice",
 	}
-	lots := []tenderListLotRow{{
-		Source: "tektorg", ExternalID: "42", ID: "lot-1", Number: "1", Subject: "License",
-		Price: &lotPrice, OriginalStatus: "active", Customers: json.RawMessage(`[{"name":"Lot customer"}]`),
-	}}
 
-	card, err := tenderListCard(row, lots)
+	card, err := tenderListCard(row)
 	require.NoError(t, err)
 	require.Equal(t, entities.ProcurementKey{Source: "tektorg", ExternalID: "42"}, card.Key)
 	require.Equal(t, "Software", card.Title)
@@ -95,16 +101,31 @@ func TestTenderListSnapshotKeepsOnlyCompactCardAndExactDocumentIdentity(t *testi
 	require.NotEqual(t, snapshot.Documents[0].Key, snapshot.Documents[1].Key)
 }
 
+func TestTenderListTechSpecLotsUsesExactDocumentNames(t *testing.T) {
+	card := entities.ProcurementCard{
+		Lots:  []entities.ProcurementLot{{ID: "lot-1"}, {ID: "lot-2"}},
+		Files: []entities.ProcurementFile{{Name: "General terms.pdf"}},
+	}
+	require.Empty(t, tenderListTechSpecLots(card, nil))
+
+	card.Files[0].Name = "Техническое задание.pdf"
+	require.Equal(t, []string{""}, tenderListTechSpecLots(card, nil))
+
+	card.Files[0].Name = "General terms.pdf"
+	documents := []entities.QualificationDocument{
+		{File: entities.ProcurementFile{Name: "General terms.pdf"}, State: "ready"},
+		{File: entities.ProcurementFile{LotID: "lot-2", Name: "ТЗ lot 2.pdf"}, State: "ready"},
+	}
+	require.Equal(t, []string{"lot-2"}, tenderListTechSpecLots(card, documents))
+}
+
 func TestTenderListCompactQueries(t *testing.T) {
 	store := procurementTestStore(t)
 	rows, err := store.readTenderListBaseRows(t.Context(), "qualification-v1")
 	require.NoError(t, err)
-	lots, err := store.readTenderListLots(t.Context())
-	require.NoError(t, err)
-	documents, err := store.readTenderListDocumentFacts(t.Context())
+	documents, err := store.readTenderListDocumentFacts(t.Context(), nil)
 	require.NoError(t, err)
 	_ = rows
-	_ = lots
 	_ = documents
 
 	tests := tenderTechSpecCases()

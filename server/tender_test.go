@@ -57,8 +57,16 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 		},
 		detail: manager.TenderDetail{
 			TenderSummary: summary,
-			Items:         []manager.TenderItem{},
-			Files:         []manager.TenderFile{},
+			Items: []manager.TenderItem{
+				{Name: "Unmatched license", Qty: 1, Unit: "pc"},
+				{
+					Name: "Matched license", Qty: 2, Unit: "pc",
+					CatalogMatch: &manager.TenderCatalogMatch{
+						SKU: "SKU-1", Name: "Catalog license", PriceRub: 1234.5,
+					},
+				},
+			},
+			Files: []manager.TenderFile{},
 			Proposal: manager.TenderProposal{System: manager.TenderProposalDraft{
 				Rows: []manager.TenderProposalRow{}, Payment: nil, DeliveryDate: nil, ValidUntil: nil,
 			}},
@@ -105,7 +113,12 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	detail := decodeJSON(t, detailResponse.Body)
 	require.Equal(t, "id-1", detail["id"])
 	require.NotContains(t, detail, "tender")
-	require.Equal(t, []any{}, detail["items"])
+	items := detail["items"].([]any)
+	require.Len(t, items, 2)
+	require.NotContains(t, items[0].(map[string]any), "catalogMatch")
+	require.Equal(t, map[string]any{
+		"sku": "SKU-1", "name": "Catalog license", "priceRub": 1234.5,
+	}, items[1].(map[string]any)["catalogMatch"])
 	require.Equal(t, []any{}, detail["comments"])
 	proposal := detail["proposal"].(map[string]any)
 	require.Nil(t, proposal["saved"])
