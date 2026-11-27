@@ -30,9 +30,20 @@ type ModelFinding struct {
 	Currency string                        `json:"currency"`
 	Evidence []ModelCitation               `json:"evidence"`
 
-	// subjectFirst marks a software_subject finding made from the short lot text:
-	// its quote is checked as a verbatim substring instead of a label or regexp.
-	subjectFirst bool
+	// Origin and Mixed are set by the subject-first classifier only and never come from JSON.
+	// A finding from OriginSubjectFirst is made from the short lot text: its quote is checked
+	// as a significant part of a name line of the lot instead of a label or regexp.
+	Origin FindingOrigin `json:"-"`
+	Mixed  bool          `json:"-"`
+}
+
+// FindingOrigin tells which path produced a finding. The zero value is the common model.
+type FindingOrigin string
+
+const OriginSubjectFirst FindingOrigin = "subject_first"
+
+func (f ModelFinding) subjectFirst() bool {
+	return f.Origin == OriginSubjectFirst && f.Code == entities.QualificationSoftware
 }
 
 type ModelUsage struct {
@@ -73,6 +84,22 @@ func ApplyFindings(
 }
 
 func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, index int, finding ModelFinding) {
+	applyCheckedFinding(facts, evidence, index, finding)
+	if index != softwareIndex || !finding.subjectFirst() {
+		return
+	}
+	// The verdict may come from a general procedure title: re-run the lot document checks
+	// that the loop in the manager would skip after a confirmed refusal.
+	checkRoseltorgProcedureSubjectConflict(facts, evidence)
+	if check := &facts.Conditions[index]; check.Verdict == entities.QualificationUnknown {
+		check.Note += subjectFirstCohortNote
+	}
+}
+
+func applyCheckedFinding(
+	facts *entities.QualificationFacts, evidence EvidenceSet, index int, finding ModelFinding,
+) {
+
 	if finding.Verdict != entities.QualificationYes && finding.Verdict != entities.QualificationNo {
 		return
 	}
@@ -110,8 +137,6 @@ func markUnverifiedFinding(check *entities.QualificationCheck) {
 
 func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
 	var result []entities.QualificationEvidence
-	subjectRequired := finding.Code == entities.QualificationSoftware && finding.Verdict == entities.QualificationNo &&
-		!finding.subjectFirst
 	for _, citation := range finding.Evidence {
 		quote := canonicalCitation(citation.Quote)
 		if size := utf8.RuneCountInString(quote); size < 8 || size > 700 {
@@ -123,7 +148,7 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 			}
 			for _, line := range fragment.intactLines() {
 				if quoteNegated(canonicalCitation(line), quote) ||
-					(subjectRequired && !isSubjectCitation(fragment, line, quote)) {
+					!acceptableSubjectLine(finding, set, fragment, line, quote) {
 
 					continue
 				}
@@ -139,9 +164,19 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 	return result
 }
 
+func acceptableSubjectLine(finding ModelFinding, set EvidenceSet, fragment EvidenceFragment, line, quote string) bool {
+	if finding.Code != entities.QualificationSoftware || finding.Verdict != entities.QualificationNo {
+		return true
+	}
+	if finding.subjectFirst() {
+		return subjectNameCitation(finding, set, fragment, line, quote)
+	}
+	return isSubjectCitation(fragment, line, quote)
+}
+
 func citableFragment(fragment EvidenceFragment, id string, finding ModelFinding) bool {
 	return fragment.ID == id && applicableFragment(fragment, finding.LotID) &&
-		(!finding.subjectFirst || !fragment.document)
+		(!finding.subjectFirst() || !fragment.document)
 }
 
 func canonicalCitation(text string) string {
@@ -241,7 +276,7 @@ func smbEvidenceConflicts(verdict entities.QualificationVerdict, text string) bo
 func findingNote(index int, f ModelFinding, proofs []entities.QualificationEvidence) string {
 	switch index {
 	case softwareIndex:
-		if f.subjectFirst {
+		if f.subjectFirst() {
 			return subjectFirstNote(f.Verdict)
 		}
 		if f.Verdict == entities.QualificationYes && anyProof(proofs, softwareSubject) {
@@ -261,8 +296,11 @@ func findingNote(index int, f ModelFinding, proofs []entities.QualificationEvide
 }
 
 const (
-	subjectFirstYesNote = "Модель определила предмет как ПО по названию и позициям."
-	subjectFirstNoNote  = "Модель определила предмет вне категории ПО по названию и позициям."
+	// subjectFirstCohortNote marks every unaccepted subject-first outcome so that the canary
+	// cohort can be told from the control by note.
+	subjectFirstCohortNote = " Предмет проверен моделью по названию и позициям."
+	subjectFirstYesNote    = "Модель определила предмет как ПО по названию и позициям."
+	subjectFirstNoNote     = "Модель определила предмет вне категории ПО по названию и позициям."
 )
 
 func subjectFirstNote(verdict entities.QualificationVerdict) string {

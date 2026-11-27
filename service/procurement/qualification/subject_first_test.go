@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
@@ -257,20 +258,26 @@ func TestSubjectFirstDoesNotRelaxOtherCriteria(t *testing.T) {
 		Code:    entities.QualificationSMB,
 		Verdict: entities.QualificationUnknown,
 	}
-	finding := ModelFinding{Code: entities.QualificationSMB, Verdict: entities.QualificationYes,
-		Evidence: []ModelCitation{{ID: "e1", Quote: "Участие открыто для всех поставщиков"}}, subjectFirst: true}
+	finding := ModelFinding{
+		Code:    entities.QualificationSMB,
+		Verdict: entities.QualificationYes,
+		Evidence: []ModelCitation{
+			{ID: "e1", Quote: "Участие открыто для всех поставщиков"},
+		},
+		Origin: OriginSubjectFirst,
+	}
 	require.Equal(
 		t,
 		entities.QualificationYes,
 		ApplyFindings(facts, evidence, []ModelFinding{finding}).Conditions[smbIndex].Verdict,
 	)
-	finding.subjectFirst = false
+	finding.Origin = ""
 	require.Equal(
 		t,
 		entities.QualificationYes,
 		ApplyFindings(facts, evidence, []ModelFinding{finding}).Conditions[smbIndex].Verdict,
 	)
-	require.Empty(t, findingNote(nmcIndex, ModelFinding{subjectFirst: true}, nil))
+	require.Empty(t, findingNote(nmcIndex, ModelFinding{Origin: OriginSubjectFirst}, nil))
 }
 
 func TestSubjectClassifierErrors(t *testing.T) {
@@ -332,11 +339,156 @@ func TestSubjectFirstDoesNotChangePipelineVersion(t *testing.T) {
 	require.NotContains(t, subjectPrompt, "rules-v8")
 }
 
-func TestMarkSubjectFirstOnlyFlagsSoftwareSubject(t *testing.T) {
-	in := []ModelFinding{{Code: entities.QualificationSoftware}, {Code: entities.QualificationSMB}}
-	out := MarkSubjectFirst(in)
-	require.True(t, out[0].subjectFirst)
-	require.False(t, out[1].subjectFirst)
-	require.False(t, in[0].subjectFirst, "input is not modified")
-	require.Empty(t, MarkSubjectFirst(nil))
+func TestSubjectFirstOriginOnlyForSoftwareSubject(t *testing.T) {
+	require.True(t, ModelFinding{Code: entities.QualificationSoftware, Origin: OriginSubjectFirst}.subjectFirst())
+	require.False(t, ModelFinding{Code: entities.QualificationSMB, Origin: OriginSubjectFirst}.subjectFirst())
+	require.False(t, ModelFinding{Code: entities.QualificationSoftware}.subjectFirst())
+}
+
+func TestClassifyRefusesLotWithoutSubjectText(t *testing.T) {
+	classifier := newTestSubjectClassifier(t, subjectReply("{}"))
+	empty := EvidenceSet{Fragments: []EvidenceFragment{{ID: "e1", Source: "card.kind", Text: "Закупка"}}}
+	require.False(t, HasSubjectText(empty, ""))
+	_, _, err := classifier.Classify(t.Context(), ModelRequest{
+		Evidence: empty, Criteria: []string{entities.QualificationSoftware},
+	})
+	require.ErrorIs(t, err, ErrNoSubjectText)
+	require.True(t, HasSubjectText(subjectEvidence(), "1"))
+}
+
+func noFinding(fragmentID, quote, lotID string) []ModelFinding {
+	return []ModelFinding{{
+		Code: entities.QualificationSoftware, Verdict: entities.QualificationNo, LotID: lotID, Reason: "тест",
+		Evidence: []ModelCitation{{ID: fragmentID, Quote: quote}}, Origin: OriginSubjectFirst,
+	}}
+}
+
+func unknownSoftware(lotID string) entities.QualificationFacts {
+	facts := entities.QualificationFacts{LotID: lotID, EvidenceComplete: true}
+	facts.Conditions[softwareIndex] = entities.QualificationCheck{
+		Code: entities.QualificationSoftware, Verdict: entities.QualificationUnknown,
+		ReasonCode: entities.QualificationMissingEvidence,
+	}
+	return facts
+}
+
+func TestSubjectFirstNoQuoteMustBeSignificantNameLine(t *testing.T) {
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: "Поставка канцелярских товаров для офиса"},
+		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Бумага офисная А4\nСрок поставки по заявке заказчика"},
+		{ID: "e3", Source: "card.Описание", Text: "Срок поставки по заявке заказчика"},
+		{ID: "e4", Source: "card.lots.items", LotID: "2", Text: "Степлеры металлические"},
+		{ID: "e5", Source: "Документ.docx", LotID: "1", document: true, Text: "Предмет закупки: Бумага офисная А4"},
+	}}
+	for name, tc := range map[string]struct {
+		id, quote string
+		want      entities.QualificationVerdict
+	}{
+		"whole title":              {"e1", "Поставка канцелярских товаров для офиса", entities.QualificationNo},
+		"most of the title":        {"e1", "Поставка канцелярских товаров", entities.QualificationNo},
+		"short part of the title":  {"e1", "для офиса", entities.QualificationUnknown},
+		"position name":            {"e2", "Бумага офисная А4", entities.QualificationNo},
+		"service line of position": {"e2", "Срок поставки по заявке заказчика", entities.QualificationUnknown},
+		"general description":      {"e3", "Срок поставки по заявке заказчика", entities.QualificationUnknown},
+		"other lot":                {"e4", "Степлеры металлические", entities.QualificationUnknown},
+		"document":                 {"e5", "Предмет закупки: Бумага офисная А4", entities.QualificationUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			facts := ApplyFindings(unknownSoftware("1"), set, noFinding(tc.id, tc.quote, "1"))
+			require.Equal(t, tc.want, facts.Conditions[softwareIndex].Verdict)
+			if tc.want == entities.QualificationUnknown {
+				require.Contains(t, facts.Conditions[softwareIndex].Note, subjectFirstCohortNote)
+			}
+		})
+	}
+}
+
+func TestSubjectFirstNoNeedsLotInMultiLotCard(t *testing.T) {
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: "Поставка канцелярских товаров"},
+		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Бумага офисная А4"},
+		{ID: "e3", Source: "card.lots.items", LotID: "2", Text: "Степлеры металлические"},
+	}}
+	facts := ApplyFindings(unknownSoftware(""), set, noFinding("e1", "Поставка канцелярских товаров", ""))
+	require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict)
+	single := EvidenceSet{Complete: true, Fragments: set.Fragments[:2]}
+	facts = ApplyFindings(unknownSoftware(""), single, noFinding("e1", "Поставка канцелярских товаров", ""))
+	require.Equal(t, entities.QualificationNo, facts.Conditions[softwareIndex].Verdict)
+}
+
+func TestSubjectFirstNoFromRoseltorgProcedureKeepsLotDocumentChecks(t *testing.T) {
+	const procedure = "Услуги по обслуживанию территории комплекса"
+	card := roseltorgLot("Юг. Сочи", procedure)
+	for name, tc := range map[string]struct {
+		text    string
+		limited bool
+	}{
+		"unread lot document":  {"", true},
+		"software in document": {"Предмет закупки: Лицензия Киберщит 1", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := entities.QualificationInput{Card: card, CardVersion: "card-v1"}
+			doc := DocumentText{
+				File: entities.QualificationDocument{
+					File:   entities.ProcurementFile{ID: "d", Name: "lot.docx", LotID: "1"},
+					Object: &entities.ProcurementObject{SHA256: "x"},
+				},
+				Text: tc.text, Limited: tc.limited,
+			}
+			evidence := BuildEvidence(input, []DocumentText{doc})
+			facts := CheckCard(card, time.Time{})
+			require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict)
+			var procedureID string
+			for _, fragment := range evidence.Fragments {
+				if fragment.procedureSubject {
+					procedureID = fragment.ID
+				}
+			}
+			require.NotEmpty(t, procedureID)
+			facts = ApplyFindings(facts, evidence, noFinding(procedureID, procedure, "1"))
+			require.NotEqual(t, entities.QualificationNo, facts.Conditions[softwareIndex].Verdict)
+			require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict)
+		})
+	}
+	// Without a conflicting or unread document the same answer is accepted.
+	evidence := BuildEvidence(entities.QualificationInput{Card: card, CardVersion: "card-v1"}, nil)
+	facts := CheckCard(card, time.Time{})
+	var procedureID string
+	for _, fragment := range evidence.Fragments {
+		if fragment.procedureSubject {
+			procedureID = fragment.ID
+		}
+	}
+	facts = ApplyFindings(facts, evidence, noFinding(procedureID, procedure, "1"))
+	require.Equal(t, entities.QualificationNo, facts.Conditions[softwareIndex].Verdict)
+}
+
+func TestSubjectFirstMarksUnacceptedOutcomes(t *testing.T) {
+	for _, content := range []string{
+		`{"software_subject":"unknown","mixed":false,"reason":"неясно","evidence":""}`,
+		`{"software_subject":"yes","mixed":true,"reason":"смесь","evidence":"Лицензия Альфа-Учёт"}`,
+		`{"software_subject":"no","mixed":false,"reason":"товары","evidence":"Поставка канцтоваров"}`,
+	} {
+		require.Contains(t, applySubject(t, content).Note, subjectFirstCohortNote)
+	}
+	require.NotContains(t, applySubject(
+		t,
+		`{"software_subject":"yes","mixed":false,"reason":"л","evidence":"Лицензия Альфа-Учёт"}`,
+	).Note, subjectFirstCohortNote)
+}
+
+func TestSubjectFirstVetoAndMixedAreReported(t *testing.T) {
+	set := subjectEvidence()
+	finding := ModelFinding{Code: entities.QualificationSoftware, Verdict: entities.QualificationNo, LotID: "1"}
+	require.True(t, SubjectFirstVeto(finding, set))
+	finding.Verdict = entities.QualificationYes
+	require.False(t, SubjectFirstVeto(finding, set))
+	classifier := newTestSubjectClassifier(t, subjectReply(
+		`{"software_subject":"yes","mixed":true,"reason":"смесь","evidence":"Лицензия Альфа-Учёт"}`))
+	findings, _, err := classifier.Classify(t.Context(), ModelRequest{
+		Evidence: set, Criteria: []string{entities.QualificationSoftware}, LotID: "1",
+	})
+	require.NoError(t, err)
+	require.True(t, findings[0].Mixed)
+	require.Equal(t, entities.QualificationUnknown, findings[0].Verdict)
 }

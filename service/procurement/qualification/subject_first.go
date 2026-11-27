@@ -10,6 +10,7 @@ import (
 	"hash/fnv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -25,6 +26,7 @@ const (
 	subjectTruncatedMark = "\n[…обрезано]"
 	subjectSchemaName    = "software_subject"
 
+	lotItemsSource          = "card.lots.items"
 	subjectLabelDescription = "описание"
 	subjectLabelSubject     = "предмет закупки"
 	subjectStageUnknown     = "unknown"
@@ -117,6 +119,9 @@ type subjectAnswer struct {
 	Evidence        string `json:"evidence"`
 }
 
+// Classify repeats about 40 lines of NeuralProxy.assess (request, call, error mapping);
+// a shared Chat helper is left for the next MR to keep this one out of neural_proxy.go.
+//
 // Classify has the same contract as NeuralProxy.Assess for the software_subject criterion.
 func (c *SubjectClassifier) Classify(
 	ctx context.Context, input ModelRequest,
@@ -128,7 +133,7 @@ func (c *SubjectClassifier) Classify(
 	}
 	text, fragments := subjectText(input.Evidence, input.LotID)
 	if len(fragments) == 0 {
-		return nil, usage, nil
+		return nil, usage, ErrNoSubjectText
 	}
 	user, err := subjectUserMessage(input.LotID, text)
 	if err != nil {
@@ -195,7 +200,7 @@ func subjectFinding(content, lotID string, fragments []EvidenceFragment) (ModelF
 	}
 	finding := ModelFinding{
 		Code: entities.QualificationSoftware, LotID: lotID, Reason: reason, Stage: subjectStageUnknown,
-		Evidence: []ModelCitation{}, subjectFirst: true,
+		Evidence: []ModelCitation{}, Origin: OriginSubjectFirst, Mixed: answer.Mixed,
 	}
 	switch answer.SoftwareSubject {
 	case "yes", "no":
@@ -216,16 +221,58 @@ func subjectFinding(content, lotID string, fragments []EvidenceFragment) (ModelF
 	return finding, nil
 }
 
-// MarkSubjectFirst flags software_subject findings that came from the subject-first path so
-// that their citation is checked as a verbatim substring of the lot text. The manager applies
-// it to everything the subject classifier returns; other criteria are left untouched.
-func MarkSubjectFirst(findings []ModelFinding) []ModelFinding {
-	marked := make([]ModelFinding, len(findings))
-	copy(marked, findings)
-	for i := range marked {
-		marked[i].subjectFirst = marked[i].Code == entities.QualificationSoftware
+// ErrNoSubjectText means the lot has no title, positions or description to classify.
+var ErrNoSubjectText = errors.New("lot has no subject text")
+
+// HasSubjectText reports whether the subject classifier has anything to read for the lot.
+func HasSubjectText(set EvidenceSet, lotID string) bool {
+	return len(subjectFragments(set, lotID)) > 0
+}
+
+// SubjectFirstVeto reports whether signs of software in any source of the lot reject a "no".
+func SubjectFirstVeto(finding ModelFinding, set EvidenceSet) bool {
+	return finding.Verdict == entities.QualificationNo &&
+		contradictingEvidence(softwareIndex, finding, set)
+}
+
+// subjectNameCitation accepts a "no" quote only from a name line of the lot (title, Roseltorg
+// procedure subject of this lot, or a position name) and only when it covers at least half of
+// that line: the quote must be the subject itself, not a service phrase or a short fragment.
+func subjectNameCitation(finding ModelFinding, set EvidenceSet, fragment EvidenceFragment, line, quote string) bool {
+	if !isSubjectNameLine(finding.LotID, fragment, line) || ambiguousLots(set, finding.LotID) {
+		return false
 	}
-	return marked
+	return 2*utf8.RuneCountInString(quote) >= utf8.RuneCountInString(canonicalCitation(line))
+}
+
+func isSubjectNameLine(lotID string, fragment EvidenceFragment, line string) bool {
+	switch {
+	case fragment.document:
+		return false
+	case fragment.Source == cardTitleSource:
+		return true
+	case fragment.procedureSubject:
+		return fragment.LotID != "" && fragment.LotID == lotID
+	case fragment.Source == lotItemsSource:
+		head, _, _ := strings.Cut(fragment.Text, "\n")
+		return !fragment.startsMidLine && fragment.LotID == lotID && line == head
+	default:
+		return false
+	}
+}
+
+// ambiguousLots is true when the card has several lots but the finding is not tied to one.
+func ambiguousLots(set EvidenceSet, lotID string) bool {
+	if lotID != "" {
+		return false
+	}
+	lots := map[string]struct{}{}
+	for _, fragment := range set.Fragments {
+		if fragment.Source == lotItemsSource && fragment.LotID != "" {
+			lots[fragment.LotID] = struct{}{}
+		}
+	}
+	return len(lots) > 1
 }
 
 func quoteFragmentID(quote string, fragments []EvidenceFragment) string {
@@ -262,7 +309,7 @@ func subjectSourceLabel(source string) string {
 		return "название"
 	case roseltorgProcedureSubjectSource:
 		return "предмет процедуры"
-	case "card.lots.items":
+	case lotItemsSource:
 		return "позиция"
 	}
 	if name, ok := strings.CutPrefix(source, "card."); ok {
@@ -292,7 +339,7 @@ func subjectText(set EvidenceSet, lotID string) (string, []EvidenceFragment) {
 
 func writeSubjectFragment(out *strings.Builder, fragment EvidenceFragment) {
 	label := subjectSourceLabel(fragment.Source)
-	if fragment.Source == "card.lots.items" {
+	if fragment.Source == lotItemsSource {
 		head, rest, _ := strings.Cut(fragment.Text, "\n")
 		if fragment.startsMidLine {
 			head, rest = "", fragment.Text
