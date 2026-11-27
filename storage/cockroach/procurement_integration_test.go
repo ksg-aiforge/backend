@@ -62,6 +62,70 @@ func TestAnalysisPendingTracksMeaningfulSummaryChanges(t *testing.T) {
 	requireAnalysisPending(t, db, key, boolPointer(true))
 }
 
+func TestTenderSourceHealthFollowsLastListAttempt(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	id := "source-health-" + rand.Text()
+	t.Cleanup(func() {
+		for _, table := range []string{"procurement_work", "procurement", "procurement_source_state"} {
+			_, err := db.db.ExecContext(context.Background(), "DELETE FROM "+table+" WHERE source=$1", id)
+			require.NoError(t, err)
+		}
+	})
+	start := func() entities.ProcurementPoll {
+		t.Helper()
+		poll, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollIncremental)
+		require.NoError(t, err)
+		return poll
+	}
+	state := func() entities.ProcurementSourceReadState {
+		t.Helper()
+		states, err := db.ReadTenderSourceStates(ctx)
+		require.NoError(t, err)
+		for _, row := range states {
+			if row.Source == id {
+				return row
+			}
+		}
+		t.Fatal("missing source health")
+		return entities.ProcurementSourceReadState{}
+	}
+	initial := start()
+	require.NoError(t, db.FinishProcurementPoll(ctx, initial, entities.ProcurementPollResult{Complete: true}))
+	require.Empty(t, state().Error)
+	key := entities.ProcurementKey{Source: id, ExternalID: "one"}
+	require.NoError(t, db.saveSummary(ctx, entities.ProcurementSummary{
+		Key: key, Status: entities.ProcurementStatusOpen,
+	}, time.Time{}))
+	_, err := db.db.ExecContext(ctx, `
+		UPDATE procurement_work SET last_error='http_404', retry_at=NULL
+		WHERE source=$1 AND stage='card'
+	`, id)
+	require.NoError(t, err)
+
+	failed := start()
+	require.NoError(t, db.FinishProcurementPoll(ctx, failed, entities.ProcurementPollResult{ErrorCode: "http_503"}))
+	require.Equal(t, "http_503", state().Error)
+	interrupted := start()
+	require.Equal(t, "http_503", state().Error)
+	require.NoError(t, db.FinishProcurementPoll(ctx, interrupted, entities.ProcurementPollResult{Interrupted: true}))
+	require.Equal(t, "http_503", state().Error)
+
+	shortPoll := start()
+	require.NoError(t, db.FinishProcurementPoll(ctx, shortPoll, entities.ProcurementPollResult{}))
+	recovered := state()
+	require.Empty(t, recovered.Error)
+	require.WithinDuration(t, initial.StartedAt, recovered.UpdatedAt, time.Microsecond)
+	require.ErrorIs(t, db.FinishProcurementPoll(
+		ctx, failed, entities.ProcurementPollResult{ErrorCode: "http_503"},
+	), storage.ErrStaleLease)
+	require.Empty(t, state().Error)
+	var savedError string
+	require.NoError(t, db.db.GetContext(ctx, &savedError,
+		"SELECT last_error FROM procurement_work WHERE source=$1 AND stage='card'", id))
+	require.Equal(t, "http_404", savedError)
+}
+
 func TestConcurrentProcurementPollClaimsSingleSource(t *testing.T) {
 	db := procurementTestStore(t)
 	id := "test-" + rand.Text()
@@ -106,8 +170,12 @@ func TestStaleProcurementPollCannotAdvanceWatermark(t *testing.T) {
 		db.SaveProcurementListPage(ctx, stale, entities.ProcurementListObservation{}),
 		storage.ErrStaleLease,
 	)
-	require.ErrorIs(t, db.FinishProcurementPoll(ctx, stale, true), storage.ErrStaleLease)
-	require.NoError(t, db.FinishProcurementPoll(ctx, fresh, true))
+	require.ErrorIs(
+		t,
+		db.FinishProcurementPoll(ctx, stale, entities.ProcurementPollResult{Complete: true}),
+		storage.ErrStaleLease,
+	)
+	require.NoError(t, db.FinishProcurementPoll(ctx, fresh, entities.ProcurementPollResult{Complete: true}))
 
 	next, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollIncremental)
 	require.NoError(t, err)
@@ -214,7 +282,7 @@ func TestProcurementReconciliationKeepsMissingCardAndPersistsSchedule(t *testing
 	require.NoError(t, db.SaveProcurementListPage(ctx, start, entities.ProcurementListObservation{
 		Records: []entities.ProcurementSummary{record},
 	}))
-	require.NoError(t, db.FinishProcurementPoll(ctx, start, true))
+	require.NoError(t, db.FinishProcurementPoll(ctx, start, entities.ProcurementPollResult{Complete: true}))
 
 	due, err = db.ProcurementReconciliationDue(ctx, id, cutoff)
 	require.NoError(t, err)
@@ -223,7 +291,7 @@ func TestProcurementReconciliationKeepsMissingCardAndPersistsSchedule(t *testing
 	reconcile, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollReconcile)
 	require.NoError(t, err)
 	require.NoError(t, db.SaveProcurementListPage(ctx, reconcile, entities.ProcurementListObservation{}))
-	require.NoError(t, db.FinishProcurementPoll(ctx, reconcile, true))
+	require.NoError(t, db.FinishProcurementPoll(ctx, reconcile, entities.ProcurementPollResult{Complete: true}))
 
 	due, err = db.ProcurementReconciliationDue(ctx, id, cutoff)
 	require.NoError(t, err)
