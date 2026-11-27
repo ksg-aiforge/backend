@@ -1,6 +1,9 @@
 package sberb2b
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 type requestRecord struct {
 	ID           string        `json:"id"`
@@ -44,4 +47,15 @@ type needItem struct {
 	Name        string       `json:"name"`
 	Count       *json.Number `json:"count"`
 	Description string       `json:"description"`
+}
+
+func (r requestRecord) categoryNames() string {
+	var names []string
+	for _, category := range r.Categories {
+		if name := strings.TrimSpace(category.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+
+	return strings.Join(names, "; ")
 }

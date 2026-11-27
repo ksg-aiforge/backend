@@ -155,14 +155,8 @@ func (c *Connector) record(record requestRecord) entities.ProcurementCard {
 	if record.WithoutPrice != nil && *record.WithoutPrice {
 		properties["нмц"] = "без НМЦ"
 	}
-	var categories []string
-	for _, category := range record.Categories {
-		if name := strings.TrimSpace(category.Name); name != "" {
-			categories = append(categories, name)
-		}
-	}
-	if len(categories) > 0 {
-		properties["categories"] = strings.Join(categories, "; ")
+	if categories := record.categoryNames(); categories != "" {
+		properties["categories"] = categories
 	}
 	card := entities.ProcurementCard{
 		ProcurementSummary:  c.summary(record),

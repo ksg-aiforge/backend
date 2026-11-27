@@ -312,39 +312,57 @@ const (
 
 var cardZone = regexp.MustCompile(`\((?:МСК|MSK)([+-]\d{2}:\d{2})\)`)
 
-// applyCardFields reads the label/value pairs of the current card markup and the
-// ОКПД2 class encoded in the IKZ.
-func applyCardFields(record *entities.ProcurementCard, root *html.Node) {
+// cardFields reads the label/value pairs of the current card markup.
+func cardFields(root *html.Node) map[string]string {
 	fields := make(map[string]string)
 	for node := range source.Elements(root, "") {
 		if source.Attr(node, "data-slot") != "field-root" {
 			continue
 		}
-		var label *html.Node
-		for child := range source.Elements(node, "label") {
-			if source.Attr(child, "data-slot") == "field-label" {
-				label = child
-				break
-			}
-		}
-		if label == nil {
-			continue
-		}
-		name := source.Text(label)
+		name := fieldLabel(node)
 		value := strings.TrimSpace(strings.TrimPrefix(source.Text(node), name))
 		if _, exists := fields[name]; name == "" || value == "" || name == fieldContact || exists {
 			continue
 		}
 		fields[name] = value
 	}
-	if len(fields) > 0 && record.Properties == nil {
+
+	return fields
+}
+
+func fieldLabel(root *html.Node) string {
+	for child := range source.Elements(root, "label") {
+		if source.Attr(child, "data-slot") == "field-label" {
+			return source.Text(child)
+		}
+	}
+
+	return ""
+}
+
+// applyCardFields copies the card fields and the ОКПД2 class encoded in the IKZ into the record.
+func applyCardFields(record *entities.ProcurementCard, root *html.Node) {
+	fields := cardFields(root)
+	ikz := cardIKZ(root)
+	if len(fields) > 0 || ikz != "" {
 		record.Properties = make(map[string]string, len(fields)+2)
 	}
 	for name, value := range fields {
 		record.Properties[name] = value
 	}
+	if ikz != "" {
+		record.Properties["ikz"] = ikz
+		if class := ikzOKPD2Class(ikz); class != "" {
+			record.Properties["okpd2Class"] = class
+		}
+	}
 
-	if title := fields[fieldTitle]; title != "" && (record.Title == "" || strings.HasPrefix(record.Title, genericTitle)) {
+	applyMainFields(record, fields)
+}
+
+func applyMainFields(record *entities.ProcurementCard, fields map[string]string) {
+	title := fields[fieldTitle]
+	if title != "" && (record.Title == "" || strings.HasPrefix(record.Title, genericTitle)) {
 		record.Title = title
 	}
 	if method := fields[fieldMethod]; method != "" {
@@ -360,15 +378,6 @@ func applyCardFields(record *entities.ProcurementCard, root *html.Node) {
 		name, inn, _ := strings.Cut(org, "•")
 		record.Organizer.Name = strings.TrimSpace(name)
 		record.Organizer.INN = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(inn), "ИНН"))
-	}
-	if ikz := cardIKZ(root); ikz != "" {
-		if record.Properties == nil {
-			record.Properties = make(map[string]string, 2)
-		}
-		record.Properties["ikz"] = ikz
-		if class := ikzOKPD2Class(ikz); class != "" {
-			record.Properties["okpd2Class"] = class
-		}
 	}
 }
 

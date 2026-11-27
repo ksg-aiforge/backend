@@ -173,8 +173,10 @@ func TestCardReadsFieldPairsAndIKZClass(t *testing.T) {
 	require.NoError(t, err)
 
 	record := serveCard(t, string(fixture)).Record
-	require.Equal(t, "Оказание услуг по предоставлению сертификатов технической поддержки программного комплекса ViPNet",
-		record.Title)
+	require.Equal(
+		t, "Оказание услуг по предоставлению сертификатов технической поддержки программного комплекса ViPNet",
+		record.Title,
+	)
 	require.NotNil(t, record.Price)
 	require.Equal(t, "402983.33", *record.Price)
 	require.NotNil(t, record.InitialPrice)
@@ -193,7 +195,9 @@ func TestCardReadsFieldPairsAndIKZClass(t *testing.T) {
 func TestCardIKZWithSeveralClassesGivesNoSignal(t *testing.T) {
 	fixture, err := os.ReadFile("testdata/card.html")
 	require.NoError(t, err)
-	page := strings.ReplaceAll(string(fixture), "262100110555110010100100980936202244", "262100110555110010100100980930000244")
+	page := strings.ReplaceAll(
+		string(fixture), "262100110555110010100100980936202244", "262100110555110010100100980930000244",
+	)
 
 	record := serveCard(t, page).Record
 	require.Equal(t, "262100110555110010100100980930000244", record.Properties["ikz"])
