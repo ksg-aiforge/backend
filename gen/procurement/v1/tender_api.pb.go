@@ -256,8 +256,11 @@ func (x *ListTendersRequest) GetPageToken() string {
 
 // ListTendersResponse is the stable frontend list envelope.
 type ListTendersResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Items         []*Tender              `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Items []*Tender              `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	// Deprecated: live list responses no longer provide a total count.
+	//
+	// Deprecated: Marked as deprecated in procurement/v1/tender_api.proto.
 	Total         int32                  `protobuf:"varint,2,opt,name=total,proto3" json:"total,omitempty"`
 	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	Sources       []*SourceStatus        `protobuf:"bytes,4,rep,name=sources,proto3" json:"sources,omitempty"`
@@ -304,6 +307,7 @@ func (x *ListTendersResponse) GetItems() []*Tender {
 	return nil
 }
 
+// Deprecated: Marked as deprecated in procurement/v1/tender_api.proto.
 func (x *ListTendersResponse) GetTotal() int32 {
 	if x != nil {
 		return x.Total
@@ -475,10 +479,10 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\b_nmc_minB\n" +
 	"\n" +
 	"\b_nmc_maxB\r\n" +
-	"\v_page_token\"\xbb\x02\n" +
+	"\v_page_token\"\xbf\x02\n" +
 	"\x13ListTendersResponse\x12,\n" +
-	"\x05items\x18\x01 \x03(\v2\x16.procurement.v1.TenderR\x05items\x12\x14\n" +
-	"\x05total\x18\x02 \x01(\x05R\x05total\x129\n" +
+	"\x05items\x18\x01 \x03(\v2\x16.procurement.v1.TenderR\x05items\x12\x18\n" +
+	"\x05total\x18\x02 \x01(\x05B\x02\x18\x01R\x05total\x129\n" +
 	"\n" +
 	"updated_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x126\n" +
 	"\asources\x18\x04 \x03(\v2\x1c.procurement.v1.SourceStatusR\asources\x12,\n" +
