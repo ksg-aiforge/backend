@@ -50,6 +50,15 @@ func (s *tenderReadStore) ReadTenderProcedure(
 	return entities.ProcurementReadProcedure{}, false, nil
 }
 
+func (s *tenderReadStore) ReadTenderListProcedures(
+	context.Context,
+	entities.ProcurementFixtureSettings,
+	time.Time,
+) ([]entities.ProcurementReadProcedure, error) {
+
+	return s.procedures, nil
+}
+
 func (s *tenderReadStore) ReadTenderSourceStates(context.Context) ([]entities.ProcurementSourceReadState, error) {
 	return s.sources, nil
 }
@@ -70,6 +79,15 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 			readProcedure("review", now.Add(5*time.Hour), admission("", entities.QualificationReview)),
 			readProcedure("excluded", now.Add(4*time.Hour), admission("", entities.QualificationExcluded)),
 			readProcedure("pending", now.Add(3*time.Hour)),
+			func() entities.ProcurementReadProcedure {
+				stale := readProcedure(
+					"stale",
+					now.Add(2*time.Hour),
+					admission("lot-2", entities.QualificationExcluded),
+				)
+				stale.QualificationPending = true
+				return stale
+			}(),
 			readProcedure("archived", now.Add(-30*24*time.Hour), admission("", entities.QualificationAdmitted)),
 		},
 		sources: []entities.ProcurementSourceReadState{
@@ -85,8 +103,8 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 
 	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 100})
 	require.NoError(t, err)
-	require.Equal(t, 3, result.Total)
-	require.ElementsMatch(t, []string{"admitted", "review", "pending"}, tenderNumbers(result.Items))
+	require.Equal(t, 4, result.Total)
+	require.ElementsMatch(t, []string{"admitted", "review", "pending", "stale"}, tenderNumbers(result.Items))
 	require.Equal(t, now.Add(-time.Minute), result.UpdatedAt)
 	require.Equal(t, []TenderSourceStatus{
 		{Source: "tektorg", OK: true},
@@ -100,6 +118,11 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 	require.Equal(t, "new", byNumber["admitted"].Status)
 	require.Equal(t, "new", byNumber["review"].Status)
 	require.Equal(t, "processing", byNumber["pending"].Status)
+	require.Equal(t, "processing", byNumber["stale"].Status)
+	require.Equal(t, "review", byNumber["stale"].Admission.State)
+	_, staleLot, err := tenderID(byNumber["stale"].ID)
+	require.NoError(t, err)
+	require.Empty(t, staleLot)
 	require.Len(t, byNumber["admitted"].ScoreConditions, 5)
 
 	withArchive, err := manager.List(t.Context(), now, TenderReadQuery{
@@ -108,7 +131,7 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 		PageSize:        100,
 	})
 	require.NoError(t, err)
-	require.Equal(t, 4, withArchive.Total)
+	require.Equal(t, 5, withArchive.Total)
 	require.True(t, indexTenders(withArchive.Items)["archived"].Archived)
 }
 
@@ -153,6 +176,43 @@ func TestTenderReadManagerFiltersThenSortsThenPages(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"10", "missing", "2"}, tenderNumbers(all.Items))
+}
+
+func TestTenderReadManagerUsesCurrentQualificationUnitsWhilePending(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	procedure := readProcedure(
+		"multi",
+		now.Add(6*time.Hour),
+		admission("old-lot", entities.QualificationExcluded),
+	)
+	procedure.QualificationPending = true
+	procedure.Card.Lots = []entities.ProcurementLot{
+		{ID: "lot-a", Number: "1", Subject: "A"},
+		{ID: "lot-b", Number: "2", Subject: "B"},
+	}
+	procedure.SeparateLots = true
+	store := &tenderReadStore{procedures: []entities.ProcurementReadProcedure{procedure}}
+	manager := NewTenderReadManager(
+		store,
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	)
+
+	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, []string{"lot-a", "lot-b"}, tenderLots(t, result.Items))
+
+	procedure.Card.Lots = procedure.Card.Lots[:1]
+	store.procedures = []entities.ProcurementReadProcedure{procedure}
+	result, err = manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, []string{"lot-a"}, tenderLots(t, result.Items))
+
+	procedure.Card.Lots = append(procedure.Card.Lots, entities.ProcurementLot{ID: "lot-b", Number: "2", Subject: "B"})
+	procedure.SeparateLots = false
+	store.procedures = []entities.ProcurementReadProcedure{procedure}
+	result, err = manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, []string{""}, tenderLots(t, result.Items))
 }
 
 func TestTenderStringSortMatchesRussianIntlOrdering(t *testing.T) {
@@ -254,6 +314,46 @@ func TestTenderReadManagerDerivesScoreAndListQuotePrepFromCurrentFacts(t *testin
 	require.Nil(t, result.Items[0].Score)
 }
 
+func TestTenderReadManagerReportsCatalogVATOnlyForAnApplicableSystemProposal(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	procedure := readProcedure("vat-risk", now.Add(4*time.Hour), admission("", entities.QualificationAdmitted))
+	procedure.Card.InitialPrice = stringPtr("1000")
+	procedure.Card.Currency = "RUB"
+	procedure.Match = map[string]entities.ProcurementReadMatch{
+		"": {Present: true, Ready: true, DraftTotal: "1100.00", CatalogVATUnconfirmed: true},
+	}
+	manager := NewTenderReadManager(&tenderReadStore{procedures: []entities.ProcurementReadProcedure{procedure}},
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"})
+
+	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, "needs_data", result.Items[0].QuotePrep)
+	require.NotContains(t, result.Items[0].Risks, "НДС цены каталога не подтверждён")
+
+	procedure.Match[""] = entities.ProcurementReadMatch{
+		Present: true, Ready: true, DraftTotal: "900.00", CatalogVATUnconfirmed: true,
+	}
+	manager = NewTenderReadManager(&tenderReadStore{procedures: []entities.ProcurementReadProcedure{procedure}},
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"})
+	result, err = manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, "draft", result.Items[0].QuotePrep)
+	require.Contains(t, result.Items[0].Risks, "НДС цены каталога не подтверждён")
+}
+
+func TestTenderRisksReportsTightVerifiedDeadline(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	item := TenderSummary{
+		DeadlineAt: now.Add(2 * time.Hour), DeadlineTZVerified: true,
+		NMC:             TenderNMC{State: "known"},
+		Admission:       TenderAdmission{State: "admitted"},
+		Payment:         TenderPayment{Kind: "unknown"},
+		ScoreConditions: []TenderScoreCondition{{Code: "time_to_submit", Verdict: "no"}},
+	}
+
+	require.Contains(t, tenderRisks(item, now), "Сжатый срок подачи")
+}
+
 func TestTenderReadManagerBuildsDetailFromCurrentSavedMatching(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	procedure := readProcedure("detail", now.Add(-time.Second), admission("lot-1", entities.QualificationAdmitted))
@@ -315,6 +415,46 @@ func TestTenderReadManagerBuildsDetailFromCurrentSavedMatching(t *testing.T) {
 	require.False(t, found)
 }
 
+func TestTenderReadManagerDoesNotRestoreStaleMatchingWhileQualificationIsPending(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	procedure := readProcedure("stale-detail", now.Add(4*time.Hour), admission("", entities.QualificationAdmitted))
+	procedure.InputVersion = "input-v1"
+	procedure.QualificationPending = true
+	procedure.Match = map[string]entities.ProcurementReadMatch{
+		"": {Present: true, Ready: true, DraftTotal: "120.00", Version: "match-v1"},
+	}
+	price := "120"
+	store := &tenderReadStore{
+		procedures: []entities.ProcurementReadProcedure{procedure},
+		matches: map[entities.MatchKey][]entities.MatchState{{
+			ProcurementKey: procedure.Key, Version: "match-v1",
+		}: {
+			{Done: true, Output: marshalRead(t, matching.RequirementSet{Complete: true})},
+			{
+				Unit: "row-1", Done: true,
+				Input: marshalRead(t, matching.Line{Ref: "source-1", Raw: "License"}),
+				Output: marshalRead(t, matching.LineMatch{State: "matched", Quote: &matching.Quote{
+					Total: price, Components: []matching.Component{{
+						SKU: "STALE-SKU", Name: "Stale price", Quantity: 1, Price: &price, Sum: price,
+					}},
+				}}),
+			},
+		},
+		},
+	}
+	manager := NewTenderReadManager(store, entities.ProcurementFixtureSettings{})
+
+	detail, found, err := manager.Get(t.Context(), now, fixtureID(procedure.Key, ""))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "processing", detail.Status)
+	require.Equal(t, "not_started", detail.QuotePrep)
+	require.Empty(t, detail.Proposal.System.Rows)
+	for _, item := range detail.Items {
+		require.Nil(t, item.CatalogMatch)
+	}
+}
+
 func TestTenderQuotePrepUsesQualificationEvidenceCeiling(t *testing.T) {
 	lowCardPrice := "1"
 	card := entities.ProcurementCard{
@@ -329,6 +469,39 @@ func TestTenderQuotePrepUsesQualificationEvidenceCeiling(t *testing.T) {
 	require.Equal(t, "draft", tenderQuotePrep(entities.ProcurementReadMatch{
 		Present: true, Ready: true, DraftTotal: "241.00",
 	}, card, admission))
+}
+
+func TestTenderContractFormatUsesDeterministicPriority(t *testing.T) {
+	tests := []struct {
+		name       string
+		properties map[string]string
+		want       string
+	}{
+		{name: "unknown", properties: nil, want: "unknown"},
+		{name: "invoice normalizes yo", properties: map[string]string{"Оплата": "Работа по счёту"}, want: "by_invoice"},
+		{
+			name: "supplier beats invoice",
+			properties: map[string]string{
+				"Оплата": "по счету", "Договор": "используется наш шаблон поставщика",
+			},
+			want: "supplier_template",
+		},
+		{
+			name: "customer beats all",
+			properties: map[string]string{
+				"Оплата": "по счету", "Поставщик": "договор по нашему шаблону",
+				"Заказчик": "договор по шаблону покупателя",
+			},
+			want: "customer_template",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			for range 100 {
+				require.Equal(t, test.want, tenderContractFormat(entities.ProcurementCard{Properties: test.properties}))
+			}
+		})
+	}
 }
 
 func TestTenderReadManagerPagesTenThousandAfterFullSort(t *testing.T) {
@@ -397,6 +570,17 @@ func tenderNumbers(items []TenderSummary) []string {
 		numbers[i] = items[i].Listings[0].Number
 	}
 	return numbers
+}
+
+func tenderLots(t *testing.T, items []TenderSummary) []string {
+	t.Helper()
+	lots := make([]string, 0, len(items))
+	for _, item := range items {
+		_, lot, err := tenderID(item.ID)
+		require.NoError(t, err)
+		lots = append(lots, lot)
+	}
+	return lots
 }
 
 func indexTenders(items []TenderSummary) map[string]TenderSummary {

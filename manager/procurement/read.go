@@ -43,6 +43,11 @@ type TenderReadStore interface {
 		entities.ProcurementFixtureSettings,
 		time.Time,
 	) (entities.ProcurementReadProcedure, bool, error)
+	ReadTenderListProcedures(
+		context.Context,
+		entities.ProcurementFixtureSettings,
+		time.Time,
+	) ([]entities.ProcurementReadProcedure, error)
 	ReadTenderSourceStates(context.Context) ([]entities.ProcurementSourceReadState, error)
 	IndexGeneration(context.Context, string) (string, error)
 	MatchRows(context.Context, entities.MatchKey) ([]entities.MatchState, error)
@@ -263,7 +268,7 @@ func (m *TenderReadManager) List(
 	var procedures []entities.ProcurementReadProcedure
 	var states []entities.ProcurementSourceReadState
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
-		procedures, err = m.store.ReadTenderProcedures(txCtx, m.settings, now)
+		procedures, err = m.store.ReadTenderListProcedures(txCtx, m.settings, now)
 		if err != nil {
 			return fmt.Errorf("reading tender procedures: %w", err)
 		}
@@ -375,14 +380,16 @@ func (m *TenderReadManager) Get(
 		return TenderDetail{}, false, nil
 	}
 	match := MatchingResult{State: "not_started", Items: []MatchedItem{}}
-	if len(rows) > 0 {
+	if summary.Status != "processing" && len(rows) > 0 {
 		admission := admissionForLot(procedure.Admissions, lot)
 		match, err = assembleMatch(rows, qualification.MatchingCeiling(fixtureUnit(procedure.Card, lot), admission))
 		if err != nil {
 			return TenderDetail{}, false, fmt.Errorf("assembling saved matching result: %w", err)
 		}
 	}
-	summary.QuotePrep = match.State
+	if summary.Status != "processing" && len(rows) > 0 {
+		summary.QuotePrep = match.State
+	}
 	items := tenderItems(fixtureUnit(procedure.Card, lot), lot, match)
 	proposal, err := tenderProposal(id, summary.Payment, match)
 	if err != nil {
@@ -426,7 +433,9 @@ func tenderSummaries(
 		return nil
 	}
 	admissions := procedure.Admissions
-	if len(admissions) == 0 {
+	if tenderProcedurePending(procedure, qualificationVersion) {
+		admissions = tenderPendingAdmissions(procedure)
+	} else if len(admissions) == 0 {
 		admissions = []entities.QualificationAdmission{{
 			State: entities.QualificationReview, Reason: "Анализ ещё выполняется",
 			EvaluationState: entities.QualificationEvaluationPending,
@@ -435,7 +444,10 @@ func tenderSummaries(
 	}
 	items := make([]TenderSummary, 0, len(admissions))
 	for _, admission := range admissions {
-		if admission.State == entities.QualificationExcluded {
+		pending := procedure.QualificationPending || procedure.CardChanged || procedure.CardUnavailable ||
+			(qualificationVersion != "" && procedure.QualificationVersion != qualificationVersion) ||
+			admission.EvaluationState == entities.QualificationEvaluationPending
+		if admission.State == entities.QualificationExcluded && !pending {
 			continue
 		}
 		item, ok := makeTenderSummary(procedure, qualificationVersion, admission, now)
@@ -473,15 +485,19 @@ func makeTenderSummary(
 	if card.Deadline == nil {
 		return TenderSummary{}, false
 	}
-	pending := procedure.QualificationPending || procedure.CardChanged || procedure.CardUnavailable ||
-		(qualificationVersion != "" && procedure.QualificationVersion != qualificationVersion) ||
-		admission.EvaluationState == entities.QualificationEvaluationPending
-	viewAdmission := tenderAdmission(admission)
+	pending := tenderQualificationPending(procedure, qualificationVersion, admission)
+	effectiveAdmission := admission
 	status := "new"
 	if pending {
 		status = "processing"
+		effectiveAdmission = entities.QualificationAdmission{
+			State:      entities.QualificationReview,
+			Reason:     "Анализ ещё выполняется",
+			Conditions: pendingAdmissionConditions(),
+		}
 	}
-	nmc := fixtureNMC(card, admission)
+	viewAdmission := tenderAdmission(effectiveAdmission)
+	nmc := fixtureNMC(card, effectiveAdmission)
 	facts := procedure.Facts[admission.LotID]
 	if facts.PaymentKind == "" {
 		facts.PaymentKind = "unknown"
@@ -535,19 +551,22 @@ func makeTenderSummary(
 		LotNumber:            fixtureLotNumber(procedure.Card, admission.LotID),
 		OfferValidityDays:    facts.OfferValidityDays,
 		RequiredDeliveryDays: facts.RequiredDeliveryDays,
-		QuotePrep:            tenderQuotePrep(procedure.Match[admission.LotID], card, admission),
+		QuotePrep:            tenderQuotePrepForAdmission(procedure, effectiveAdmission, pending, card),
 		Recommendation:       recommendation,
 		Vendors:              tenderVendors(procedure.Vendors[admission.LotID]),
 		PaymentTerms:         facts.PaymentTerms,
 		ContractFormat:       facts.ContractFormat,
 		HasTechSpec:          facts.HasTechSpec,
 		SMBOnly:              fixtureSMBOnly(card),
-		SimplifiedSubmission: admissionConditionBool(admission, entities.QualificationSubmission),
+		SimplifiedSubmission: admissionConditionBool(effectiveAdmission, entities.QualificationSubmission),
 		CommentsCount:        0,
 		OfferRub:             nil,
 	}
 	item.ScoreExplanation = tenderScoreExplanation(item, now)
 	item.Risks = tenderRisks(item, now)
+	if !pending && item.QuotePrep == "draft" && procedure.Match[admission.LotID].CatalogVATUnconfirmed {
+		item.Risks = append(item.Risks, "НДС цены каталога не подтверждён")
+	}
 	return item, true
 }
 
@@ -564,6 +583,54 @@ func pendingAdmissionConditions() []entities.QualificationCheck {
 		})
 	}
 	return conditions
+}
+
+func tenderQualificationPending(
+	procedure entities.ProcurementReadProcedure,
+	qualificationVersion string,
+	admission entities.QualificationAdmission,
+) bool {
+
+	return tenderProcedurePending(procedure, qualificationVersion) ||
+		admission.EvaluationState == entities.QualificationEvaluationPending
+}
+
+func tenderProcedurePending(
+	procedure entities.ProcurementReadProcedure,
+	qualificationVersion string,
+) bool {
+
+	return procedure.QualificationPending || procedure.CardChanged || procedure.CardUnavailable ||
+		(qualificationVersion != "" && procedure.QualificationVersion != qualificationVersion)
+}
+
+func tenderPendingAdmissions(procedure entities.ProcurementReadProcedure) []entities.QualificationAdmission {
+	newAdmission := func(lot string) entities.QualificationAdmission {
+		return entities.QualificationAdmission{
+			LotID: lot, State: entities.QualificationReview, Reason: "Анализ ещё выполняется",
+			EvaluationState: entities.QualificationEvaluationPending,
+			Conditions:      pendingAdmissionConditions(),
+		}
+	}
+	units := qualification.AdmissionLotIDs(procedure.Card, procedure.SeparateLots)
+	result := make([]entities.QualificationAdmission, 0, len(units))
+	for _, lot := range units {
+		result = append(result, newAdmission(lot))
+	}
+	return result
+}
+
+func tenderQuotePrepForAdmission(
+	procedure entities.ProcurementReadProcedure,
+	admission entities.QualificationAdmission,
+	pending bool,
+	card entities.ProcurementCard,
+) string {
+
+	if pending {
+		return "not_started"
+	}
+	return tenderQuotePrep(procedure.Match[admission.LotID], card, admission)
 }
 
 func tenderAdmission(admission entities.QualificationAdmission) TenderAdmission {
@@ -732,6 +799,8 @@ func tenderRisks(item TenderSummary, now time.Time) []string {
 	risks := []string{}
 	if item.DeadlineAt.Before(now) {
 		risks = append(risks, "Срок подачи истёк")
+	} else if tenderConditionVerdict(item.ScoreConditions, "time_to_submit") == "no" {
+		risks = append(risks, "Сжатый срок подачи")
 	}
 	if !item.DeadlineTZVerified {
 		risks = append(risks, "Часовой пояс срока не подтверждён")
@@ -769,21 +838,7 @@ func tenderDeadlineTZVerified(source string) bool {
 }
 
 func tenderContractFormat(card entities.ProcurementCard) string {
-	for key, value := range card.Properties {
-		text := strings.ToLower(strings.ReplaceAll(key+" "+value, "ё", "е"))
-		switch {
-		case strings.Contains(text, "договор") &&
-			(strings.Contains(text, "заказчик") || strings.Contains(text, "покупател")):
-			return "customer_template"
-		case strings.Contains(text, "договор") &&
-			(strings.Contains(text, "поставщик") || strings.Contains(text, "наш шаблон")):
-			return "supplier_template"
-		case strings.Contains(text, "по счет") ||
-			(strings.Contains(text, "счет") && strings.Contains(text, "без договор")):
-			return "by_invoice"
-		}
-	}
-	return "unknown"
+	return qualification.ContractFormat(card.Properties)
 }
 
 func tenderQuotePrep(

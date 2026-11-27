@@ -151,8 +151,16 @@ assert deploy['variables']['API_CHART'].endswith('/limits-chart')
 assert deploy['needs'] == [
     {'job': 'build_selectel', 'artifacts': True},
     {'job': 'config_api', 'artifacts': True},
+    {'job': 'deploy_selectel', 'artifacts': False},
 ]
-assert 'deploy_selectel' not in {need['job'] for need in deploy['needs']}
+agent_deploy = pipeline['deploy_selectel']
+agent_script = '\n'.join(agent_deploy['script'])
+prepare = 'agent_rollout.sh prepare'
+complete = 'agent_rollout.sh verify "$agent_image"'
+upgrade = 'helm upgrade --install "$PROJECT_NAME"'
+restore = 'kubectl --namespace "$NAMESPACE" scale deployment/"$PROJECT_NAME" --replicas=1'
+reconcile = 'agent_rollout.sh reconcile "$writer_pod"'
+assert agent_script.index(prepare) < agent_script.index(upgrade) < agent_script.index(restore) < agent_script.index(complete) < agent_script.index(reconcile)
 assert 'api_release.sh' in '\n'.join(deploy['script'])
 PYTHON
 

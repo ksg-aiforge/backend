@@ -98,17 +98,18 @@ type QualificationDocument struct {
 }
 
 type QualificationInput struct {
-	Key             ProcurementKey          `json:"key"`
-	Card            ProcurementCard         `json:"card"`
-	CardVersion     string                  `json:"cardVersion"`
-	CardChanged     bool                    `json:"-"`
-	CardUnavailable bool                    `json:"cardUnavailable,omitempty"`
-	Documents       []QualificationDocument `json:"documents"`
-	Version         string                  `json:"-"`
-	PipelineVersion string                  `json:"pipelineVersion"`
-	LeaseToken      string                  `json:"-"`
-	LeaseUntil      time.Time               `json:"-"`
-	Attempts        int                     `json:"-"`
+	Key                ProcurementKey          `json:"key"`
+	Card               ProcurementCard         `json:"card"`
+	CardVersion        string                  `json:"cardVersion"`
+	CardChanged        bool                    `json:"-"`
+	CardUnavailable    bool                    `json:"cardUnavailable,omitempty"`
+	Documents          []QualificationDocument `json:"documents"`
+	Version            string                  `json:"-"`
+	CompatibleVersions []string                `json:"-"`
+	PipelineVersion    string                  `json:"pipelineVersion"`
+	LeaseToken         string                  `json:"-"`
+	LeaseUntil         time.Time               `json:"-"`
+	Attempts           int                     `json:"-"`
 }
 
 func (i QualificationInput) WaitingForImport() bool {

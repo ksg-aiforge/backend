@@ -97,6 +97,55 @@ func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testi
 	require.Empty(t, selected["pending"].Admissions)
 	require.True(t, selected["pending"].CardUnavailable)
 
+	compact, err := store.ReadTenderListProcedures(ctx, settings, now)
+	require.NoError(t, err)
+	compactByID := make(map[string]entities.ProcurementReadProcedure)
+	for _, procedure := range compact {
+		if procedure.Key.Source == source {
+			compactByID[procedure.Key.ExternalID] = procedure
+		}
+	}
+	require.Equal(t, selected["saved"].Card.Number, compactByID["saved"].Card.Number)
+	require.Equal(t, selected["saved"].Card.Title, compactByID["saved"].Card.Title)
+	require.Equal(t, selected["saved"].Admissions, compactByID["saved"].Admissions)
+	require.Equal(t, selected["saved"].InputVersion, compactByID["saved"].InputVersion)
+	require.Equal(t, selected["saved"].Vendors, compactByID["saved"].Vendors)
+	require.Equal(t, selected["saved"].Match, compactByID["saved"].Match)
+	require.True(t, compactByID["pending"].QualificationPending)
+	pendingCard := selected["pending"].Card
+	pendingCard.Lots = []entities.ProcurementLot{{ID: "lot-a"}, {ID: "lot-b"}}
+	pendingCard.Properties = map[string]string{" Порядок подачи предложений ": " По отдельным лотам "}
+	pendingVersion, pendingPayload, err := encodeCard(pendingCard)
+	require.NoError(t, err)
+	_, err = store.saveCardVersion(ctx, pendingCard.Key, pendingCard, pendingVersion, pendingPayload)
+	require.NoError(t, err)
+	compact, err = store.ReadTenderListProcedures(ctx, settings, now)
+	require.NoError(t, err)
+	for _, procedure := range compact {
+		if procedure.Key == selected["pending"].Key {
+			require.True(t, procedure.SeparateLots)
+			require.Len(t, procedure.Card.Lots, 2)
+			require.Equal(t, "lot-a", procedure.Card.Lots[0].ID)
+			require.Equal(t, "lot-b", procedure.Card.Lots[1].ID)
+		}
+	}
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=NULL WHERE source=$1 AND external_id='saved'
+	`, source)
+	require.NoError(t, err)
+	legacy, err := store.ReadTenderListProcedures(ctx, settings, now)
+	require.NoError(t, err)
+	for _, procedure := range legacy {
+		if procedure.Key == selected["saved"].Key {
+			require.True(t, procedure.QualificationPending)
+			require.Equal(t, selected["saved"].Admissions, procedure.Admissions, "pending keeps stable lot IDs")
+		}
+	}
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=false WHERE source=$1 AND external_id='saved'
+	`, source)
+	require.NoError(t, err)
+
 	one, found, err := store.ReadTenderProcedure(
 		ctx,
 		entities.ProcurementKey{Source: source, ExternalID: "saved"},
@@ -147,7 +196,9 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	t.Cleanup(func() { cleanupTenderReadData(t, store, source) })
 	insertTenderReadProcedure(t, store, source, externalID, deadline, qualificationVersion, false)
 
-	file := entities.ProcurementFile{ID: "terms", Name: "Terms", URL: "https://example.test/terms.pdf"}
+	file := entities.ProcurementFile{
+		Name: "terms.pdf", URL: "https://example.test/terms.pdf?document=expected",
+	}
 	key := entities.ProcurementKey{Source: source, ExternalID: externalID}
 	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
 		Key: key, Number: externalID, URL: "https://example.test/" + externalID, Title: "Document change",
@@ -159,6 +210,15 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	require.NoError(t, err)
 	fileKey := fingerprint([]byte(procurementFileID(file)))
 	require.NoError(t, store.saveFile(ctx, key, fileKey, file, false))
+	unexpected, err := json.Marshal(entities.ProcurementFile{
+		Name: "ТЗ from unrelated active row.pdf", URL: "https://example.test/terms.pdf?document=extra",
+	})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_file(source,external_id,file_key,file,active)
+		VALUES ($1,$2,'unexpected',$3::JSONB,true)
+	`, source, externalID, string(unexpected))
+	require.NoError(t, err)
 	input, err := store.qualificationInput(ctx, key, qualificationVersion)
 	require.NoError(t, err)
 	admissions, err := json.Marshal([]entities.QualificationAdmission{{
@@ -171,11 +231,67 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 		VALUES ($1, $2, $3, $4, $5::JSONB)
 	`, source, externalID, input.Version, qualificationVersion, string(admissions))
 	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=false WHERE source=$1 AND external_id=$2
+	`, source, externalID)
+	require.NoError(t, err)
 	settings := entities.ProcurementFixtureSettings{QualificationVersion: qualificationVersion}
 	current, found, err := store.ReadTenderProcedure(ctx, key, settings, now)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.False(t, current.QualificationPending)
+	compact, err := store.ReadTenderListProcedures(ctx, settings, now)
+	require.NoError(t, err)
+	for _, procedure := range compact {
+		if procedure.Key == key {
+			require.Equal(t, current.Facts[""].HasTechSpec, procedure.Facts[""].HasTechSpec)
+		}
+	}
+	storedFile := file
+	storedFile.Name = "ТЗ from stored metadata.pdf"
+	storedMetadata, err := json.Marshal(storedFile)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_file SET file=$4::JSONB
+		WHERE (source,external_id,file_key)=($1,$2,$3)
+	`, source, externalID, fileKey, string(storedMetadata))
+	require.NoError(t, err)
+	input, err = store.qualificationInput(ctx, key, qualificationVersion)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET input_version=$3
+		WHERE (source,external_id)=($1,$2)
+	`, source, externalID, input.Version)
+	require.NoError(t, err)
+	storedName, found, err := store.ReadTenderProcedure(ctx, key, settings, now)
+	require.NoError(t, err)
+	require.True(t, found)
+	compact, err = store.ReadTenderListProcedures(ctx, settings, now)
+	require.NoError(t, err)
+	for _, procedure := range compact {
+		if procedure.Key == key {
+			require.Equal(t, boolPointer(true), storedName.Facts[""].HasTechSpec)
+			require.Equal(t, storedName.Facts[""].HasTechSpec, procedure.Facts[""].HasTechSpec)
+		}
+	}
+	file.Name = "ТЗ terms.pdf"
+	card.Files[0] = file
+	techVersion, techPayload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = store.saveCardVersion(ctx, key, card, techVersion, techPayload)
+	require.NoError(t, err)
+	require.NoError(t, store.saveFile(ctx, key, fileKey, file, true))
+	withTechSpec, found, err := store.ReadTenderProcedure(ctx, key, settings, now)
+	require.NoError(t, err)
+	require.True(t, found)
+	compact, err = store.ReadTenderListProcedures(ctx, settings, now)
+	require.NoError(t, err)
+	for _, procedure := range compact {
+		if procedure.Key == key {
+			require.Equal(t, boolPointer(true), withTechSpec.Facts[""].HasTechSpec)
+			require.Equal(t, withTechSpec.Facts[""].HasTechSpec, procedure.Facts[""].HasTechSpec)
+		}
+	}
 
 	object, err := json.Marshal(entities.ProcurementObject{
 		Key: "sha256/ready", SHA256: "ready", MediaType: "application/pdf", Size: 10,
@@ -201,6 +317,82 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	require.True(t, found)
 	require.True(t, changed.QualificationPending)
 	require.Empty(t, changed.InputVersion)
+	require.Equal(t, boolPointer(true), changed.Facts[""].HasTechSpec)
+	compact, err = store.ReadTenderListProcedures(ctx, settings, now)
+	require.NoError(t, err)
+	for _, procedure := range compact {
+		if procedure.Key == key {
+			require.Equal(t, changed.Facts[""].HasTechSpec, procedure.Facts[""].HasTechSpec)
+		}
+	}
+}
+
+func TestReadTenderProcedureRepairsAttachmentMetadataAcrossRetries(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	source := "read-api-attachment-" + rand.Text()
+	externalID := "attachment-repair"
+	qualificationVersion := "qualification-attachment-v1"
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	deadline := now.Add(time.Hour)
+	t.Cleanup(func() { cleanupTenderReadData(t, store, source) })
+	insertTenderReadProcedure(t, store, source, externalID, deadline, qualificationVersion, false)
+
+	file := entities.ProcurementFile{ID: "terms", Name: "Terms", URL: "https://example.test/terms.pdf"}
+	key := entities.ProcurementKey{Source: source, ExternalID: externalID}
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key: key, Number: externalID, URL: "https://example.test/" + externalID, Title: "Attachment repair",
+		Status: entities.ProcurementStatusOpen, Deadline: &deadline, CustomerName: "Customer",
+	}, Files: []entities.ProcurementFile{file}, AttachmentsComplete: true}
+	version, payload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = store.saveCardVersion(ctx, key, card, version, payload)
+	require.NoError(t, err)
+	fileKey := fingerprint([]byte(procurementFileID(file)))
+	require.NoError(t, store.saveFile(ctx, key, fileKey, file, false))
+	input, err := store.qualificationInput(ctx, key, qualificationVersion)
+	require.NoError(t, err)
+	admissions, err := json.Marshal([]entities.QualificationAdmission{{
+		State: entities.QualificationAdmitted, Reason: "saved",
+		EvaluationState: entities.QualificationEvaluationCurrent,
+	}})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_qualification(source, external_id, input_version, pipeline_version, admission)
+		VALUES ($1, $2, $3, $4, $5::JSONB)
+	`, source, externalID, input.Version, qualificationVersion, string(admissions))
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=false WHERE (source,external_id)=($1,$2)
+	`, source, externalID)
+	require.NoError(t, err)
+	settings := entities.ProcurementFixtureSettings{QualificationVersion: qualificationVersion}
+
+	object, err := json.Marshal(entities.ProcurementObject{
+		Key: "sha256/ready", SHA256: "ready", MediaType: "application/pdf", Size: 10,
+	})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_file_version(source, external_id, file_key, hash, object)
+		VALUES ($1, $2, $3, 'ready', $4::JSONB)
+	`, source, externalID, fileKey, string(object))
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_file SET content_hash='ready'
+		WHERE (source,external_id,file_key)=($1,$2,$3)
+	`, source, externalID, fileKey)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		DELETE FROM procurement_work
+		WHERE (source,external_id,stage,file_key)=($1,$2,'attachment',$3)
+	`, source, externalID, fileKey)
+	require.NoError(t, err)
+
+	changed, found, err := store.ReadTenderProcedure(ctx, key, settings, now)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, changed.QualificationPending)
+	require.Empty(t, changed.InputVersion)
 	require.Nil(t, changed.Facts[""].HasTechSpec)
 	require.Equal(t, "Terms.pdf", changed.Card.Files[0].Name)
 
@@ -208,14 +400,13 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, "Terms", currentInput.Documents[0].File.Name)
 	_, err = store.db.ExecContext(ctx, `
-		UPDATE procurement_qualification SET input_version = $3 WHERE (source, external_id) = ($1, $2)
+		UPDATE procurement_qualification SET input_version=$3 WHERE (source,external_id)=($1,$2)
 	`, source, externalID, currentInput.Version)
 	require.NoError(t, err)
 	require.NoError(t, store.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, false))
 	claims, err := store.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{source}, source)
 	require.NoError(t, err)
 	require.Len(t, claims, 1)
-
 	attachment := entities.ProcurementAttachment{Object: &entities.ProcurementObject{
 		Key: "sha256/ready", SHA256: "ready", Size: 10, DownloadName: "Confirmed.pdf",
 	}}
@@ -274,8 +465,8 @@ func insertTenderReadProcedure(
 	payload, err := json.Marshal(card)
 	require.NoError(t, err)
 	_, err = store.db.ExecContext(ctx, `
-		INSERT INTO procurement(source, external_id, number, summary, status, last_seen)
-		VALUES ($1, $2, $2, $3::JSONB, 'open', $4)
+		INSERT INTO procurement(source, external_id, number, summary, status, last_seen, analysis_pending)
+		VALUES ($1, $2, $2, $3::JSONB, 'open', $4, true)
 	`, source, externalID, string(payload), published)
 	require.NoError(t, err)
 	_, err = store.db.ExecContext(ctx, `
@@ -301,6 +492,10 @@ func insertTenderReadProcedure(
 		INSERT INTO procurement_qualification(source, external_id, input_version, pipeline_version, admission)
 		VALUES ($1, $2, $3, $4, $5::JSONB)
 	`, source, externalID, input.Version, qualificationVersion, string(admissions))
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=false WHERE source=$1 AND external_id=$2
+	`, source, externalID)
 	require.NoError(t, err)
 	return input.Version
 }

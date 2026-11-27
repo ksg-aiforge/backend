@@ -357,6 +357,44 @@ func SeparateLots(card entities.ProcurementCard) bool {
 	}
 }
 
+func ContractFormat(properties map[string]string) string {
+	customerTemplate, supplierTemplate, byInvoice := false, false, false
+	for key, value := range properties {
+		text := normalized(key + " " + value)
+		customerTemplate = customerTemplate || strings.Contains(text, "договор") &&
+			(strings.Contains(text, "заказчик") || strings.Contains(text, "покупател"))
+		supplierTemplate = supplierTemplate || strings.Contains(text, "договор") &&
+			(strings.Contains(text, "поставщик") || strings.Contains(text, "наш шаблон"))
+		byInvoice = byInvoice || strings.Contains(text, "по счет") ||
+			(strings.Contains(text, "счет") && strings.Contains(text, "без договор"))
+	}
+	switch {
+	case customerTemplate:
+		return "customer_template"
+	case supplierTemplate:
+		return "supplier_template"
+	case byInvoice:
+		return "by_invoice"
+	default:
+		return "unknown"
+	}
+}
+
+// AdmissionLotIDs returns the public qualification units produced for the current card.
+func AdmissionLotIDs(card entities.ProcurementCard, separateLots bool) []string {
+	if len(card.Lots) == 1 {
+		return []string{card.Lots[0].ID}
+	}
+	if len(card.Lots) == 0 || !separateLots {
+		return []string{""}
+	}
+	result := make([]string, 0, len(card.Lots))
+	for _, lot := range card.Lots {
+		result = append(result, lot.ID)
+	}
+	return result
+}
+
 func LotProperties(properties map[string]string) map[string]string {
 	result := make(map[string]string, len(properties))
 	for key, value := range properties {

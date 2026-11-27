@@ -212,6 +212,18 @@ func (s *Storage) FailProcurementWork(
 		if err = requireLease(result, err, "recording procurement failure"); err != nil {
 			return err
 		}
+		if failure.RetryAt == nil {
+			changed, changeErr := s.procurementFailureChangesAnalysis(ctx, claim)
+			if changeErr != nil {
+				return changeErr
+			}
+			if changed {
+				err = s.setTenderAnalysisPending(ctx, claim.Key, true)
+			}
+			if err != nil {
+				return err
+			}
+		}
 
 		for _, object := range failure.Raw {
 			if err = s.saveRaw(ctx, claim.Key, string(claim.Stage)+"_error", object); err != nil {
@@ -224,6 +236,35 @@ func (s *Storage) FailProcurementWork(
 
 		return nil
 	})
+}
+
+func (s *Storage) procurementFailureChangesAnalysis(
+	ctx context.Context,
+	claim entities.ProcurementClaim,
+) (bool, error) {
+
+	var changed bool
+	var err error
+	switch claim.Stage {
+	case entities.ProcurementStageCard:
+		err = s.connection(ctx).GetContext(ctx, &changed, `
+			SELECT card_hash IS NULL OR card_hash = '' FROM procurement
+			WHERE (source, external_id) = ($1, $2)
+		`, claim.Key.Source, claim.Key.ExternalID)
+	case entities.ProcurementStageAttachment:
+		err = s.connection(ctx).GetContext(ctx, &changed, `
+			SELECT content_hash IS NULL OR content_hash = '' FROM procurement_file
+			WHERE (source, external_id, file_key) = ($1, $2, $3) AND active
+		`, claim.Key.Source, claim.Key.ExternalID, claim.FileKey)
+	case entities.ProcurementStageQualification:
+		return false, nil
+	default:
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking procurement failure analysis impact: %w", err)
+	}
+	return changed, nil
 }
 
 func (s *Storage) ProcurementBacklog(ctx context.Context) ([]entities.ProcurementBacklog, error) {

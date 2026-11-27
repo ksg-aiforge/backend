@@ -79,6 +79,8 @@ func (m *Manager) ProcessNext(ctx context.Context, stage entities.ProcurementSta
 		err = m.processCard(ctx, claim, settings)
 	case entities.ProcurementStageAttachment:
 		err = m.processAttachment(ctx, claim, settings.Connector)
+	case entities.ProcurementStageQualification:
+		err = errors.New("qualification work has a separate manager")
 	}
 	if errors.Is(err, storage.ErrStaleLease) {
 		return true, nil

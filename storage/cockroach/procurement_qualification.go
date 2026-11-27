@@ -23,6 +23,7 @@ func (k qualificationKey) domain() entities.ProcurementKey {
 	return entities.ProcurementKey{Source: k.Source, ExternalID: k.ExternalID}
 }
 
+//nolint:gocognit // Cursor reconciliation keeps exact legacy and scheduling transitions in one transaction.
 func (s *Storage) ScheduleQualification(ctx context.Context, version string, limit int) error {
 	if limit <= 0 {
 		return errors.New("qualification page size must be positive")
@@ -48,8 +49,24 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 			if err != nil {
 				return err
 			}
-			if input.WaitingForImport() {
+			current, err := s.qualificationResultCurrent(ctx, input)
+			if err != nil {
+				return err
+			}
+			if current {
+				if err = s.setTenderAnalysisPending(ctx, input.Key, false); err != nil {
+					return err
+				}
 				continue
+			}
+			if input.WaitingForImport() {
+				if err = s.scheduleQualificationInput(ctx, input); err != nil {
+					return err
+				}
+				continue
+			}
+			if err = s.setTenderAnalysisPending(ctx, input.Key, true); err != nil {
+				return err
 			}
 			if err = s.scheduleQualificationInput(ctx, input); err != nil {
 				return err
@@ -82,12 +99,213 @@ func (s *Storage) scheduleQualificationInput(ctx context.Context, input entities
 		          AND procurement_qualification.admission IS NULL AND procurement_qualification.attempts = 0)
 		   OR ($5 AND (procurement_qualification.lease_until IS NULL OR procurement_qualification.lease_until <= now())
 		          AND procurement_qualification.admission @> '[{"conditions":[{"reasonCode":"truncated_evidence"}]}]'::JSONB)
+		   OR (NOT $5 AND procurement_qualification.admission IS NOT NULL)
 		   OR (NOT $5 AND procurement_qualification.retry_at IS NOT NULL)
 	`, input.Key.Source, input.Key.ExternalID, input.Version, input.PipelineVersion, ready)
 	if err != nil {
 		return fmt.Errorf("scheduling procurement qualification: %w", err)
 	}
+	return s.setTenderAnalysisPending(ctx, input.Key, true)
+}
+
+func (s *Storage) qualificationResultCurrent(
+	ctx context.Context,
+	input entities.QualificationInput,
+) (bool, error) {
+
+	if input.WaitingForImport() {
+		return false, nil
+	}
+	var stored struct {
+		InputVersion    string     `db:"input_version"`
+		PipelineVersion string     `db:"pipeline_version"`
+		RetryAt         *time.Time `db:"retry_at"`
+		LeaseUntil      *time.Time `db:"lease_until"`
+		Admission       []byte     `db:"admission"`
+		Truncated       bool       `db:"truncated"`
+	}
+	err := s.connection(ctx).GetContext(ctx, &stored, `
+		SELECT input_version, pipeline_version, retry_at, lease_until, admission,
+			coalesce(admission @> '[{"conditions":[{"reasonCode":"truncated_evidence"}]}]'::JSONB, false)
+				AS truncated
+		FROM procurement_qualification WHERE (source, external_id) = ($1, $2)
+	`, input.Key.Source, input.Key.ExternalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading stored qualification state: %w", err)
+	}
+	currentVersion := false
+	for _, version := range input.CompatibleVersions {
+		if stored.InputVersion == version {
+			currentVersion = true
+			break
+		}
+	}
+	truncatedDue := stored.Truncated && (stored.LeaseUntil == nil || !stored.LeaseUntil.After(time.Now()))
+	return !truncatedDue && currentVersion && stored.PipelineVersion == input.PipelineVersion &&
+		stored.RetryAt == nil && string(stored.Admission) != "null" && len(stored.Admission) > 0, nil
+}
+
+func (s *Storage) reconcileTenderAnalysis(ctx context.Context, key entities.ProcurementKey) error {
+	var pipeline string
+	err := s.connection(ctx).GetContext(ctx, &pipeline, `
+		SELECT pipeline_version FROM procurement_qualification
+		WHERE (source, external_id) = ($1, $2)
+	`, key.Source, key.ExternalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading tender analysis pipeline: %w", err)
+	}
+	input, err := s.qualificationInput(ctx, key, pipeline)
+	if err != nil {
+		return err
+	}
+	current, err := s.qualificationResultCurrent(ctx, input)
+	if err != nil {
+		return err
+	}
+	if current {
+		return s.setTenderAnalysisPending(ctx, key, false)
+	}
 	return nil
+}
+
+// ReconcileLegacyTenderAnalysis classifies rows created before analysis_pending existed.
+//
+//nolint:gocognit // Exact snapshot backfill and state classification must share the locked transaction.
+func (s *Storage) ReconcileLegacyTenderAnalysis(
+	ctx context.Context,
+	pipeline string,
+	limit int,
+) (int, bool, error) {
+
+	if pipeline == "" {
+		return 0, false, errors.New("qualification pipeline version is required")
+	}
+	if limit <= 0 {
+		return 0, false, errors.New("legacy tender analysis page size must be positive")
+	}
+	processed := 0
+	remaining := false
+	err := s.RunInTx(ctx, func(ctx context.Context) error {
+		processed = 0
+		remaining = false
+		var keys []struct {
+			qualificationKey
+
+			AnalysisPending *bool `db:"analysis_pending"`
+		}
+		if err := s.connection(ctx).SelectContext(ctx, &keys, `
+			SELECT source, external_id, analysis_pending FROM procurement
+			WHERE status IN ('open', 'unknown') AND (
+				analysis_pending IS NULL OR
+				(coalesce(card_hash, '') <> '' AND qualification_summary->'read' IS NULL)
+			)
+			ORDER BY source, external_id LIMIT $1 FOR UPDATE SKIP LOCKED
+		`, limit); err != nil {
+			return fmt.Errorf("listing legacy tender analysis rows: %w", err)
+		}
+		for _, key := range keys {
+			input, err := s.qualificationInput(ctx, key.domain(), pipeline)
+			if err != nil {
+				return err
+			}
+			if input.CardVersion != "" {
+				if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card); err != nil {
+					return err
+				}
+			}
+			if key.AnalysisPending == nil {
+				current, currentErr := s.qualificationResultCurrent(ctx, input)
+				if currentErr != nil {
+					return currentErr
+				}
+				if err = s.setTenderAnalysisPending(ctx, input.Key, !current); err != nil {
+					return err
+				}
+			}
+			processed++
+		}
+		if err := s.connection(ctx).GetContext(ctx, &remaining, `
+			SELECT EXISTS (
+				SELECT 1 FROM procurement
+				WHERE status IN ('open', 'unknown') AND (
+					analysis_pending IS NULL OR
+					(coalesce(card_hash, '') <> '' AND qualification_summary->'read' IS NULL)
+				)
+			)
+		`); err != nil {
+			return fmt.Errorf("checking legacy tender analysis rows: %w", err)
+		}
+		return nil
+	})
+	return processed, remaining, err
+}
+
+func (s *Storage) ListTenderStateKeys(
+	ctx context.Context,
+	after entities.ProcurementKey,
+	limit int,
+) ([]entities.ProcurementKey, error) {
+
+	if limit <= 0 {
+		return nil, errors.New("tender state page size must be positive")
+	}
+	var rows []qualificationKey
+	if err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT source, external_id FROM procurement
+		WHERE status IN ('open', 'unknown') AND (source,external_id) > ($1,$2)
+		ORDER BY source,external_id LIMIT $3
+	`, after.Source, after.ExternalID, limit); err != nil {
+		return nil, fmt.Errorf("listing tender state keys: %w", err)
+	}
+	keys := make([]entities.ProcurementKey, len(rows))
+	for i, row := range rows {
+		keys[i] = row.domain()
+	}
+	return keys, nil
+}
+
+func (s *Storage) RebuildTenderState(
+	ctx context.Context,
+	key entities.ProcurementKey,
+	pipeline string,
+) error {
+
+	if pipeline == "" {
+		return errors.New("qualification pipeline version is required")
+	}
+	return s.RunInTx(ctx, func(ctx context.Context) error {
+		var present bool
+		err := s.connection(ctx).GetContext(ctx, &present, `
+			SELECT true FROM procurement
+			WHERE (source,external_id)=($1,$2) AND status IN ('open', 'unknown') FOR UPDATE
+		`, key.Source, key.ExternalID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("locking tender state: %w", err)
+		}
+		input, err := s.qualificationInput(ctx, key, pipeline)
+		if err != nil {
+			return err
+		}
+		if input.CardVersion != "" {
+			if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card); err != nil {
+				return err
+			}
+		}
+		current, err := s.qualificationResultCurrent(ctx, input)
+		if err != nil {
+			return err
+		}
+		return s.setTenderAnalysisPending(ctx, input.Key, !current)
+	})
 }
 
 func (s *Storage) ClaimQualification(ctx context.Context, version string) (*entities.QualificationInput, error) {
@@ -124,14 +342,24 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 		if err != nil {
 			return err
 		}
-		if current.Version != row.InputVersion || current.WaitingForImport() {
+		if !containsQualificationVersion(current.CompatibleVersions, row.InputVersion) || current.WaitingForImport() {
 			return s.scheduleQualificationInput(ctx, current)
 		}
+		current.Version = row.InputVersion
 		current.LeaseToken, current.LeaseUntil, current.Attempts = token, row.LeaseUntil, row.Attempts
 		input = &current
 		return nil
 	})
 	return input, err
+}
+
+func containsQualificationVersion(versions []string, value string) bool {
+	for _, version := range versions {
+		if version == value && value != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Storage) SaveQualification(
@@ -150,7 +378,7 @@ func (s *Storage) SaveQualification(
 		if err != nil {
 			return err
 		}
-		if current.WaitingForImport() || current.Version != input.Version ||
+		if current.WaitingForImport() || !containsQualificationVersion(current.CompatibleVersions, input.Version) ||
 			permitsExpired(current.Card.Deadline, decisions, time.Now()) {
 
 			return storage.ErrStaleQualification
@@ -171,7 +399,7 @@ func (s *Storage) SaveQualification(
 		if changed != 1 {
 			return storage.ErrStaleQualification
 		}
-		return nil
+		return s.setTenderAnalysisPending(ctx, input.Key, retryAt != nil)
 	})
 }
 
@@ -210,10 +438,12 @@ func (s *Storage) ReadQualification(
 		}
 		var data []byte
 		err = s.connection(ctx).GetContext(ctx, &data, `
-			SELECT admission FROM procurement_qualification
-			WHERE (source, external_id) = ($1, $2) AND input_version = $3 AND pipeline_version = $4
-			  AND admission IS NOT NULL
-		`, key.Source, key.ExternalID, current.Version, version)
+			SELECT q.admission FROM procurement_qualification q
+			JOIN procurement p USING (source, external_id)
+			WHERE (q.source, q.external_id) = ($1, $2)
+			  AND q.input_version = ANY($3::STRING[]) AND q.pipeline_version = $4
+			  AND q.admission IS NOT NULL AND q.retry_at IS NULL AND p.analysis_pending = false
+		`, key.Source, key.ExternalID, current.CompatibleVersions, version)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -279,20 +509,23 @@ func (s *Storage) qualificationInput(
 		}
 	}
 	stable := stableQualificationInput(input)
-	// Retain the original listing in the fingerprint so identical confirmed cards keep existing verdicts.
-	payload, err := json.Marshal(struct {
-		Input   entities.QualificationInput `json:"input"`
-		Summary json.RawMessage             `json:"summary"`
-		Expired bool                        `json:"expired"`
-	}{
-		Input:   stable,
-		Summary: json.RawMessage(row.Summary),
-		Expired: stable.Card.Deadline != nil && !stable.Card.Deadline.After(time.Now()),
-	})
-	if err != nil {
-		return input, fmt.Errorf("encoding qualification snapshot: %w", err)
+	currentExpired := stable.Card.Deadline != nil && !stable.Card.Deadline.After(time.Now())
+	for _, expired := range []bool{false, true} {
+		// Retain the original listing so identical confirmed cards keep existing verdicts.
+		payload, encodeErr := json.Marshal(struct {
+			Input   entities.QualificationInput `json:"input"`
+			Summary json.RawMessage             `json:"summary"`
+			Expired bool                        `json:"expired"`
+		}{Input: stable, Summary: json.RawMessage(row.Summary), Expired: expired})
+		if encodeErr != nil {
+			return input, fmt.Errorf("encoding qualification snapshot: %w", encodeErr)
+		}
+		version := fingerprint(payload)
+		input.CompatibleVersions = append(input.CompatibleVersions, version)
+		if expired == currentExpired {
+			input.Version = version
+		}
 	}
-	input.Version = fingerprint(payload)
 	return input, nil
 }
 

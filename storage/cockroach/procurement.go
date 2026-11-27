@@ -160,17 +160,20 @@ func (s *Storage) saveSummary(
 	allowNew := summary.Status != entities.ProcurementStatusClosed &&
 		(publishedSince.IsZero() || summary.PublishedAt != nil && !summary.PublishedAt.Before(publishedSince))
 	result, err := db.ExecContext(ctx, `
-		INSERT INTO procurement (source, external_id, number, summary, status)
+		INSERT INTO procurement (source, external_id, number, summary, status, analysis_pending)
 		SELECT $1, $2, $3, COALESCE((
 			SELECT jsonb_build_object('publishedAt', summary->'publishedAt')
 			FROM procurement WHERE source = $1 AND external_id = $2
 			AND summary ? 'publishedAt' AND NOT ($4::JSONB ? 'publishedAt')
-		), '{}'::JSONB) || $4::JSONB, $5
+		), '{}'::JSONB) || $4::JSONB, $5, true
 		WHERE $6 OR EXISTS (SELECT 1 FROM procurement WHERE source = $1 AND external_id = $2)
 		ON CONFLICT (source, external_id) DO UPDATE SET
 			qualification_summary = coalesce(procurement.qualification_summary,
 				jsonb_build_object('observed', procurement.summary, 'fingerprint', procurement.summary)),
-			summary = excluded.summary, number = excluded.number, last_seen = now()
+			summary = excluded.summary, number = excluded.number, last_seen = now(),
+			analysis_pending = CASE
+				WHEN (procurement.summary - 'updatedAt') IS DISTINCT FROM (excluded.summary - 'updatedAt')
+				THEN true ELSE procurement.analysis_pending END
 		WHERE procurement.summary IS DISTINCT FROM excluded.summary
 	`, dbKey.Source, dbKey.ExternalID, summary.Number, string(data), string(summary.Status), allowNew)
 	if err != nil {
@@ -224,6 +227,22 @@ func (s *Storage) saveRaw(
 func fingerprint(data []byte) string {
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
+}
+
+func (s *Storage) setTenderAnalysisPending(
+	ctx context.Context,
+	key entities.ProcurementKey,
+	pending bool,
+) error {
+
+	_, err := s.connection(ctx).ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending = $3
+		WHERE (source, external_id) = ($1, $2) AND analysis_pending IS DISTINCT FROM $3
+	`, key.Source, key.ExternalID, pending)
+	if err != nil {
+		return fmt.Errorf("setting tender analysis state: %w", err)
+	}
+	return nil
 }
 
 func (s *Storage) ProcurementReconciliationDue(ctx context.Context, source string, cutoff time.Time) (bool, error) {

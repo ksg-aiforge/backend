@@ -99,6 +99,10 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 		VALUES ($1, $2, $3, $4, $5::JSONB)
 	`, key.Source, key.ExternalID, input.Version, settings.QualificationVersion, string(encodedAdmission))
 	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=false WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
 
 	generation := "fixture-generation-v1"
 	_, err = store.db.ExecContext(ctx, `
@@ -117,6 +121,19 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 		settings.QualificationVersion,
 		generation,
 	)
+	productID := nowProductID()
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO catalog_products(product_id, vendor_slug, sku, name)
+		VALUES ($1, 'kaspersky', 'SKU-42', 'Product 42')
+	`, productID)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = store.db.ExecContext(
+			context.Background(),
+			"DELETE FROM catalog_products WHERE product_id = $1",
+			productID,
+		)
+	})
 	_, err = store.db.ExecContext(ctx, `
 		INSERT INTO procurement_match(source, external_id, lot, version, scope) VALUES ($1, $2, '', $3, $4)
 	`, key.Source, key.ExternalID, matchVersion, matchScope)
@@ -141,11 +158,12 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 				Total: "241.00",
 				Components: []matching.Component{
 					{
-						SKU:      "SKU-42",
-						Name:     "Product 42",
-						Quantity: 2,
-						Price:    &componentPrice,
-						Sum:      "241.00",
+						ProductID: productID,
+						SKU:       "SKU-42",
+						Name:      "Product 42",
+						Quantity:  2,
+						Price:     &componentPrice,
+						Sum:       "241.00",
 					},
 				},
 			},
@@ -163,6 +181,7 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	record := findFixtureRecord(records, key)
 	require.Equal(t, admission, record.Admission)
 	require.Len(t, record.MatchRows, 2)
+	require.Equal(t, []string{"kaspersky"}, record.Vendors)
 
 	limited, err := store.ReadFixtures(ctx, settings, snapshotAt, 1)
 	require.NoError(t, err)
@@ -174,6 +193,46 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	noMatch, err := store.ReadFixtures(ctx, withoutIndex, snapshotAt, 50)
 	require.NoError(t, err)
 	require.Empty(t, findFixtureRecord(noMatch, key).MatchRows)
+
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=true WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	pending, err := store.ReadFixtures(ctx, settings, snapshotAt, 50)
+	require.NoError(t, err)
+	for _, record := range pending {
+		require.NotEqual(t, key, record.Input.Key, "CLI must not export the previous verdict after an input event")
+	}
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET qualification_summary=qualification_summary - 'read'
+		WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	processed, remaining, err := store.ReconcileLegacyTenderAnalysis(ctx, settings.QualificationVersion, 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, processed)
+	require.False(t, remaining)
+	requireAnalysisPending(t, store, key, boolPointer(true))
+	var snapshotReady bool
+	require.NoError(t, store.db.GetContext(ctx, &snapshotReady, `
+		SELECT qualification_summary->'read' IS NOT NULL FROM procurement
+		WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID))
+	require.True(t, snapshotReady)
+
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=NULL WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	_, err = store.ReadFixtures(ctx, settings, snapshotAt, 50)
+	require.ErrorContains(t, err, "tender analysis reconciliation is incomplete")
+	processed, remaining, err = store.ReconcileLegacyTenderAnalysis(ctx, settings.QualificationVersion, 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, processed)
+	require.False(t, remaining)
+	restored, err := store.ReadFixtures(ctx, settings, snapshotAt, 50)
+	require.NoError(t, err)
+	require.Equal(t, admission, findFixtureRecord(restored, key).Admission)
 }
 
 func findFixtureRecord(

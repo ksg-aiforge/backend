@@ -38,15 +38,29 @@ func (s *Storage) SaveProcurementCard(
 				return err
 			}
 		}
-		if card.AttachmentsComplete {
-			return s.updateFiles(ctx, claim.Key, card.Files, changed)
-		}
-
-		if card.Partial && changed {
-			return s.mergePartialFiles(ctx, claim.Key, card.Files)
-		}
-		return nil
+		return s.saveProcurementCardFiles(ctx, claim.Key, card, changed)
 	})
+}
+
+func (s *Storage) saveProcurementCardFiles(
+	ctx context.Context,
+	key entities.ProcurementKey,
+	card entities.ProcurementCard,
+	changed bool,
+) error {
+
+	if card.AttachmentsComplete {
+		if err := s.updateFiles(ctx, key, card.Files, changed); err != nil {
+			return err
+		}
+		return s.reconcileTenderAnalysis(ctx, key)
+	}
+	if card.Partial && changed {
+		if err := s.mergePartialFiles(ctx, key, card.Files); err != nil {
+			return err
+		}
+	}
+	return s.reconcileTenderAnalysis(ctx, key)
 }
 
 func (s *Storage) mergePartialFiles(
@@ -133,6 +147,10 @@ func (s *Storage) saveCardVersion(
 		}
 		return false, nil
 	}
+	listSnapshot, err := encodeTenderListSnapshot(card)
+	if err != nil {
+		return false, err
+	}
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO procurement_card_version (source, external_id, hash, card)
 		VALUES ($1, $2, $3, $4::JSONB)
@@ -143,14 +161,16 @@ func (s *Storage) saveCardVersion(
 	}
 
 	_, err = db.ExecContext(ctx, `
-		UPDATE procurement SET card_hash = $3, next_refresh = $4, status = $5, last_seen = now(),
-		    qualification_summary = CASE
+		UPDATE procurement SET
+		    analysis_pending = CASE WHEN card_hash IS DISTINCT FROM $3 THEN true ELSE analysis_pending END,
+		    card_hash = $3, next_refresh = $4, status = $5, last_seen = now(),
+		    qualification_summary = coalesce(CASE
 		        WHEN ((qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (summary - 'updatedAt')
 		        THEN jsonb_build_object('observed', summary,
 		            'fingerprint', coalesce(qualification_summary->'fingerprint', summary))
-		        ELSE qualification_summary END
+		        ELSE qualification_summary END, '{}'::JSONB) || jsonb_build_object('read', $6::JSONB)
 		WHERE source = $1 AND external_id = $2
-	`, key.Source, key.ExternalID, hash, card.RefreshAt, card.Status)
+	`, key.Source, key.ExternalID, hash, card.RefreshAt, card.Status, string(listSnapshot))
 	if err != nil {
 		return false, fmt.Errorf("setting current procurement card: %w", err)
 	}
@@ -171,12 +191,21 @@ func (s *Storage) updateFiles(
 		fileKeys = append(fileKeys, fileKey)
 	}
 	db := s.connection(ctx)
-	_, err := db.ExecContext(ctx, `
+	removed, err := db.ExecContext(ctx, `
 		UPDATE procurement_file SET active = false
 		WHERE (source, external_id) = ($1, $2) AND active AND file_key <> ALL($3::STRING[])
 	`, key.Source, key.ExternalID, fileKeys)
 	if err != nil {
 		return fmt.Errorf("clearing inactive procurement attachments: %w", err)
+	}
+	removedCount, err := removed.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("counting removed procurement attachments: %w", err)
+	}
+	if removedCount > 0 {
+		if err = s.setTenderAnalysisPending(ctx, key, true); err != nil {
+			return err
+		}
 	}
 	_, err = db.ExecContext(ctx, `
 		DELETE FROM procurement_work w WHERE w.source = $1 AND w.external_id = $2 AND w.stage = 'attachment'
@@ -210,6 +239,7 @@ func (s *Storage) saveFile(
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("reading stored procurement attachment: %w", err)
 	}
+	newFile := errors.Is(err, sql.ErrNoRows)
 	changed := false
 	if err == nil {
 		var previous entities.ProcurementFile
@@ -232,6 +262,11 @@ func (s *Storage) saveFile(
 	if err != nil {
 		return fmt.Errorf("saving procurement attachment: %w", err)
 	}
+	if newFile || changed {
+		if err = s.setTenderAnalysisPending(ctx, key, true); err != nil {
+			return err
+		}
+	}
 
 	return s.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, reset || changed)
 }
@@ -243,6 +278,7 @@ func samePublication(a, b entities.ProcurementFile) bool {
 	return a.PublishedAt.Equal(*b.PublishedAt)
 }
 
+//nolint:gocognit // 304 validation and version persistence must share the fenced transaction.
 func (s *Storage) SaveProcurementAttachment(
 	ctx context.Context, claim entities.ProcurementClaim, file entities.ProcurementAttachment,
 ) error {
@@ -277,6 +313,14 @@ func (s *Storage) SaveProcurementAttachment(
 			return fmt.Errorf("encoding procurement attachment object: %w", err)
 		}
 
+		var previousContent sql.NullString
+		err = db.GetContext(ctx, &previousContent, `
+			SELECT content_hash FROM procurement_file
+			WHERE (source, external_id, file_key) = ($1, $2, $3) AND active
+		`, key.Source, key.ExternalID, claim.FileKey)
+		if err != nil {
+			return fmt.Errorf("reading current procurement attachment: %w", err)
+		}
 		_, err = db.ExecContext(ctx, `
 			INSERT INTO procurement_file_version (source, external_id, file_key, hash, object)
 			VALUES ($1, $2, $3, $4, $5::JSONB)
@@ -295,6 +339,11 @@ func (s *Storage) SaveProcurementAttachment(
 		`, key.Source, key.ExternalID, claim.FileKey, file.Object.SHA256, file.ETag, file.LastModified)
 		if err != nil {
 			return fmt.Errorf("setting current procurement attachment: %w", err)
+		}
+		if !previousContent.Valid || previousContent.String != file.Object.SHA256 {
+			if err = s.setTenderAnalysisPending(ctx, key, true); err != nil {
+				return err
+			}
 		}
 
 		return nil

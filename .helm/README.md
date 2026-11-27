@@ -20,6 +20,26 @@
 3. Проверить, что Job завершился, агент отвечает на `/health/ready` и `/metrics`,
    а новые карточка и вложение появились в хранилищах.
 
+Первый выпуск event-writer выполняет одноразовый drain. Новый pod template
+несёт capability-аннотацию `ai-forge/status-writer: events-v1`, которую
+поддерживает `limits-chart 0.1.7`. До Helm `agent_rollout.sh prepare` видит, что
+у legacy template метки нет, масштабирует только `ai-forge-agent` до нуля и
+ждёт удаления pod его ReplicaSet. До drain он создаёт durable ConfigMap
+`ai-forge-agent-status-writer-cutover` со статусом `pending`. После Helm
+`verify` проверяет ожидаемый образ, готовый pod текущей ReplicaSet и удаление
+прежних writer pod. Затем CI внутри этого pod синхронно выполняет
+`ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml` и удаляет
+marker только после exit 0. Следующие выпуски используют обычный RollingUpdate.
+
+Если job остановился после drain, Deployment может остаться с нулём реплик.
+Повтор актуального pipeline безопасен: повторный `scale --replicas=0` и ожидание
+пустого набора pod идемпотентны. После Helm job явно восстанавливает штатную
+единственную реплику только для первого или прерванного cutover и затем запускает
+`verify`. Если Helm выполнил atomic rollback либо job остановился до завершения
+reconcile, marker остаётся: следующий deploy снова остановит legacy template
+при необходимости и повторит идемпотентную команду. До повтора нельзя вручную
+запускать старый writer.
+
 Одинаковый YAML использует тот же неизменяемый ConfigMap. Хранить ConfigMap,
 на которые ссылается история выпуска. После ошибки миграции проверить, что
 предыдущий Job завершился, и определить фактическую версию и состояние схемы.
@@ -48,10 +68,11 @@ ReplicaSet. ConfigMap закреплён полным SHA коммита и dige
 конфигурация получает новое имя. `deploy_api` прерывается, если основная ветка
 уже указывает на другой SHA.
 
-Первый read-only выпуск зависит от `build_selectel` и `config_api`, потому что
-его схема уже развёрнута. Он не запускает второй migration hook. Если следующая
-версия API потребует новую миграцию, до выпуска нужно добавить зависимость от
-успешного `deploy_selectel` того же SHA. Release job не загружает protobuf:
+API не запускает второй migration hook. `deploy_api` ждёт успешный
+`deploy_selectel` того же SHA: agent init применяет схему, новый writer входит
+в строй, а release-check дожидается фактического удаления pod прежнего writer.
+После этого API однократно классифицирует legacy-строки небольшими транзакциями
+и только затем открывает HTTP/gRPC listener. Release job не загружает protobuf:
 сборка использует сгенерированный контракт из репозитория, поэтому доступ к
 private API при выкладке не требуется.
 

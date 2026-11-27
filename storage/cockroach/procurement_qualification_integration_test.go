@@ -3,6 +3,8 @@ package cockroach
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -102,6 +104,7 @@ func TestQualificationLeaseAndStaleResult(t *testing.T) {
 		},
 	}
 	require.NoError(t, db.SaveQualification(ctx, *input, saved, nil))
+	requireAnalysisPending(t, db, key, boolPointer(false))
 	_, current, err := db.ReadQualification(ctx, key, version)
 	require.NoError(t, err)
 	require.Equal(t, saved, current)
@@ -212,10 +215,12 @@ func TestQualificationInvalidatedWhileCardRefreshes(t *testing.T) {
 	tentative := observed
 	tentative.Title = "Предварительное название"
 	require.NoError(t, db.saveSummary(ctx, tentative, time.Time{}))
+	requireAnalysisPending(t, db, key, boolPointer(true))
 	tentativeSnapshot, _, err := db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
 	require.True(t, tentativeSnapshot.WaitingForImport())
 	saveRefreshedCard(card)
+	requireAnalysisPending(t, db, key, boolPointer(false))
 	confirmedUnchanged, admissions, err := db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
 	require.Equal(t, snapshot.Version, confirmedUnchanged.Version)
@@ -339,7 +344,7 @@ func TestQualificationRetainsVerdictDuringAttachmentRecheck(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, refreshing.WaitingForImport())
 	require.Equal(t, ready.Version, refreshing.Version)
-	require.Equal(t, saved, admissions)
+	require.Empty(t, admissions, "retrying qualification must not expose the previous verdict")
 	got, err = db.ClaimQualification(ctx, pipeline)
 	require.NoError(t, err)
 	require.NotNil(t, got)
@@ -351,7 +356,7 @@ func TestQualificationRetainsVerdictDuringAttachmentRecheck(t *testing.T) {
 	resigned, admissions, err := db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
 	require.Equal(t, ready.Version, resigned.Version)
-	require.Equal(t, saved, admissions)
+	require.Empty(t, admissions)
 
 	file.URL = "https://example.test/spec-revised.txt"
 	card.Files[0] = file
@@ -372,13 +377,21 @@ func TestQualificationRetainsVerdictDuringAttachmentRecheck(t *testing.T) {
 	require.NotEqual(t, ready.Version, changed.Version)
 	require.Empty(t, admissions)
 	require.NoError(t, db.scheduleQualificationInput(ctx, changed))
+	_, admissions, err = db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.Empty(t, admissions, "scheduled input must not expose admission retained only for lot identity")
 	got, err = db.ClaimQualification(ctx, pipeline)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "replacement-body", got.Documents[0].Object.SHA256)
 	require.NoError(t, db.SaveQualification(ctx, *got, saved, nil))
+	requireAnalysisPending(t, db, key, boolPointer(false))
+	_, admissions, err = db.ReadQualification(ctx, key, pipeline)
+	require.NoError(t, err)
+	require.Equal(t, saved, admissions)
 	require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, false))
 	storeAttachment("replacement-body")
+	requireAnalysisPending(t, db, key, boolPointer(false))
 	unchanged, admissions, err := db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
 	require.Equal(t, changed.Version, unchanged.Version)
@@ -390,6 +403,7 @@ func TestQualificationRetainsVerdictDuringAttachmentRecheck(t *testing.T) {
 
 	require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, false))
 	storeAttachment("new-content-with-same-url")
+	requireAnalysisPending(t, db, key, boolPointer(true))
 	changed, admissions, err = db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
 	require.Empty(t, admissions)
@@ -409,51 +423,193 @@ func TestQualificationRetainsVerdictDuringAttachmentRecheck(t *testing.T) {
 	require.Empty(t, admissions)
 }
 
+func requireAnalysisPending(
+	t *testing.T,
+	db *Storage,
+	key entities.ProcurementKey,
+	want *bool,
+) {
+
+	t.Helper()
+	var value sql.NullBool
+	require.NoError(t, db.db.GetContext(t.Context(), &value, `
+		SELECT analysis_pending FROM procurement WHERE (source, external_id) = ($1, $2)
+	`, key.Source, key.ExternalID))
+	if want == nil {
+		require.False(t, value.Valid)
+		return
+	}
+	require.True(t, value.Valid)
+	require.Equal(t, *want, value.Bool)
+}
+
+func boolPointer(value bool) *bool { return &value }
+
 func TestQualificationRequeuesHistoricalTruncatedVerdicts(t *testing.T) {
 	db := procurementTestStore(t)
 	ctx := t.Context()
 	origin := "qualification-" + rand.Text()
 	t.Cleanup(func() {
-		_, err := db.db.ExecContext(context.Background(), "DELETE FROM procurement WHERE source=$1", origin)
-		require.NoError(t, err)
+		cleanupTenderReadData(t, db, origin)
 	})
-	for _, tc := range []struct {
-		id     string
-		reason entities.QualificationReasonCode
-		ready  bool
-		retry  bool
+	tests := []struct {
+		id      string
+		reason  entities.QualificationReasonCode
+		ready   bool
+		retry   bool
+		pending bool
+		stale   bool
 	}{
-		{id: "truncated", reason: entities.QualificationTruncatedEvidence, ready: true, retry: true},
+		{id: "truncated", reason: entities.QualificationTruncatedEvidence, ready: true, retry: true, pending: true},
 		{id: "complete-review", reason: entities.QualificationMissingEvidence, ready: true},
-		{id: "import-pending", reason: entities.QualificationTruncatedEvidence},
-	} {
-		_, err := db.db.ExecContext(ctx, `
-			INSERT INTO procurement (source, external_id, number, summary, status)
-			VALUES ($1,$2,$2,'{}','open')
-		`, origin, tc.id)
+		{
+			id: "stale-valid-sha", reason: entities.QualificationMissingEvidence,
+			ready: true, retry: true, pending: true, stale: true,
+		},
+		{id: "import-pending", reason: entities.QualificationTruncatedEvidence, pending: true},
+	}
+	pipeline := "same-pipeline"
+	for _, test := range tests {
+		card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+			Key:    entities.ProcurementKey{Source: origin, ExternalID: test.id},
+			Number: test.id, Status: entities.ProcurementStatusOpen,
+		}}
+		require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary, time.Time{}))
+		if test.ready {
+			_, err := db.db.ExecContext(ctx, `
+				DELETE FROM procurement_work WHERE source=$1 AND external_id=$2 AND stage='card'
+			`, origin, test.id)
+			require.NoError(t, err)
+			cardVersion, payload, err := encodeCard(card)
+			require.NoError(t, err)
+			_, err = db.saveCardVersion(ctx, card.Key, card, cardVersion, payload)
+			require.NoError(t, err)
+		}
+		input, err := db.qualificationInput(ctx, card.Key, pipeline)
 		require.NoError(t, err)
+		storedVersion := input.Version
+		if test.stale {
+			storedVersion = strings.Repeat("a", 64)
+		}
 		_, err = db.db.ExecContext(ctx, `
 			INSERT INTO procurement_qualification (source, external_id, input_version, pipeline_version, admission)
-			VALUES ($1,$2,'same-input','same-pipeline',
+			VALUES ($1,$2,$3,$4,
 				jsonb_build_array(jsonb_build_object('state','review','conditions',
-					jsonb_build_array(jsonb_build_object('reasonCode',$3::STRING)))))
-		`, origin, tc.id, string(tc.reason))
+					jsonb_build_array(jsonb_build_object('reasonCode',$5::STRING)))))
+		`, origin, test.id, storedVersion, pipeline, string(test.reason))
 		require.NoError(t, err)
-		input := entities.QualificationInput{
-			Key: entities.ProcurementKey{Source: origin, ExternalID: tc.id}, Version: "same-input",
-			PipelineVersion: "same-pipeline",
-		}
-		if tc.ready {
-			input.CardVersion = "card"
-		}
-		for range 2 {
-			require.NoError(t, db.scheduleQualificationInput(ctx, input))
-		}
+	}
+	_, err := db.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=NULL WHERE source=$1
+	`, origin)
+	require.NoError(t, err)
+	remaining := true
+	for remaining {
+		processed, more, reconcileErr := db.ReconcileLegacyTenderAnalysis(ctx, pipeline, 1)
+		require.NoError(t, reconcileErr)
+		require.Positive(t, processed)
+		remaining = more
+	}
+	for _, test := range tests {
+		requireAnalysisPending(t, db, entities.ProcurementKey{Source: origin, ExternalID: test.id},
+			boolPointer(test.pending))
+	}
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement_qualification_cursor SET source=$1, external_id='' WHERE singleton
+	`, origin)
+	require.NoError(t, err)
+	require.NoError(t, db.ScheduleQualification(ctx, pipeline, len(tests)))
+	for _, test := range tests {
 		var queued bool
 		require.NoError(t, db.db.GetContext(ctx, &queued, `
-			SELECT retry_at IS NOT NULL AND admission IS NULL FROM procurement_qualification
+			SELECT retry_at IS NOT NULL FROM procurement_qualification
 			WHERE (source,external_id)=($1,$2)
-		`, origin, tc.id))
-		require.Equal(t, tc.retry, queued, tc.id)
+		`, origin, test.id))
+		require.Equal(t, test.retry, queued, test.id)
+		requireAnalysisPending(t, db, entities.ProcurementKey{Source: origin, ExternalID: test.id},
+			boolPointer(test.pending))
+		var admission []byte
+		require.NoError(t, db.db.GetContext(ctx, &admission, `
+			SELECT admission FROM procurement_qualification WHERE (source,external_id)=($1,$2)
+		`, origin, test.id))
+		if test.pending {
+			require.Empty(t, admission, "pending input must not expose a verdict to an older reader")
+		} else {
+			require.NotEmpty(t, admission)
+		}
 	}
+}
+
+func TestRebuildTenderStateRepairsLegacyCardWithoutChangingQualificationWork(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	source := "qualification-rebuild-" + rand.Text()
+	key := entities.ProcurementKey{Source: source, ExternalID: "1"}
+	pipeline := "qualification-v1"
+	deadline := time.Now().Add(time.Hour)
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key: key, Number: "1", Title: "Old title", Status: entities.ProcurementStatusOpen, Deadline: &deadline,
+	}}
+	require.NoError(t, db.saveSummary(ctx, card.ProcurementSummary, time.Time{}))
+	t.Cleanup(func() { cleanupTenderReadData(t, db, source) })
+	_, err := db.db.ExecContext(ctx, `DELETE FROM procurement_work WHERE source=$1`, source)
+	require.NoError(t, err)
+	oldVersion, oldPayload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = db.saveCardVersion(ctx, key, card, oldVersion, oldPayload)
+	require.NoError(t, err)
+	input, err := db.qualificationInput(ctx, key, pipeline)
+	require.NoError(t, err)
+	retryAt := time.Now().Add(5 * time.Minute).UTC().Truncate(time.Microsecond)
+	leaseUntil := retryAt.Add(5 * time.Minute)
+	admission := `[{"state":"admitted","evaluationState":"current"}]`
+	_, err = db.db.ExecContext(ctx, `
+		INSERT INTO procurement_qualification(
+			source,external_id,input_version,pipeline_version,admission,retry_at,attempts,lease_token,lease_until
+		) VALUES ($1,$2,$3,$4,$5::JSONB,$6,2,'legacy-lease',$7)
+	`, key.Source, key.ExternalID, input.Version, pipeline, admission, retryAt, leaseUntil)
+	require.NoError(t, err)
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=false WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+
+	card.Title = "Changed by legacy writer"
+	newVersion, newPayload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = db.db.ExecContext(ctx, `
+		INSERT INTO procurement_card_version(source,external_id,hash,card) VALUES ($1,$2,$3,$4::JSONB)
+	`, key.Source, key.ExternalID, newVersion, string(newPayload))
+	require.NoError(t, err)
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement SET card_hash=$3 WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID, newVersion)
+	require.NoError(t, err)
+
+	require.NoError(t, db.RebuildTenderState(ctx, key, pipeline))
+	requireAnalysisPending(t, db, key, boolPointer(true))
+	var snapshotTitle string
+	require.NoError(t, db.db.GetContext(ctx, &snapshotTitle, `
+		SELECT qualification_summary->'read'->'card'->>'title' FROM procurement
+		WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID))
+	require.Equal(t, card.Title, snapshotTitle)
+	var stored struct {
+		InputVersion string    `db:"input_version"`
+		Admission    string    `db:"admission"`
+		RetryAt      time.Time `db:"retry_at"`
+		Attempts     int       `db:"attempts"`
+		LeaseToken   string    `db:"lease_token"`
+		LeaseUntil   time.Time `db:"lease_until"`
+	}
+	require.NoError(t, db.db.GetContext(ctx, &stored, `
+		SELECT input_version,admission::STRING AS admission,retry_at,attempts,lease_token,lease_until
+		FROM procurement_qualification WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID))
+	require.Equal(t, input.Version, stored.InputVersion)
+	require.JSONEq(t, admission, stored.Admission)
+	require.WithinDuration(t, retryAt, stored.RetryAt, time.Microsecond)
+	require.Equal(t, 2, stored.Attempts)
+	require.Equal(t, "legacy-lease", stored.LeaseToken)
+	require.WithinDuration(t, leaseUntil, stored.LeaseUntil, time.Microsecond)
 }

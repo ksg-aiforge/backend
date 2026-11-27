@@ -14,7 +14,7 @@ import (
 
 // ReadFixtures returns only current, still-open saved admissions. The caller owns the surrounding read transaction.
 //
-//nolint:gocognit // Cursor pagination and current-input filtering must share one snapshot.
+//nolint:gocognit,funlen // Cursor pagination and current-input filtering must share one snapshot.
 func (s *Storage) ReadFixtures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
@@ -35,6 +35,18 @@ func (s *Storage) ReadFixtures(
 
 		return nil, errors.New("fixture read settings are incomplete")
 	}
+	var legacyAnalysis bool
+	if err := s.connection(ctx).GetContext(ctx, &legacyAnalysis, `
+		SELECT EXISTS (
+			SELECT 1 FROM procurement
+			WHERE status IN ('open', 'unknown') AND analysis_pending IS NULL
+		)
+	`); err != nil {
+		return nil, fmt.Errorf("checking tender analysis reconciliation: %w", err)
+	}
+	if legacyAnalysis {
+		return nil, errors.New("tender analysis reconciliation is incomplete")
+	}
 	generation, err := s.IndexGeneration(ctx, settings.Index)
 	if err != nil {
 		return nil, fmt.Errorf("reading matching index generation: %w", err)
@@ -47,7 +59,8 @@ func (s *Storage) ReadFixtures(
 			SELECT q.source, q.external_id, p.last_seen
 			FROM procurement_qualification q
 			JOIN procurement p USING (source, external_id)
-			WHERE q.admission IS NOT NULL AND q.pipeline_version = $1
+			WHERE q.admission IS NOT NULL AND q.retry_at IS NULL AND q.pipeline_version = $1
+			  AND p.analysis_pending = false
 			  AND p.status IN ('open', 'unknown')
 			  AND (q.source, q.external_id) > ($2, $3)
 			ORDER BY q.source, q.external_id
@@ -78,8 +91,9 @@ func (s *Storage) ReadFixtures(
 			var raw []byte
 			err = s.connection(ctx).GetContext(ctx, &raw, `
 				SELECT admission FROM procurement_qualification
-				WHERE (source, external_id) = ($1, $2) AND input_version = $3 AND pipeline_version = $4
-			`, candidate.Source, candidate.ExternalID, input.Version, settings.QualificationVersion)
+				WHERE (source, external_id) = ($1, $2)
+				  AND input_version = ANY($3::STRING[]) AND pipeline_version = $4 AND retry_at IS NULL
+			`, candidate.Source, candidate.ExternalID, input.CompatibleVersions, settings.QualificationVersion)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
@@ -156,5 +170,17 @@ func (s *Storage) readFixtureMatch(
 		return fmt.Errorf("reading saved matching rows: %w", err)
 	}
 	record.MatchRows = rows
+	vendors, err := s.readTenderVendors(ctx, record.Input.Key.Source, record.Input.Key.ExternalID)
+	if err != nil {
+		return err
+	}
+	for _, vendor := range vendors {
+		if vendor.Lot != record.Admission.LotID || vendor.Version != wantVersion || vendor.Scope != wantScope ||
+			containsVendor(record.Vendors, vendor.Vendor) {
+
+			continue
+		}
+		record.Vendors = append(record.Vendors, vendor.Vendor)
+	}
 	return nil
 }
