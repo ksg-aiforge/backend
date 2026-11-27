@@ -1,12 +1,17 @@
 package bidzaar
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -111,7 +116,43 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 }
 
 func (c *Connector) Attachment(ctx context.Context, request source.AttachmentRequest) (source.AttachmentResult, error) {
-	return source.Download(ctx, c.client, request)
+	result, err := source.Download(ctx, c.client, request)
+	if err != nil || result.NotModified {
+		return result, err
+	}
+
+	reader := bufio.NewReaderSize(result.Body, 512)
+	prefix, err := reader.Peek(512)
+	if err != nil && !errors.Is(err, io.EOF) {
+		_ = result.Body.Close()
+		return source.AttachmentResult{}, fmt.Errorf("reading Bidzaar attachment prefix: %w", err)
+	}
+	mediaType, _, _ := mime.ParseMediaType(result.MediaType)
+	prefix = bytes.TrimSpace(bytes.TrimPrefix(prefix, []byte("\xef\xbb\xbf")))
+	isHTML := mediaType == "text/html" || mediaType == "application/xhtml+xml" ||
+		strings.HasPrefix(http.DetectContentType(prefix), "text/html")
+	if isHTML && !declaredHTMLAttachment(request.File.Name, result.ContentDisposition) {
+		_ = result.Body.Close()
+		return source.AttachmentResult{}, source.ErrInvalidAttachmentContent
+	}
+	result.Body = struct {
+		io.Reader
+		io.Closer
+	}{Reader: reader, Closer: result.Body}
+	return result, nil
+}
+
+func declaredHTMLAttachment(name, contentDisposition string) bool {
+	disposition, parameters, err := mime.ParseMediaType(contentDisposition)
+	if err != nil || disposition != "attachment" {
+		return false
+	}
+	return isHTMLName(name) && isHTMLName(parameters["filename"])
+}
+
+func isHTMLName(name string) bool {
+	extension := strings.ToLower(path.Ext(strings.TrimSpace(name)))
+	return extension == ".html" || extension == ".htm"
 }
 
 func (c *Connector) summary(item listItem) entities.ProcurementSummary {

@@ -44,11 +44,14 @@ func TestExtractDocumentUsesSavedVersion(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	doc := entities.QualificationDocument{
 		File: entities.ProcurementFile{
-			Name: "Проект контракта.docx",
+			Name: "Проект контракта",
 			URL:  "https://source.example.invalid/different",
 		},
-		Object: &entities.ProcurementObject{SHA256: digest, Key: "sha256/" + digest},
-		State:  readyDocument,
+		Object: &entities.ProcurementObject{
+			SHA256: digest, Key: "sha256/" + digest,
+			MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		},
+		State: readyDocument,
 	}
 	var signedKey string
 	var validFor time.Duration
@@ -64,7 +67,7 @@ func TestExtractDocumentUsesSavedVersion(t *testing.T) {
 	require.Equal(t, doc.Object.Key, signedKey)
 	require.Equal(t, 2*time.Minute, validFor)
 	require.Equal(t, signed.String(), request["file_url"])
-	require.Equal(t, doc.File.Name, request["file_name"])
+	require.Equal(t, "Проект контракта.docx", request["file_name"])
 	require.Equal(t, "markdown", request["output_format"])
 	require.Equal(t, true, request["compact"])
 }
@@ -102,4 +105,47 @@ type documentSignerFunc func(context.Context, string, time.Duration) (*url.URL, 
 
 func (f documentSignerFunc) PresignGet(ctx context.Context, key string, ttl time.Duration) (*url.URL, error) {
 	return f(ctx, key, ttl)
+}
+
+func TestConversionFileNameUsesSavedDocumentFormat(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, fileName, media, sourceURL, want string
+	}{
+		{name: "PDF label", fileName: "Извещение", media: "application/pdf", want: "Извещение.pdf"},
+		{
+			name: "DOCX with MIME parameters", fileName: "Документ 27.11.2026",
+			media: "application/vnd.openxmlformats-officedocument.wordprocessingml.document; charset=binary",
+			want:  "Документ 27.11.2026.docx",
+		},
+		{name: "DOC label", fileName: "Контракт", media: "application/msword", want: "Контракт.doc"},
+		{
+			name: "ROS URL with saved generic MIME", fileName: "Контракт", media: "application/octet-stream",
+			sourceURL: "https://com.roseltorg.ru/file/get/t/20/id/123/name/original.docx?download=1",
+			want:      "Контракт.docx",
+		},
+		{
+			name: "generic type with filename in query", fileName: "Контракт", media: "application/octet-stream",
+			sourceURL: "https://example.test/download?name=contract.docx",
+		},
+		{name: "missing title", media: "application/pdf", want: "attachment.pdf"},
+		{name: "reject shell named PDF", fileName: "Contract.pdf", media: "text/html; charset=UTF-8"},
+		{name: "inconsistent known format", fileName: "Contract.docx", media: "application/pdf"},
+		{name: "avoid inferring HTML", fileName: "Документы", media: "text/html"},
+		{name: "keep existing file name", fileName: "Notice.pdf", media: "application/octet-stream", want: "Notice.pdf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := conversionFileName(entities.QualificationDocument{
+				File:   entities.ProcurementFile{Name: tc.fileName, URL: tc.sourceURL},
+				Object: &entities.ProcurementObject{Key: "sha256/" + digest, SHA256: digest, MediaType: tc.media},
+				State:  readyDocument,
+			})
+			if tc.want == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }

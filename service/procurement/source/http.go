@@ -15,6 +15,7 @@ import (
 var (
 	ErrBodyTooLarge             = errors.New("response exceeds configured byte limit")
 	ErrAttachmentURLUnavailable = errors.New("public attachment URL unavailable")
+	ErrInvalidAttachmentContent = errors.New("response is not a procurement attachment")
 )
 
 type HTTPError struct {
@@ -88,6 +89,7 @@ func Download(
 	result.ETag = response.Header.Get("ETag")
 	result.LastModified = response.Header.Get("Last-Modified")
 	result.MediaType = response.Header.Get("Content-Type")
+	result.ContentDisposition = response.Header.Get("Content-Disposition")
 
 	if response.StatusCode != http.StatusOK {
 		_ = response.Body.Close()

@@ -84,6 +84,9 @@ func (m *Manager) fail(
 				failure.RefreshCard = true
 			}
 		}
+	case errors.Is(cause, source.ErrInvalidAttachmentContent):
+		failure.Reason = "attachment_invalid_content"
+		failure.RetryAt = nil
 	case errors.Is(cause, source.ErrAttachmentURLUnavailable):
 		failure.Reason = "attachment_url_unavailable"
 		failure.RetryAt = nil

@@ -63,9 +63,10 @@ type AttachmentRequest struct {
 }
 
 type AttachmentResult struct {
-	Body         io.ReadCloser
-	NotModified  bool
-	MediaType    string
-	ETag         string
-	LastModified string
+	Body               io.ReadCloser
+	NotModified        bool
+	MediaType          string
+	ContentDisposition string
+	ETag               string
+	LastModified       string
 }

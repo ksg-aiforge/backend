@@ -2,6 +2,7 @@ package bidzaar
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -120,6 +121,74 @@ func TestBidzaarClosedForSubmissions(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.want, card.Record.Status)
 			require.Equal(t, strconv.Itoa(tt.status), card.Record.OriginalStatus)
+		})
+	}
+}
+
+func TestBidzaarAttachmentRejectsHTMLShell(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/files/download/as-html":
+			w.Header().Set("Content-Type", "text/html;charset=UTF-8")
+			_, _ = io.WriteString(w, "<!doctype html><title>Bidzaar</title><script src=main.js></script>")
+		case "/app/files/download/as-binary":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, "\ufeff  <!doctype html><title>Bidzaar</title>")
+		case "/app/files/download/document":
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = io.WriteString(w, "%PDF-1.7 actual document")
+		case "/app/files/download/html-document":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Content-Disposition", "attachment; filename=report.html")
+			_, _ = io.WriteString(w, "<!doctype html><title>Report</title>")
+		case "/app/files/download/unchanged":
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	connector := New(server.Client(), endpoint)
+	for _, example := range []struct {
+		path        string
+		name        string
+		unavailable bool
+		notModified bool
+		body        string
+	}{
+		{path: "as-html", name: "Проект договора", unavailable: true},
+		{path: "as-binary", name: "Spec.pdf", unavailable: true},
+		{path: "document", name: "Спецификация", body: "%PDF-1.7 actual document"},
+		{path: "html-document", name: "report.html", body: "<!doctype html><title>Report</title>"},
+		{path: "unchanged", name: "Извещение", notModified: true},
+	} {
+		t.Run(example.path, func(t *testing.T) {
+			result, getErr := connector.Attachment(t.Context(), source.AttachmentRequest{
+				File: entities.ProcurementFile{
+					Name: example.name, URL: server.URL + "/app/files/download/" + example.path,
+				},
+			})
+			if example.unavailable {
+				if result.Body != nil {
+					_ = result.Body.Close()
+				}
+				require.ErrorIs(t, getErr, source.ErrInvalidAttachmentContent)
+				require.Nil(t, result.Body)
+				return
+			}
+			require.NoError(t, getErr)
+			require.Equal(t, example.notModified, result.NotModified)
+			if result.NotModified {
+				require.Nil(t, result.Body)
+				return
+			}
+			defer result.Body.Close()
+			got, readErr := io.ReadAll(result.Body)
+			require.NoError(t, readErr)
+			require.Equal(t, example.body, string(got))
 		})
 	}
 }

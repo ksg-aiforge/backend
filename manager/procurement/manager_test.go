@@ -219,9 +219,10 @@ func TestBootstrapStopsAtVerifiedOldTail(t *testing.T) {
 type cardStore struct {
 	storage.Procurement
 
-	claim  entities.ProcurementClaim
-	saved  bool
-	failed bool
+	claim   entities.ProcurementClaim
+	saved   bool
+	failed  bool
+	failure entities.ProcurementWorkFailure
 }
 
 func (s *cardStore) ClaimProcurementWork(
@@ -240,10 +241,11 @@ func (s *cardStore) SaveProcurementCard(
 }
 
 func (s *cardStore) FailProcurementWork(
-	context.Context, entities.ProcurementClaim, entities.ProcurementWorkFailure,
+	_ context.Context, _ entities.ProcurementClaim, failure entities.ProcurementWorkFailure,
 ) error {
 
 	s.failed = true
+	s.failure = failure
 	return nil
 }
 
@@ -285,4 +287,27 @@ func TestPublicationOnlySourceRechecksKnownByID(t *testing.T) {
 	setRefresh(&card, Settings{Connector: &sourceStub{}, RefreshInterval: time.Hour}, now)
 	require.NotNil(t, card.RefreshAt)
 	require.Equal(t, now.Add(time.Hour), *card.RefreshAt)
+}
+
+type invalidAttachmentSource struct {
+	source.Connector
+}
+
+func (invalidAttachmentSource) Attachment(context.Context, source.AttachmentRequest) (source.AttachmentResult, error) {
+	return source.AttachmentResult{}, source.ErrInvalidAttachmentContent
+}
+
+func TestInvalidAttachmentIsTerminal(t *testing.T) {
+	store := &cardStore{}
+	m := New(store, nil, nil)
+	err := m.processAttachment(t.Context(), entities.ProcurementClaim{
+		Key:     entities.ProcurementKey{Source: "bidzaar", ExternalID: "bad"},
+		Stage:   entities.ProcurementStageAttachment,
+		Attempt: 1,
+	}, invalidAttachmentSource{})
+	require.ErrorIs(t, err, source.ErrInvalidAttachmentContent)
+	require.True(t, store.failed)
+	require.Equal(t, "attachment_invalid_content", store.failure.Reason)
+	require.Nil(t, store.failure.RetryAt)
+	require.False(t, store.failure.RefreshCard)
 }

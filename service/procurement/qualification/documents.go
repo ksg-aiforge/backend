@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -18,6 +19,11 @@ import (
 )
 
 const (
+	pdfMediaType          = "application/pdf"
+	binaryMediaType       = "application/octet-stream"
+	jpegExtension         = ".jpg"
+	htmlExtension         = ".html"
+	secureScheme          = "https"
 	documentURLLifetime   = 2 * time.Minute
 	documentSourceVersion = "signed-s3-get-v1"
 	readyDocument         = "ready"
@@ -47,7 +53,7 @@ func (c *Converter) Extract(ctx context.Context, file entities.QualificationDocu
 	if err != nil {
 		return result, errors.New("signing the saved attachment for conversion")
 	}
-	if source == nil || source.Scheme != "https" || source.Hostname() == "" ||
+	if source == nil || source.Scheme != secureScheme || source.Hostname() == "" ||
 		source.User != nil || source.RawQuery == "" {
 
 		return result, errors.New("attachment requires a signed HTTPS download URL")
@@ -108,16 +114,106 @@ func conversionFileName(file entities.QualificationDocument) (string, error) {
 	if err != nil || len(digest) != 32 || file.Object.Key != "sha256/"+key {
 		return "", errors.New("invalid attachment version")
 	}
-	name := strings.TrimSpace(path.Base(strings.ReplaceAll(file.File.Name, "\\", "/")))
-	extension := path.Ext(name)
-	if len(extension) == len(name) || strings.ContainsFunc(name, unicode.IsControl) {
+	if strings.ContainsFunc(file.File.Name, unicode.IsControl) {
 		return "", errors.New("invalid attachment name")
 	}
-	switch strings.ToLower(extension) {
-	case ".doc", ".docx", ".pdf", ".xls", ".xlsx", ".txt", ".rtf", ".odt", ".csv", ".html", ".htm",
-		".xml", ".png", ".jpg", ".jpeg", ".tiff":
+	name := strings.TrimSpace(path.Base(strings.ReplaceAll(file.File.Name, "\\", "/")))
+	if name == "" || name == "." || name == "/" || name == ".." {
+		name = "attachment"
+	}
+
+	extension := strings.ToLower(path.Ext(name))
+	mediaType, _, _ := mime.ParseMediaType(file.Object.MediaType)
+	mediaExtension := extensionForMediaType(mediaType)
+	if supportedDocumentExtension(extension) && len(extension) != len(name) {
+		if mediaExtension != "" && normalizedExtension(extension) != mediaExtension {
+			return "", errors.New("attachment name conflicts with saved media type")
+		}
 		return name, nil
-	default:
+	}
+	if mediaExtension == htmlExtension {
+		return "", errors.New("HTML attachment requires an explicit file name")
+	}
+	if mediaExtension == "" && (file.Object.MediaType == "" || mediaType == binaryMediaType) {
+		mediaExtension = roseltorgDownloadExtension(file.File.URL)
+	}
+	if mediaExtension == "" {
 		return "", errors.New("unsupported attachment format")
 	}
+	if len(extension) == len(name) {
+		name = "attachment"
+	}
+	return name + mediaExtension, nil
+}
+
+func normalizedExtension(extension string) string {
+	switch extension {
+	case ".jpeg":
+		return jpegExtension
+	case ".htm":
+		return htmlExtension
+	default:
+		return extension
+	}
+}
+
+func supportedDocumentExtension(extension string) bool {
+	switch normalizedExtension(extension) {
+	case ".doc", ".docx", ".pdf", ".xls", ".xlsx", ".txt", ".rtf", ".odt", ".csv", htmlExtension,
+		".xml", ".png", jpegExtension, ".tiff":
+		return true
+	default:
+		return false
+	}
+}
+
+func extensionForMediaType(mediaType string) string {
+	switch mediaType {
+	case pdfMediaType:
+		return ".pdf"
+	case "application/msword":
+		return ".doc"
+	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+		return ".docx"
+	case "application/vnd.ms-excel":
+		return ".xls"
+	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+		return ".xlsx"
+	case "application/vnd.oasis.opendocument.text":
+		return ".odt"
+	case "application/rtf", "text/rtf":
+		return ".rtf"
+	case "text/csv":
+		return ".csv"
+	case "text/plain":
+		return ".txt"
+	case "text/xml", "application/xml":
+		return ".xml"
+	case "text/html", "application/xhtml+xml":
+		return htmlExtension
+	case "image/png":
+		return ".png"
+	case "image/jpeg":
+		return jpegExtension
+	case "image/tiff":
+		return ".tiff"
+	default:
+		return ""
+	}
+}
+
+func roseltorgDownloadExtension(rawURL string) string {
+	// The object was already saved. Use only the original name in the public download path as a type hint.
+	address, err := url.Parse(rawURL)
+	if err != nil || address.Scheme != secureScheme || address.Host != "com.roseltorg.ru" || address.User != nil {
+		return ""
+	}
+	if !strings.HasPrefix(address.Path, "/file/get/t/") || path.Base(path.Dir(address.Path)) != "name" {
+		return ""
+	}
+	extension := normalizedExtension(strings.ToLower(path.Ext(address.Path)))
+	if extension != htmlExtension && supportedDocumentExtension(extension) {
+		return extension
+	}
+	return ""
 }
