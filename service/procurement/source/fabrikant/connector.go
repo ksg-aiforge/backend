@@ -136,7 +136,7 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		return result, nil
 	}
 	// The registry shows at most registryMaxRows rows per window, so a larger window is read day by day.
-	if first, ok := c.firstDay(query); ok && position.page == 1 && totalRows(root) > registryMaxRows {
+	if first, ok := c.firstDay(query); ok && position.page == 1 && c.total(ctx, root, position.page) > registryMaxRows {
 		result.NextCursor = cursor{day: first, dir: dirDesc, page: 1}.String()
 		return result, nil
 	}
@@ -162,7 +162,7 @@ func (c *Connector) dayPage(
 	ctx context.Context, query source.ListQuery, position cursor, root *html.Node, result source.ListPage, empty bool,
 ) (source.ListPage, error) {
 
-	total := totalRows(root)
+	total := c.total(ctx, root, position.page)
 	finished := empty
 	if !empty {
 		last, err := pageBoundary(root, position.page)
@@ -204,7 +204,18 @@ func ascendingPages(total int) int {
 	return min(max(pages, 1), registryMaxPages)
 }
 
-func totalRows(root *html.Node) int {
+// total reads "Всего: N"; when the registry page has no readable total the poll behaves as if it was small,
+// so the problem is only logged.
+func (c *Connector) total(ctx context.Context, root *html.Node, page int) int {
+	total, ok := totalRows(root)
+	if !ok && page == 1 {
+		c.log.WarnContext(ctx, "fabrikant registry page has no readable total, large windows will not be sliced")
+	}
+
+	return total
+}
+
+func totalRows(root *html.Node) (int, bool) {
 	for node := range source.Elements(root, "span") {
 		if !source.HasClass(node, "input-group-addon") {
 			continue
@@ -212,12 +223,12 @@ func totalRows(root *html.Node) int {
 		if match := registryTotal.FindStringSubmatch(source.Text(node)); match != nil {
 			total, err := strconv.Atoi(strings.Join(strings.Fields(match[1]), ""))
 			if err == nil {
-				return total
+				return total, true
 			}
 		}
 	}
 
-	return 0
+	return 0, false
 }
 
 // lowerBound is the oldest publication moment the poll needs, as in listURL.
@@ -322,11 +333,12 @@ func parsePrice(text string) *string {
 			digits.WriteRune(char)
 		}
 	}
-	amount, ok := new(big.Rat).SetString(digits.String())
+	amount, ok := new(big.Rat).SetString(strings.Trim(digits.String(), "."))
 	if !ok || amount.Sign() <= 0 {
 		return nil
 	}
-	value := digits.String()
+	// "руб." leaves a trailing dot that is not part of the number.
+	value := strings.Trim(digits.String(), ".")
 
 	return &value
 }

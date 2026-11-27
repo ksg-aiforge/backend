@@ -2,6 +2,7 @@ package fabrikant
 
 import (
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -419,4 +420,49 @@ func TestDayTailKeepsNewestFirstOrder(t *testing.T) {
 		query.Cursor = page.NextCursor
 	}
 	require.Len(t, seen, 1170)
+}
+
+func TestParsePriceHandlesCurrencySuffixes(t *testing.T) {
+	for text, want := range map[string]string{
+		"58 410.18 RUB":   "58410.18",
+		"1 200,50 руб.":   "1200.50",
+		"15 000 руб.":     "15000",
+		"0.00 RUB":        "",
+		"":                "",
+		"цена не указана": "",
+	} {
+		got := parsePrice(text)
+		if want == "" {
+			require.Nil(t, got, text)
+			continue
+		}
+		require.NotNil(t, got, text)
+		require.Equal(t, want, *got, text)
+	}
+}
+
+func TestMissingTotalIsLoggedAndPollContinues(t *testing.T) {
+	var logs strings.Builder
+	connector, _ := newRegistry(t, map[string]int{"25.11.2026..27.11.2026": 5})
+	connector.log = slog.New(slog.NewTextHandler(&logs, nil))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<div class="mte-grid"><table>` +
+			`<tr><td><a href="/44/procedure/zmo/1">T</a></td></tr></table>` +
+			`<ul class="pagination"><li class="active"><span>1</span></li>` +
+			`<li class="disabled"><span>→</span></li></ul></div>`))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	connector.endpoint = endpoint
+	connector.client = server.Client()
+
+	page, err := connector.List(t.Context(), source.ListQuery{
+		Mode: entities.ProcurementPollIncremental,
+		From: time.Date(2026, 11, 25, 5, 0, 0, 0, time.UTC),
+		To:   time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC),
+	})
+	require.NoError(t, err)
+	require.True(t, page.End)
+	require.Contains(t, logs.String(), "no readable total")
 }
