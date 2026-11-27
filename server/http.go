@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -21,7 +22,7 @@ import (
 
 func NewHandler(
 	ctx context.Context,
-	service procurementv1.TenderAPIServer,
+	service *TenderServer,
 	grpcServer *grpc.Server,
 	allowedOrigins []string,
 	defaultUserName string,
@@ -37,6 +38,9 @@ func NewHandler(
 	)
 	if err := procurementv1.RegisterTenderAPIHandlerServer(ctx, gateway, service); err != nil {
 		return nil, err
+	}
+	if err := gateway.HandlePath(http.MethodGet, tenderExportPath, service.exportTendersXLSX); err != nil {
+		return nil, fmt.Errorf("registering tender export route: %w", err)
 	}
 	gatewayHandler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if knownStub(request.Method, request.URL.Path) {
@@ -287,6 +291,9 @@ func corsHandler(allowed []string, next http.Handler) http.Handler {
 			}
 			writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-User-Name")
+			if request.URL.Path == tenderExportPath {
+				writer.Header().Set("Access-Control-Expose-Headers", "Content-Disposition")
+			}
 		}
 		if request.Method == http.MethodOptions {
 			writer.WriteHeader(http.StatusNoContent)
@@ -298,7 +305,7 @@ func corsHandler(allowed []string, next http.Handler) http.Handler {
 
 func knownStub(method, path string) bool {
 	if method == http.MethodGet && (path == "/api/v1/me" || path == "/api/v1/vendors" ||
-		path == "/api/v1/stats/vendors" || path == "/api/v1/tenders/export.xlsx" ||
+		path == "/api/v1/stats/vendors" ||
 		path == "/api/v1/tenders/deadlines" || knownCatalogRead(path)) {
 
 		return true

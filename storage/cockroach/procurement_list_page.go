@@ -20,10 +20,22 @@ import (
 
 const tenderListCursorVersion = 1
 
+type tenderListKeyRow struct {
+	Source     string `db:"source"`
+	ExternalID string `db:"external_id"`
+	Lot        string `db:"lot"`
+}
+
+func (row tenderListKeyRow) key() entities.TenderListPageKey {
+	return entities.TenderListPageKey{
+		ProcurementKey: entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID},
+		Lot:            row.Lot,
+	}
+}
+
 type tenderListPageRow struct {
-	Source        string   `db:"source"`
-	ExternalID    string   `db:"external_id"`
-	Lot           string   `db:"lot"`
+	tenderListKeyRow
+
 	Score         *int     `db:"score"`
 	DeadlineNano  int64    `db:"deadline_unix_nano"`
 	NMC           *float64 `db:"nmc"`
@@ -123,9 +135,7 @@ func (s *Storage) ReadTenderListPage(
 	}
 	result.Keys = make([]entities.TenderListPageKey, len(rows))
 	for i, row := range rows {
-		result.Keys[i] = entities.TenderListPageKey{
-			ProcurementKey: entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}, Lot: row.Lot,
-		}
+		result.Keys[i] = row.key()
 	}
 	return result, nil
 }
@@ -139,15 +149,7 @@ func buildTenderListPageSQL(
 	cursor *tenderListCursor,
 ) (string, []any) {
 
-	query := `SELECT source,external_id,lot,list_score AS score,deadline_unix_nano,nmc,
-		list_published_unix_nano AS published_unix_nano,title_sort,list_vendor_sort AS vendor_sort,customer_sort,
-		source_sort,list_status_rank AS status_rank,list_payment_risk AS payment_risk,
-		list_vendor_risk AS vendor_risk,number,list_lot_number AS lot_number
-		FROM procurement_list_unit WHERE list_visible`
-	args := make([]any, 0, 16)
-	filters, filterArgs := tenderListProjectionFiltersSQL(request)
-	query += filters
-	args = append(args, filterArgs...)
+	query, args := tenderListProjectionSQL(request, true)
 	order := tenderListOrder(request, cursor)
 	if cursor != nil && request.Sort.Key == "" {
 		query += ` AND (list_queue_score,list_payment_risk,list_vendor_risk,list_queue_nmc,deadline_unix_nano,
@@ -167,6 +169,37 @@ func buildTenderListPageSQL(
 		args = append(args, (request.Page-1)*request.PageSize)
 	}
 	return query, args
+}
+
+func (s *Storage) ReadTenderExportKeys(
+	ctx context.Context,
+	request entities.TenderListPageRequest,
+) ([]entities.TenderListPageKey, error) {
+
+	query, args := tenderListProjectionSQL(request, false)
+	query += tenderListOrderSQL(tenderListOrder(request, nil))
+	var rows []tenderListKeyRow
+	if err := s.connection(ctx).SelectContext(ctx, &rows, sqlx.Rebind(sqlx.DOLLAR, query), args...); err != nil {
+		return nil, fmt.Errorf("reading tender export keys: %w", err)
+	}
+	keys := make([]entities.TenderListPageKey, len(rows))
+	for i, row := range rows {
+		keys[i] = row.key()
+	}
+	return keys, nil
+}
+
+func tenderListProjectionSQL(request entities.TenderListPageRequest, detailed bool) (string, []any) {
+	columns := "source,external_id,lot"
+	if detailed {
+		columns += `,list_score AS score,deadline_unix_nano,nmc,
+			list_published_unix_nano AS published_unix_nano,title_sort,list_vendor_sort AS vendor_sort,
+			customer_sort,source_sort,list_status_rank AS status_rank,list_payment_risk AS payment_risk,
+			list_vendor_risk AS vendor_risk,number,list_lot_number AS lot_number`
+	}
+	query := "SELECT " + columns + " FROM procurement_list_unit WHERE list_visible"
+	filters, args := tenderListProjectionFiltersSQL(request)
+	return query + filters, args
 }
 
 func tenderListProjectionFiltersSQL(request entities.TenderListPageRequest) (string, []any) {

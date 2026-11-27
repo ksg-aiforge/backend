@@ -91,6 +91,15 @@ func (s *tenderReadStore) ReadTenderListSettings(
 	return entities.ProcurementFixtureSettings{QualificationVersion: version}, "", nil
 }
 
+func (s *tenderReadStore) ReadTenderExportKeys(
+	ctx context.Context,
+	request entities.TenderListPageRequest,
+) ([]entities.TenderListPageKey, error) {
+
+	page, err := s.ReadTenderListPage(ctx, request)
+	return page.Keys, err
+}
+
 func TestTenderReadManagerUsesPublishedQualificationVersionForHydration(t *testing.T) {
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	procedure := readProcedure("stale-list", now.Add(4*time.Hour), admission("", entities.QualificationAdmitted))

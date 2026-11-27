@@ -19,6 +19,7 @@ import (
 )
 
 type TenderReader interface {
+	ExportRows(context.Context, time.Time, manager.TenderReadQuery) ([]manager.TenderExportRow, error)
 	List(context.Context, time.Time, manager.TenderReadQuery) (manager.TenderReadResult, error)
 	Get(context.Context, time.Time, string) (manager.TenderDetail, bool, error)
 }

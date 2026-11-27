@@ -38,6 +38,7 @@ type TenderReadStore interface {
 		time.Time,
 	) (entities.ProcurementReadProcedure, bool, error)
 	ReadTenderListPage(context.Context, entities.TenderListPageRequest) (entities.TenderListPage, error)
+	ReadTenderExportKeys(context.Context, entities.TenderListPageRequest) ([]entities.TenderListPageKey, error)
 	ReadTenderListPageProcedures(
 		context.Context,
 		entities.ProcurementFixtureSettings,
@@ -250,7 +251,6 @@ func NewTenderReadManager(
 	return &TenderReadManager{store: store, settings: settings}
 }
 
-//nolint:gocognit,funlen // List keeps count, page hydration, source freshness and one read snapshot together.
 func (m *TenderReadManager) List(
 	ctx context.Context,
 	now time.Time,
@@ -259,7 +259,7 @@ func (m *TenderReadManager) List(
 
 	now = now.UTC()
 	query.normalize()
-	from, to, err := tenderDateBounds(query.DeadlineFrom, query.DeadlineTo)
+	request, err := m.tenderListRequest(now, query)
 	if err != nil {
 		return TenderReadResult{}, err
 	}
@@ -274,31 +274,14 @@ func (m *TenderReadManager) List(
 		if settingsErr != nil {
 			return fmt.Errorf("reading tender list settings: %w", settingsErr)
 		}
-		page, err = m.store.ReadTenderListPage(txCtx, entities.TenderListPageRequest{
-			Text: query.Text, Sources: query.Sources, Statuses: query.Statuses, Scores: query.Scores,
-			Vendors: query.Vendors, DeadlineFrom: from, DeadlineTo: to, NMCMin: query.NMCMin,
-			NMCMax: query.NMCMax, IncludeArchived: query.IncludeArchived,
-			Sort: entities.TenderListSort{Key: query.Sort.Key, Direction: query.Sort.Direction},
-			Page: query.Page, PageSize: query.PageSize, PageToken: query.PageToken, Now: now,
-			QualificationVersion: listSettings.QualificationVersion, MatchingScope: matchingScope,
-		})
+		request.QualificationVersion, request.MatchingScope = listSettings.QualificationVersion, matchingScope
+		page, err = m.store.ReadTenderListPage(txCtx, request)
 		if err != nil {
 			return fmt.Errorf("reading tender list page: %w", err)
 		}
-		keys := make([]entities.ProcurementKey, 0, len(page.Keys))
-		seen := make(map[entities.ProcurementKey]struct{}, len(page.Keys))
-		for _, item := range page.Keys {
-			if _, ok := seen[item.ProcurementKey]; ok {
-				continue
-			}
-			seen[item.ProcurementKey] = struct{}{}
-			keys = append(keys, item.ProcurementKey)
-		}
-		if len(keys) > 0 {
-			procedures, err = m.store.ReadTenderListPageProcedures(txCtx, listSettings, now, keys)
-			if err != nil {
-				return fmt.Errorf("reading tender page procedures: %w", err)
-			}
+		procedures, err = m.readTenderListProcedures(txCtx, now, page.Keys, listSettings)
+		if err != nil {
+			return err
 		}
 		states, err = m.store.ReadTenderSourceStates(txCtx)
 		if err != nil {
@@ -310,28 +293,11 @@ func (m *TenderReadManager) List(
 		return TenderReadResult{}, err
 	}
 
-	byKey := make(map[entities.ProcurementKey]entities.ProcurementReadProcedure, len(procedures))
-	for i := range procedures {
-		byKey[procedures[i].Key] = procedures[i]
-	}
-	items := make([]TenderSummary, 0, len(page.Keys))
-	for _, key := range page.Keys {
-		procedure, present := byKey[key.ProcurementKey]
-		if !present {
-			return TenderReadResult{}, fmt.Errorf(
-				"tender list projection is unavailable for %s/%s", key.Source, key.ExternalID,
-			)
-		}
-		item, ok := tenderSummaryForLot(procedure, listSettings.QualificationVersion, key.Lot, now)
-		if !ok {
-			return TenderReadResult{}, fmt.Errorf(
-				"selected tender list unit is not materializable for %s/%s/%s",
-				key.Source,
-				key.ExternalID,
-				key.Lot,
-			)
-		}
-		items = append(items, item)
+	items, err := m.materializeTenderList(
+		ctx, now, page.Keys, procedures, listSettings.QualificationVersion,
+	)
+	if err != nil {
+		return TenderReadResult{}, err
 	}
 	updatedAt := page.UpdatedAt
 	sources := make([]TenderSourceStatus, 0, len(states))
@@ -349,6 +315,87 @@ func (m *TenderReadManager) List(
 		Items: items, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
 		NextPageToken: page.NextPageToken,
 	}, nil
+}
+
+func (m *TenderReadManager) tenderListRequest(
+	now time.Time,
+	query TenderReadQuery,
+) (entities.TenderListPageRequest, error) {
+
+	from, to, err := tenderDateBounds(query.DeadlineFrom, query.DeadlineTo)
+	if err != nil {
+		return entities.TenderListPageRequest{}, err
+	}
+	return entities.TenderListPageRequest{
+		Text: query.Text, Sources: query.Sources, Statuses: query.Statuses, Scores: query.Scores,
+		Vendors: query.Vendors, DeadlineFrom: from, DeadlineTo: to, NMCMin: query.NMCMin,
+		NMCMax: query.NMCMax, IncludeArchived: query.IncludeArchived,
+		Sort: entities.TenderListSort{Key: query.Sort.Key, Direction: query.Sort.Direction},
+		Page: query.Page, PageSize: query.PageSize, PageToken: query.PageToken, Now: now,
+		QualificationVersion: m.settings.QualificationVersion,
+	}, nil
+}
+
+func (m *TenderReadManager) readTenderListProcedures(
+	ctx context.Context,
+	now time.Time,
+	keys []entities.TenderListPageKey,
+	settings entities.ProcurementFixtureSettings,
+) ([]entities.ProcurementReadProcedure, error) {
+
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	procurementKeys := make([]entities.ProcurementKey, 0, len(keys))
+	seen := make(map[entities.ProcurementKey]struct{}, len(keys))
+	for _, key := range keys {
+		if _, ok := seen[key.ProcurementKey]; !ok {
+			seen[key.ProcurementKey] = struct{}{}
+			procurementKeys = append(procurementKeys, key.ProcurementKey)
+		}
+	}
+	procedures, err := m.store.ReadTenderListPageProcedures(ctx, settings, now, procurementKeys)
+	if err != nil {
+		return nil, fmt.Errorf("reading tender page procedures: %w", err)
+	}
+	return procedures, nil
+}
+
+func (m *TenderReadManager) materializeTenderList(
+	ctx context.Context,
+	now time.Time,
+	keys []entities.TenderListPageKey,
+	procedures []entities.ProcurementReadProcedure,
+	qualificationVersion string,
+) ([]TenderSummary, error) {
+
+	byKey := make(map[entities.ProcurementKey]entities.ProcurementReadProcedure, len(procedures))
+	for i := range procedures {
+		byKey[procedures[i].Key] = procedures[i]
+	}
+	items := make([]TenderSummary, 0, len(keys))
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		procedure, present := byKey[key.ProcurementKey]
+		if !present {
+			return nil, fmt.Errorf(
+				"tender list projection is unavailable for %s/%s", key.Source, key.ExternalID,
+			)
+		}
+		item, ok := tenderSummaryForLot(procedure, qualificationVersion, key.Lot, now)
+		if !ok {
+			return nil, fmt.Errorf(
+				"selected tender list unit is not materializable for %s/%s/%s",
+				key.Source,
+				key.ExternalID,
+				key.Lot,
+			)
+		}
+		items = append(items, item)
+	}
+	return items, nil
 }
 
 //nolint:gocognit // A detail read keeps version selection and matching in one read transaction.
