@@ -85,7 +85,7 @@ type tenderListBaseRow struct {
 	Organizer            []byte                     `db:"organizer"`
 	Price                *string                    `db:"price"`
 	Currency             string                     `db:"currency"`
-	Properties           []byte                     `db:"properties"`
+	ContractFormat       string                     `db:"contract_format"`
 	Partial              bool                       `db:"partial"`
 	InputVersion         string                     `db:"input_version"`
 	QualificationVersion string                     `db:"qualification_version"`
@@ -96,15 +96,11 @@ type tenderListBaseRow struct {
 	LastSeen             time.Time                  `db:"last_seen"`
 }
 
-type tenderListDocument struct {
-	Source     string `db:"source"`
-	ExternalID string `db:"external_id"`
-	ID         string `db:"id"`
-	LotID      string `db:"lot_id"`
-	Name       string `db:"name"`
-	URL        string `db:"url"`
-	Version    string `db:"version"`
-	State      string `db:"state"`
+type tenderListDocumentFact struct {
+	Source      string `db:"source"`
+	ExternalID  string `db:"external_id"`
+	LotID       string `db:"lot_id"`
+	HasTechSpec bool   `db:"has_tech_spec"`
 }
 
 type tenderListLotRow struct {
@@ -297,7 +293,6 @@ func (s *Storage) readTenderBaseRows(
 	return rows, nil
 }
 
-//nolint:unused // Wired into List only after the exact qualification marker is approved.
 func (s *Storage) readTenderListBaseRows(
 	ctx context.Context,
 	qualificationVersion string,
@@ -322,7 +317,33 @@ func (s *Storage) readTenderListBaseRows(
 			coalesce(coalesce(v.card, p.summary)->'organizer', '{}'::JSONB) AS organizer,
 			coalesce(v.card, p.summary)->>'price' AS price,
 			coalesce(coalesce(v.card, p.summary)->>'currency', '') AS currency,
-			coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB) AS properties,
+			CASE
+				WHEN EXISTS (
+					SELECT 1 FROM jsonb_each_text(
+						coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)
+					) AS property
+					WHERE lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%договор%'
+					  AND (lower(property.key || ' ' || property.value) LIKE '%заказчик%'
+					       OR lower(property.key || ' ' || property.value) LIKE '%покупател%')
+				) THEN 'customer_template'
+				WHEN EXISTS (
+					SELECT 1 FROM jsonb_each_text(
+						coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)
+					) AS property
+					WHERE lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%договор%'
+					  AND (lower(property.key || ' ' || property.value) LIKE '%поставщик%'
+					       OR lower(property.key || ' ' || property.value) LIKE '%наш шаблон%')
+				) THEN 'supplier_template'
+				WHEN EXISTS (
+					SELECT 1 FROM jsonb_each_text(
+						coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)
+					) AS property
+					WHERE lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%по счет%'
+					   OR (lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%счет%'
+					       AND lower(replace(property.key || ' ' || property.value, 'ё', 'е')) LIKE '%без договор%')
+				) THEN 'by_invoice'
+				ELSE 'unknown'
+			END AS contract_format,
 			coalesce((coalesce(v.card, p.summary)->>'partial')::BOOL, false) AS partial,
 			coalesce(q.input_version, '') AS input_version,
 			coalesce(q.pipeline_version, '') AS qualification_version,
@@ -357,7 +378,6 @@ func (s *Storage) readTenderListBaseRows(
 	return rows, nil
 }
 
-//nolint:unused // Wired into List only after the exact qualification marker is approved.
 func (s *Storage) readTenderListLots(ctx context.Context) ([]tenderListLotRow, error) {
 	var rows []tenderListLotRow
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
@@ -381,33 +401,24 @@ func (s *Storage) readTenderListLots(ctx context.Context) ([]tenderListLotRow, e
 	return rows, nil
 }
 
-//nolint:unused // Wired into List only after the exact qualification marker is approved.
-func (s *Storage) readTenderListDocuments(ctx context.Context) ([]tenderListDocument, error) {
-	var rows []tenderListDocument
+func (s *Storage) readTenderListDocumentFacts(ctx context.Context) ([]tenderListDocumentFact, error) {
+	var rows []tenderListDocumentFact
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
-		SELECT f.source, f.external_id, coalesce(f.file->>'id', '') AS id,
-			coalesce(f.file->>'lotId', '') AS lot_id, coalesce(f.file->>'name', '') AS name,
-			coalesce(f.file->>'url', '') AS url,
-			coalesce(f.content_hash, '') AS version,
-			CASE
-				WHEN file_version.hash IS NOT NULL THEN 'ready'
-				WHEN file_work.file_key IS NOT NULL AND file_work.retry_at IS NULL THEN 'unavailable'
-				WHEN file_work.retry_at IS NOT NULL THEN 'pending'
-				ELSE 'missing'
-			END AS state
+		SELECT f.source, f.external_id, coalesce(f.file->>'lotId', '') AS lot_id,
+			bool_or(
+				lower(replace(coalesce(f.file->>'name', ''), 'ё', 'е')) LIKE '%техническ%'
+				OR lower(replace(coalesce(f.file->>'name', ''), 'ё', 'е')) LIKE '%техзадан%'
+				OR lower(replace(coalesce(f.file->>'name', ''), 'ё', 'е')) ~
+				   '(^|[^а-яa-z])(тз|т\\.з\\.)([^а-яa-z]|$)'
+			) AS has_tech_spec
 		FROM procurement_file f
 		JOIN procurement p ON (p.source,p.external_id) = (f.source,f.external_id)
-		LEFT JOIN procurement_file_version file_version
-		  ON (file_version.source,file_version.external_id,file_version.file_key,file_version.hash) =
-		     (f.source,f.external_id,f.file_key,f.content_hash)
-		LEFT JOIN procurement_work file_work
-		  ON (file_work.source,file_work.external_id,file_work.stage,file_work.file_key) =
-		     (f.source,f.external_id,'attachment',f.file_key)
 		WHERE f.active AND p.status IN ('open', 'unknown')
-		ORDER BY f.source, f.external_id, f.file_key
+		GROUP BY f.source, f.external_id, coalesce(f.file->>'lotId', '')
+		ORDER BY f.source, f.external_id, lot_id
 	`)
 	if err != nil {
-		return nil, fmt.Errorf("projecting tender list documents: %w", err)
+		return nil, fmt.Errorf("projecting tender list document facts: %w", err)
 	}
 	return rows, nil
 }
@@ -431,9 +442,6 @@ func tenderListCard(
 	if err := json.Unmarshal(row.Organizer, &card.Organizer); err != nil {
 		return entities.ProcurementCard{}, fmt.Errorf("decoding tender list organizer: %w", err)
 	}
-	if err := json.Unmarshal(row.Properties, &card.Properties); err != nil {
-		return entities.ProcurementCard{}, fmt.Errorf("decoding tender list properties: %w", err)
-	}
 	for _, rowLot := range lots {
 		lot := entities.ProcurementLot{
 			ID: rowLot.ID, Number: rowLot.Number, Subject: rowLot.Subject,
@@ -445,19 +453,6 @@ func tenderListCard(
 		card.Lots = append(card.Lots, lot)
 	}
 	return card, nil
-}
-
-func tenderListQualificationDocuments(rows []tenderListDocument) []entities.QualificationDocument {
-	documents := make([]entities.QualificationDocument, 0, len(rows))
-	for _, row := range rows {
-		documents = append(documents, entities.QualificationDocument{
-			File: entities.ProcurementFile{
-				ID: row.ID, LotID: row.LotID, Name: row.Name, URL: row.URL,
-			},
-			State: row.State,
-		})
-	}
-	return documents
 }
 
 func (s *Storage) readTenderDocuments(

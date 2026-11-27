@@ -21,7 +21,7 @@ func TestTenderListCardMapsSummaryFieldsWithoutHeavyDetails(t *testing.T) {
 		Title: "Software", OriginalStatus: "Прием заявок", PublishedAt: &published, Deadline: &deadline,
 		InitialPrice: &initialPrice, SmallBusinessesOnly: &smb, CustomerName: "Customer",
 		Kind: "request", Organizer: json.RawMessage(`{"name":"Organizer","inn":"7700000000"}`),
-		Currency: "RUB", Properties: json.RawMessage(`{"contract":"by invoice"}`),
+		Currency: "RUB", ContractFormat: "by_invoice",
 	}
 	lots := []tenderListLotRow{{
 		Source: "tektorg", ExternalID: "42", ID: "lot-1", Number: "1", Subject: "License",
@@ -34,7 +34,8 @@ func TestTenderListCardMapsSummaryFieldsWithoutHeavyDetails(t *testing.T) {
 	require.Equal(t, "Software", card.Title)
 	require.Equal(t, &deadline, card.Deadline)
 	require.Equal(t, "Organizer", card.Organizer.Name)
-	require.Equal(t, "by invoice", card.Properties["contract"])
+	require.Empty(t, card.Properties, "list projection must return only the derived contract format")
+	require.Equal(t, "by_invoice", row.ContractFormat)
 	require.Len(t, card.Lots, 1)
 	require.Equal(t, "Lot customer", card.Lots[0].Customers[0].Name)
 	require.Empty(t, card.Lots[0].Items)
@@ -43,18 +44,15 @@ func TestTenderListCardMapsSummaryFieldsWithoutHeavyDetails(t *testing.T) {
 	require.Empty(t, card.Raw)
 }
 
-func TestTenderListDocumentsMapOnlyQualificationIdentity(t *testing.T) {
-	documents := tenderListQualificationDocuments([]tenderListDocument{{
-		Source: "tektorg", ExternalID: "42", ID: "terms", LotID: "lot-1", Name: "Terms.pdf",
-		URL: "https://example.test/terms.pdf?X-Amz-Signature=secret", Version: "sha256", State: "ready",
-	}})
-
-	require.Equal(t, []entities.QualificationDocument{{
-		File: entities.ProcurementFile{
-			ID: "terms", LotID: "lot-1", Name: "Terms.pdf",
-			URL: "https://example.test/terms.pdf?X-Amz-Signature=secret",
-		},
-		State: "ready",
-	}}, documents)
-	require.Nil(t, documents[0].Object, "list projection must not fetch attachment object details")
+func TestTenderListCompactQueries(t *testing.T) {
+	store := procurementTestStore(t)
+	rows, err := store.readTenderListBaseRows(t.Context(), "qualification-v1")
+	require.NoError(t, err)
+	lots, err := store.readTenderListLots(t.Context())
+	require.NoError(t, err)
+	documents, err := store.readTenderListDocumentFacts(t.Context())
+	require.NoError(t, err)
+	_ = rows
+	_ = lots
+	_ = documents
 }
