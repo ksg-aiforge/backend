@@ -507,7 +507,7 @@ func TestSubjectFirstNoQuoteLengthBoundaries(t *testing.T) {
 	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
 		{ID: "e1", Source: cardTitleSource, Text: long},
 		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: short},
-		{ID: "e3", Source: "card.Описание", Text: long},
+		{ID: "e3", Source: "card.Описание", Text: strings.Repeat("Описание", 25)},
 	}}
 	runes := []rune(long)
 	check := func(id, quote string) entities.QualificationVerdict {
@@ -519,7 +519,7 @@ func TestSubjectFirstNoQuoteLengthBoundaries(t *testing.T) {
 	require.Equal(t, entities.QualificationNo, check("e1", string(runes[100:140])), "any substring counts")
 	require.Equal(t, entities.QualificationUnknown, check("e2", string([]rune(short)[:10])), "10 of 30 is not")
 	require.Equal(t, entities.QualificationNo, check("e2", string([]rune(short)[:15])), "15 of 30 is enough")
-	require.Equal(t, entities.QualificationUnknown, check("e3", string(runes[:40])), "description never")
+	require.Equal(t, entities.QualificationUnknown, check("e3", strings.Repeat("Описание", 5)), "description never")
 }
 
 func TestSubjectFirstNoQuoteNormalisation(t *testing.T) {
@@ -527,7 +527,7 @@ func TestSubjectFirstNoQuoteNormalisation(t *testing.T) {
 		{ID: "e1", Source: cardTitleSource, Text: "Поставка товара для нужд учреждения"},
 		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Бумага офисная А4 (60 шт)\nописание: плотная"},
 		{ID: "e3", Source: "card.lots.items", LotID: "1", Text: "Насос"},
-		{ID: "e4", Source: "card.Описание", Text: "Поставка товара для нужд учреждения"},
+		{ID: "e4", Source: "card.Описание", Text: "Поставка товара для нужд департамента"},
 		{ID: "e5", Source: "card.lots.items", LotID: "1", Text: "Бумага офисная"},
 	}}
 	for name, tc := range map[string]struct {
@@ -544,7 +544,7 @@ func TestSubjectFirstNoQuoteNormalisation(t *testing.T) {
 		"five rune line":          {"e3", "Насос", entities.QualificationNo},
 		"too short for the floor": {"e5", "Бумага", entities.QualificationUnknown},
 		"description of position": {"e2", "описание: плотная", entities.QualificationUnknown},
-		"general description":     {"e4", "Поставка товара для нужд учреждения", entities.QualificationUnknown},
+		"general description":     {"e4", "Поставка товара для нужд департамента", entities.QualificationUnknown},
 		"label alone":             {"e1", "название:", entities.QualificationUnknown},
 		"not in the line":         {"e1", "Поставка оборудования для нужд", entities.QualificationUnknown},
 	} {
@@ -629,4 +629,26 @@ func TestSubjectFirstNoBreakSpacesNegationAndShortYes(t *testing.T) {
 	short.Fragments[0].Text = "Лицензия ПО 12"
 	require.Equal(t, entities.QualificationYes,
 		ApplyFindings(unknownSoftware("1"), short, yes).Conditions[softwareIndex].Verdict, "4 runes")
+}
+
+func TestSubjectFirstNoQuoteChecksEveryNameLine(t *testing.T) {
+	const title = "Поставка химических реактивов и расходных материалов для лаборатории"
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: title + ", в том числе полисорбат 20"},
+		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Полисорбат 20"},
+		{ID: "e3", Source: "card.Описание", Text: "Масло макадамии для испытаний"},
+		{ID: "e4", Source: "card.lots.items", LotID: "1", Text: "Масло макадамии"},
+	}}
+	verdict := func(id, quote string) entities.QualificationVerdict {
+		finding := noFinding(id, quote, "1")
+		return ApplyFindings(unknownSoftware("1"), set, finding).Conditions[softwareIndex].Verdict
+	}
+	// The quote sits in the long title (too short for it) and in the short position name (whole).
+	require.Equal(t, entities.QualificationNo, verdict("e1", "Полисорбат 20"))
+	require.Equal(t, entities.QualificationNo, verdict("e2", "Полисорбат 20"))
+	// The model named the description, the position name still fits.
+	require.Equal(t, entities.QualificationNo, verdict("e3", "Масло макадамии"))
+	// Only the description holds it, or the long title with a short quote.
+	require.Equal(t, entities.QualificationUnknown, verdict("e3", "Масло макадамии для испытаний"))
+	require.Equal(t, entities.QualificationUnknown, verdict("e1", "химических реактивов"))
 }

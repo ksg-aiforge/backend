@@ -316,26 +316,48 @@ func matchSubjectCitations(
 	for _, citation := range finding.Evidence {
 		quote := prepareQuote(citation.Quote)
 		for _, fragment := range set.Fragments {
-			if !citableFragment(fragment, citation.ID, finding) {
+			if !subjectFragmentEligible(finding, citation.ID, fragment) {
 				continue
 			}
-			for _, line := range fragment.intactLines() {
-				compact, usable := prepareLine(fragment, line)
-				if !usable || !subjectQuoteFits(finding.Verdict, quote, compact) ||
-					subjectNegated(line, quoteText(finding.Verdict, citation.Quote)) {
-
-					continue
-				}
+			if line, found := matchSubjectLine(finding, citation.Quote, quote, fragment, prepareLine); found {
 				result = append(result, entities.QualificationEvidence{
 					Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID,
 					FileID: fragment.FileID, Quote: strings.TrimSpace(line),
 				})
 				break
 			}
-			break
+			if finding.Verdict != entities.QualificationNo {
+				break // a yes quote is bound to the fragment the model named
+			}
 		}
 	}
 	return result
+}
+
+// subjectFragmentEligible: a yes is checked in the fragment the quote names; a no is checked
+// against every name line of the lot (the quote may sit in the title and in a short position
+// name, and only the line it fully fits counts).
+func subjectFragmentEligible(finding ModelFinding, id string, fragment EvidenceFragment) bool {
+	if finding.Verdict == entities.QualificationNo {
+		return applicableFragment(fragment, finding.LotID) && !fragment.document
+	}
+	return citableFragment(fragment, id, finding)
+}
+
+func matchSubjectLine(
+	finding ModelFinding, rawQuote, quote string, fragment EvidenceFragment,
+	prepareLine func(EvidenceFragment, string) (string, bool),
+) (string, bool) {
+
+	for _, line := range fragment.intactLines() {
+		compact, usable := prepareLine(fragment, line)
+		if usable && subjectQuoteFits(finding.Verdict, quote, compact) &&
+			!subjectNegated(line, quoteText(finding.Verdict, rawQuote)) {
+
+			return line, true
+		}
+	}
+	return "", false
 }
 
 // quoteText is the model quote as the matching sees it: a "no" quote loses label and brackets.
