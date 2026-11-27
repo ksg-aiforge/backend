@@ -233,6 +233,7 @@ func TestMatchingFromAdmissionToPartialDraft(t *testing.T) {
 		id,
 		string(raw),
 	)
+	run(`UPDATE procurement SET analysis_pending=false WHERE source=$1 AND external_id='42'`, key.Source)
 	require.NoError(t, store.BeginIndex(ctx, id, id, time.Now().Add(time.Minute)))
 	require.NoError(t, store.FinishIndex(ctx, id, id, "g1", 1))
 	f := &matchingFixture{calls: map[string]int{}}

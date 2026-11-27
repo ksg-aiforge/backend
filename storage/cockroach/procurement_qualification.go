@@ -23,6 +23,7 @@ func (k qualificationKey) domain() entities.ProcurementKey {
 	return entities.ProcurementKey{Source: k.Source, ExternalID: k.ExternalID}
 }
 
+//nolint:gocognit // Cursor reconciliation keeps exact legacy and scheduling transitions in one transaction.
 func (s *Storage) ScheduleQualification(ctx context.Context, version string, limit int) error {
 	if limit <= 0 {
 		return errors.New("qualification page size must be positive")
@@ -48,8 +49,21 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 			if err != nil {
 				return err
 			}
+			current, err := s.qualificationResultCurrent(ctx, input)
+			if err != nil {
+				return err
+			}
+			if current {
+				if err = s.setTenderAnalysisPending(ctx, input.Key, false); err != nil {
+					return err
+				}
+				continue
+			}
 			if input.WaitingForImport() {
 				continue
+			}
+			if err = s.setTenderAnalysisPending(ctx, input.Key, true); err != nil {
+				return err
 			}
 			if err = s.scheduleQualificationInput(ctx, input); err != nil {
 				return err
@@ -75,7 +89,7 @@ func (s *Storage) scheduleQualificationInput(ctx context.Context, input entities
 		VALUES ($1, $2, $3, $4, CASE WHEN $5::BOOL THEN now() END)
 		ON CONFLICT (source, external_id) DO UPDATE SET
 			input_version = excluded.input_version, pipeline_version = excluded.pipeline_version,
-			retry_at = excluded.retry_at, attempts = 0, lease_token = NULL, lease_until = NULL, admission = NULL
+			retry_at = excluded.retry_at, attempts = 0, lease_token = NULL, lease_until = NULL
 		WHERE procurement_qualification.input_version <> excluded.input_version
 		   OR procurement_qualification.pipeline_version <> excluded.pipeline_version
 		   OR ($5 AND procurement_qualification.retry_at IS NULL
@@ -87,7 +101,47 @@ func (s *Storage) scheduleQualificationInput(ctx context.Context, input entities
 	if err != nil {
 		return fmt.Errorf("scheduling procurement qualification: %w", err)
 	}
-	return nil
+	return s.setTenderAnalysisPending(ctx, input.Key, true)
+}
+
+func (s *Storage) qualificationResultCurrent(
+	ctx context.Context,
+	input entities.QualificationInput,
+) (bool, error) {
+
+	if input.WaitingForImport() {
+		return false, nil
+	}
+	var stored struct {
+		InputVersion    string     `db:"input_version"`
+		PipelineVersion string     `db:"pipeline_version"`
+		RetryAt         *time.Time `db:"retry_at"`
+		LeaseUntil      *time.Time `db:"lease_until"`
+		Admission       []byte     `db:"admission"`
+		Truncated       bool       `db:"truncated"`
+	}
+	err := s.connection(ctx).GetContext(ctx, &stored, `
+		SELECT input_version, pipeline_version, retry_at, lease_until, admission,
+			coalesce(admission @> '[{"conditions":[{"reasonCode":"truncated_evidence"}]}]'::JSONB, false)
+				AS truncated
+		FROM procurement_qualification WHERE (source, external_id) = ($1, $2)
+	`, input.Key.Source, input.Key.ExternalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading stored qualification state: %w", err)
+	}
+	currentVersion := false
+	for _, version := range input.CompatibleVersions {
+		if stored.InputVersion == version {
+			currentVersion = true
+			break
+		}
+	}
+	truncatedDue := stored.Truncated && (stored.LeaseUntil == nil || !stored.LeaseUntil.After(time.Now()))
+	return !truncatedDue && currentVersion && stored.PipelineVersion == input.PipelineVersion &&
+		stored.RetryAt == nil && string(stored.Admission) != "null" && len(stored.Admission) > 0, nil
 }
 
 func (s *Storage) ClaimQualification(ctx context.Context, version string) (*entities.QualificationInput, error) {
@@ -124,14 +178,24 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 		if err != nil {
 			return err
 		}
-		if current.Version != row.InputVersion || current.WaitingForImport() {
+		if !containsQualificationVersion(current.CompatibleVersions, row.InputVersion) || current.WaitingForImport() {
 			return s.scheduleQualificationInput(ctx, current)
 		}
+		current.Version = row.InputVersion
 		current.LeaseToken, current.LeaseUntil, current.Attempts = token, row.LeaseUntil, row.Attempts
 		input = &current
 		return nil
 	})
 	return input, err
+}
+
+func containsQualificationVersion(versions []string, value string) bool {
+	for _, version := range versions {
+		if version == value && value != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Storage) SaveQualification(
@@ -150,7 +214,7 @@ func (s *Storage) SaveQualification(
 		if err != nil {
 			return err
 		}
-		if current.WaitingForImport() || current.Version != input.Version ||
+		if current.WaitingForImport() || !containsQualificationVersion(current.CompatibleVersions, input.Version) ||
 			permitsExpired(current.Card.Deadline, decisions, time.Now()) {
 
 			return storage.ErrStaleQualification
@@ -171,7 +235,7 @@ func (s *Storage) SaveQualification(
 		if changed != 1 {
 			return storage.ErrStaleQualification
 		}
-		return nil
+		return s.setTenderAnalysisPending(ctx, input.Key, retryAt != nil)
 	})
 }
 
@@ -210,10 +274,12 @@ func (s *Storage) ReadQualification(
 		}
 		var data []byte
 		err = s.connection(ctx).GetContext(ctx, &data, `
-			SELECT admission FROM procurement_qualification
-			WHERE (source, external_id) = ($1, $2) AND input_version = $3 AND pipeline_version = $4
-			  AND admission IS NOT NULL
-		`, key.Source, key.ExternalID, current.Version, version)
+			SELECT q.admission FROM procurement_qualification q
+			JOIN procurement p USING (source, external_id)
+			WHERE (q.source, q.external_id) = ($1, $2)
+			  AND q.input_version = ANY($3::STRING[]) AND q.pipeline_version = $4
+			  AND q.admission IS NOT NULL AND q.retry_at IS NULL AND p.analysis_pending = false
+		`, key.Source, key.ExternalID, current.CompatibleVersions, version)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -287,20 +353,23 @@ func (s *Storage) qualificationInput(
 	for i := range stable.Documents {
 		stable.Documents[i].File.URL = unsignedURL(stable.Documents[i].File.URL)
 	}
-	// Retain the original listing in the fingerprint so identical confirmed cards keep existing verdicts.
-	payload, err := json.Marshal(struct {
-		Input   entities.QualificationInput `json:"input"`
-		Summary json.RawMessage             `json:"summary"`
-		Expired bool                        `json:"expired"`
-	}{
-		Input:   stable,
-		Summary: json.RawMessage(row.Summary),
-		Expired: stable.Card.Deadline != nil && !stable.Card.Deadline.After(time.Now()),
-	})
-	if err != nil {
-		return input, fmt.Errorf("encoding qualification snapshot: %w", err)
+	currentExpired := stable.Card.Deadline != nil && !stable.Card.Deadline.After(time.Now())
+	for _, expired := range []bool{false, true} {
+		// Retain the original listing so identical confirmed cards keep existing verdicts.
+		payload, encodeErr := json.Marshal(struct {
+			Input   entities.QualificationInput `json:"input"`
+			Summary json.RawMessage             `json:"summary"`
+			Expired bool                        `json:"expired"`
+		}{Input: stable, Summary: json.RawMessage(row.Summary), Expired: expired})
+		if encodeErr != nil {
+			return input, fmt.Errorf("encoding qualification snapshot: %w", encodeErr)
+		}
+		version := fingerprint(payload)
+		input.CompatibleVersions = append(input.CompatibleVersions, version)
+		if expired == currentExpired {
+			input.Version = version
+		}
 	}
-	input.Version = fingerprint(payload)
 	return input, nil
 }
 

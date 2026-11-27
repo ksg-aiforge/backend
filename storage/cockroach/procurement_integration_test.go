@@ -33,6 +33,35 @@ func procurementTestStore(t *testing.T) *Storage {
 	return New(slog.Default(), db)
 }
 
+func TestAnalysisPendingTracksMeaningfulSummaryChanges(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	key := entities.ProcurementKey{Source: "analysis-" + rand.Text(), ExternalID: "1"}
+	published := time.Now().UTC().Add(-time.Hour)
+	updated := published
+	summary := entities.ProcurementSummary{
+		Key: key, Number: "1", Title: "Software", Status: entities.ProcurementStatusOpen,
+		PublishedAt: &published, UpdatedAt: &updated,
+	}
+	t.Cleanup(func() {
+		_, _ = db.db.ExecContext(context.Background(), "DELETE FROM procurement_work WHERE source=$1", key.Source)
+		_, _ = db.db.ExecContext(context.Background(), "DELETE FROM procurement WHERE source=$1", key.Source)
+	})
+
+	require.NoError(t, db.saveSummary(ctx, summary, time.Time{}))
+	requireAnalysisPending(t, db, key, boolPointer(true))
+	require.NoError(t, db.setTenderAnalysisPending(ctx, key, false))
+
+	observedLater := updated.Add(time.Minute)
+	summary.UpdatedAt = &observedLater
+	require.NoError(t, db.saveSummary(ctx, summary, time.Time{}))
+	requireAnalysisPending(t, db, key, boolPointer(false))
+
+	summary.Title = "Changed software"
+	require.NoError(t, db.saveSummary(ctx, summary, time.Time{}))
+	requireAnalysisPending(t, db, key, boolPointer(true))
+}
+
 func TestConcurrentProcurementPollClaimsSingleSource(t *testing.T) {
 	db := procurementTestStore(t)
 	id := "test-" + rand.Text()

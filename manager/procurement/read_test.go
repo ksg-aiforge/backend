@@ -50,6 +50,15 @@ func (s *tenderReadStore) ReadTenderProcedure(
 	return entities.ProcurementReadProcedure{}, false, nil
 }
 
+func (s *tenderReadStore) ReadTenderListProcedures(
+	context.Context,
+	entities.ProcurementFixtureSettings,
+	time.Time,
+) ([]entities.ProcurementReadProcedure, error) {
+
+	return s.procedures, nil
+}
+
 func (s *tenderReadStore) ReadTenderSourceStates(context.Context) ([]entities.ProcurementSourceReadState, error) {
 	return s.sources, nil
 }
@@ -71,7 +80,11 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 			readProcedure("excluded", now.Add(4*time.Hour), admission("", entities.QualificationExcluded)),
 			readProcedure("pending", now.Add(3*time.Hour)),
 			func() entities.ProcurementReadProcedure {
-				stale := readProcedure("stale", now.Add(2*time.Hour), admission("", entities.QualificationExcluded))
+				stale := readProcedure(
+					"stale",
+					now.Add(2*time.Hour),
+					admission("lot-2", entities.QualificationExcluded),
+				)
 				stale.QualificationPending = true
 				return stale
 			}(),
@@ -107,6 +120,9 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 	require.Equal(t, "processing", byNumber["pending"].Status)
 	require.Equal(t, "processing", byNumber["stale"].Status)
 	require.Equal(t, "review", byNumber["stale"].Admission.State)
+	_, staleLot, err := tenderID(byNumber["stale"].ID)
+	require.NoError(t, err)
+	require.Equal(t, "lot-2", staleLot)
 	require.Len(t, byNumber["admitted"].ScoreConditions, 5)
 
 	withArchive, err := manager.List(t.Context(), now, TenderReadQuery{

@@ -23,6 +23,7 @@ type tenderReadBaseRow struct {
 	InputVersion         string                     `db:"input_version"`
 	QualificationVersion string                     `db:"qualification_version"`
 	Admission            []byte                     `db:"admission"`
+	AnalysisPending      *bool                      `db:"analysis_pending"`
 	QualificationPending bool                       `db:"qualification_pending"`
 	CardChanged          bool                       `db:"card_changed"`
 	CardUnavailable      bool                       `db:"card_unavailable"`
@@ -88,6 +89,7 @@ type tenderListBaseRow struct {
 	InputVersion         string                     `db:"input_version"`
 	QualificationVersion string                     `db:"qualification_version"`
 	Admission            []byte                     `db:"admission"`
+	AnalysisPending      *bool                      `db:"analysis_pending"`
 	QualificationPending bool                       `db:"qualification_pending"`
 	CardChanged          bool                       `db:"card_changed"`
 	CardUnavailable      bool                       `db:"card_unavailable"`
@@ -136,6 +138,96 @@ func (s *Storage) ReadTenderProcedure(
 		return entities.ProcurementReadProcedure{}, false, nil
 	}
 	return procedures[0], true, nil
+}
+
+// ReadTenderListProcedures projects only compact fields used by list summaries.
+//
+//nolint:gocognit,funlen // Three compact batches are assembled without loading detail payloads.
+func (s *Storage) ReadTenderListProcedures(
+	ctx context.Context,
+	settings entities.ProcurementFixtureSettings,
+	_ time.Time,
+) ([]entities.ProcurementReadProcedure, error) {
+
+	rows, err := s.readTenderListBaseRows(ctx, settings.QualificationVersion)
+	if err != nil {
+		return nil, err
+	}
+	lots, err := s.readTenderListLots(ctx)
+	if err != nil {
+		return nil, err
+	}
+	documentFacts, err := s.readTenderListDocumentFacts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	lotsByKey := make(map[entities.ProcurementKey][]tenderListLotRow)
+	for _, lot := range lots {
+		key := entities.ProcurementKey{Source: lot.Source, ExternalID: lot.ExternalID}
+		lotsByKey[key] = append(lotsByKey[key], lot)
+	}
+	documentsByKey := make(map[entities.ProcurementKey]map[string]bool)
+	for _, fact := range documentFacts {
+		key := entities.ProcurementKey{Source: fact.Source, ExternalID: fact.ExternalID}
+		if documentsByKey[key] == nil {
+			documentsByKey[key] = make(map[string]bool)
+		}
+		documentsByKey[key][fact.LotID] = fact.HasTechSpec
+	}
+	procedures := make([]entities.ProcurementReadProcedure, 0, len(rows))
+	byKey := make(map[entities.ProcurementKey]*entities.ProcurementReadProcedure, len(rows))
+	for _, row := range rows {
+		key := entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}
+		card, cardErr := tenderListCard(row, lotsByKey[key])
+		if cardErr != nil {
+			return nil, fmt.Errorf("projecting tender list card %s/%s: %w", row.Source, row.ExternalID, cardErr)
+		}
+		procedure := entities.ProcurementReadProcedure{
+			Key: key, Card: card, CardVersion: row.CardVersion,
+			QualificationVersion: row.QualificationVersion,
+			QualificationPending: row.QualificationPending,
+			CardChanged:          row.CardChanged, CardUnavailable: row.CardUnavailable, LastSeen: row.LastSeen,
+			Vendors: map[string][]string{}, Match: map[string]entities.ProcurementReadMatch{},
+			Facts: map[string]entities.ProcurementReadFacts{},
+		}
+		if string(row.Admission) != "null" {
+			if err = json.Unmarshal(row.Admission, &procedure.Admissions); err != nil {
+				return nil, fmt.Errorf("decoding tender list admission %s/%s: %w", row.Source, row.ExternalID, err)
+			}
+		}
+		if !procedure.QualificationPending {
+			procedure.InputVersion = row.InputVersion
+		}
+		for _, admission := range admissionUnits(procedure.Admissions) {
+			facts := entities.ProcurementReadFacts{
+				PaymentKind: "unknown", ContractFormat: row.ContractFormat,
+			}
+			if documentsByKey[key][""] || documentsByKey[key][admission.LotID] {
+				value := true
+				facts.HasTechSpec = &value
+			}
+			procedure.Facts[admission.LotID] = facts
+		}
+		procedures = append(procedures, procedure)
+		byKey[key] = &procedures[len(procedures)-1]
+	}
+	if len(procedures) == 0 {
+		return procedures, nil
+	}
+	generation := ""
+	if settings.Index != "" && settings.MatchingPipeline != "" {
+		generation, err = s.IndexGeneration(ctx, settings.Index)
+		if err != nil {
+			return nil, fmt.Errorf("reading tender list matching generation: %w", err)
+		}
+	}
+	if err = s.projectTenderListMatches(ctx, byKey, settings, generation); err != nil {
+		return nil, err
+	}
+	if err = s.projectTenderVendors(ctx, byKey, settings, generation, "", ""); err != nil {
+		return nil, err
+	}
+	return procedures, nil
 }
 
 //nolint:gocognit,funlen // Batch projection keeps one snapshot and no row-wise reads.
@@ -258,8 +350,8 @@ func (s *Storage) readTenderBaseRows(
 			coalesce(p.qualification_summary->'fingerprint', p.summary) AS qualification_summary,
 			coalesce(q.input_version, '') AS input_version,
 			coalesce(q.pipeline_version, '') AS qualification_version,
-			coalesce(q.admission, 'null'::JSONB) AS admission,
-			(q.source IS NULL OR ($1 <> '' AND q.pipeline_version <> $1)
+			coalesce(q.admission, 'null'::JSONB) AS admission, p.analysis_pending,
+			(p.analysis_pending IS DISTINCT FROM false OR q.source IS NULL OR ($1 <> '' AND q.pipeline_version <> $1)
 				OR q.admission IS NULL OR q.retry_at IS NOT NULL)
 				AS qualification_pending,
 			CASE WHEN p.qualification_summary IS NOT NULL THEN
@@ -345,8 +437,8 @@ func (s *Storage) readTenderListBaseRows(
 			coalesce((coalesce(v.card, p.summary)->>'partial')::BOOL, false) AS partial,
 			coalesce(q.input_version, '') AS input_version,
 			coalesce(q.pipeline_version, '') AS qualification_version,
-			coalesce(q.admission, 'null'::JSONB) AS admission,
-			(q.source IS NULL OR ($1 <> '' AND q.pipeline_version <> $1)
+			coalesce(q.admission, 'null'::JSONB) AS admission, p.analysis_pending,
+			(p.analysis_pending IS DISTINCT FROM false OR q.source IS NULL OR ($1 <> '' AND q.pipeline_version <> $1)
 				OR q.admission IS NULL OR q.retry_at IS NOT NULL) AS qualification_pending,
 			CASE WHEN p.qualification_summary IS NOT NULL THEN
 				((p.qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (p.summary - 'updatedAt')
@@ -597,6 +689,16 @@ func (s *Storage) projectTenderMatches(
 	if err != nil {
 		return fmt.Errorf("projecting tender matching state: %w", err)
 	}
+	return projectTenderMatchRows(procedures, settings, generation, rows)
+}
+
+func projectTenderMatchRows(
+	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
+	settings entities.ProcurementFixtureSettings,
+	generation string,
+	rows []tenderReadMatchRow,
+) error {
+
 	type groupKey struct {
 		entities.ProcurementKey
 
@@ -638,11 +740,53 @@ func (s *Storage) projectTenderMatches(
 		}
 		previous := procedure.Facts[key.Lot]
 		facts.HasTechSpec = previous.HasTechSpec
+		if facts.ContractFormat == "" || facts.ContractFormat == "unknown" {
+			facts.ContractFormat = previous.ContractFormat
+		}
 		projection.Version, projection.Scope = group[0].Version, group[0].Scope
 		procedure.Match[key.Lot] = projection
 		procedure.Facts[key.Lot] = facts
 	}
 	return nil
+}
+
+func (s *Storage) projectTenderListMatches(
+	ctx context.Context,
+	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
+	settings entities.ProcurementFixtureSettings,
+	generation string,
+) error {
+
+	var rows []tenderReadMatchRow
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT m.source, m.external_id, m.lot, m.version, m.scope,
+			w.unit, w.done, w.reason,
+			coalesce(CASE WHEN w.unit = '' THEN
+				jsonb_build_object('lot_facts', coalesce(w.output->'lot_facts', '[]'::JSONB))
+			ELSE jsonb_build_object(
+				'state', w.output->'state',
+				'quote', CASE WHEN w.output->'quote' IS NULL THEN NULL ELSE jsonb_build_object(
+					'totalRub', w.output->'quote'->'totalRub',
+					'components', coalesce((
+						SELECT jsonb_agg(jsonb_build_object(
+							'unitPriceRub', component->'unitPriceRub', 'hasVat', component->'hasVat'
+						))
+						FROM jsonb_array_elements(
+							coalesce(w.output->'quote'->'components', '[]'::JSONB)
+						) AS component
+					), '[]'::JSONB)
+				) END
+			) END, '{}'::JSONB) AS output
+		FROM procurement_match m
+		JOIN procurement p USING (source, external_id)
+		JOIN procurement_match_work w USING (source, external_id, lot)
+		WHERE p.status IN ('open', 'unknown')
+		ORDER BY m.source, m.external_id, m.lot, w.unit
+	`)
+	if err != nil {
+		return fmt.Errorf("projecting compact tender matching state: %w", err)
+	}
+	return projectTenderMatchRows(procedures, settings, generation, rows)
 }
 
 //nolint:gocognit // This is the compact counterpart of matching assembly over persisted row states.

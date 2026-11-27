@@ -43,6 +43,11 @@ type TenderReadStore interface {
 		entities.ProcurementFixtureSettings,
 		time.Time,
 	) (entities.ProcurementReadProcedure, bool, error)
+	ReadTenderListProcedures(
+		context.Context,
+		entities.ProcurementFixtureSettings,
+		time.Time,
+	) ([]entities.ProcurementReadProcedure, error)
 	ReadTenderSourceStates(context.Context) ([]entities.ProcurementSourceReadState, error)
 	IndexGeneration(context.Context, string) (string, error)
 	MatchRows(context.Context, entities.MatchKey) ([]entities.MatchState, error)
@@ -263,7 +268,7 @@ func (m *TenderReadManager) List(
 	var procedures []entities.ProcurementReadProcedure
 	var states []entities.ProcurementSourceReadState
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
-		procedures, err = m.store.ReadTenderProcedures(txCtx, m.settings, now)
+		procedures, err = m.store.ReadTenderListProcedures(txCtx, m.settings, now)
 		if err != nil {
 			return fmt.Errorf("reading tender procedures: %w", err)
 		}

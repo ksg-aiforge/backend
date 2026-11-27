@@ -14,7 +14,7 @@ import (
 
 // ReadFixtures returns only current, still-open saved admissions. The caller owns the surrounding read transaction.
 //
-//nolint:gocognit // Cursor pagination and current-input filtering must share one snapshot.
+//nolint:gocognit,funlen // Cursor pagination and current-input filtering must share one snapshot.
 func (s *Storage) ReadFixtures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
@@ -47,7 +47,8 @@ func (s *Storage) ReadFixtures(
 			SELECT q.source, q.external_id, p.last_seen
 			FROM procurement_qualification q
 			JOIN procurement p USING (source, external_id)
-			WHERE q.admission IS NOT NULL AND q.pipeline_version = $1
+			WHERE q.admission IS NOT NULL AND q.retry_at IS NULL AND q.pipeline_version = $1
+			  AND p.analysis_pending = false
 			  AND p.status IN ('open', 'unknown')
 			  AND (q.source, q.external_id) > ($2, $3)
 			ORDER BY q.source, q.external_id
@@ -78,8 +79,9 @@ func (s *Storage) ReadFixtures(
 			var raw []byte
 			err = s.connection(ctx).GetContext(ctx, &raw, `
 				SELECT admission FROM procurement_qualification
-				WHERE (source, external_id) = ($1, $2) AND input_version = $3 AND pipeline_version = $4
-			`, candidate.Source, candidate.ExternalID, input.Version, settings.QualificationVersion)
+				WHERE (source, external_id) = ($1, $2)
+				  AND input_version = ANY($3::STRING[]) AND pipeline_version = $4 AND retry_at IS NULL
+			`, candidate.Source, candidate.ExternalID, input.CompatibleVersions, settings.QualificationVersion)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}

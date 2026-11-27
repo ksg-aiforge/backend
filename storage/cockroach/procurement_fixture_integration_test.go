@@ -99,6 +99,10 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 		VALUES ($1, $2, $3, $4, $5::JSONB)
 	`, key.Source, key.ExternalID, input.Version, settings.QualificationVersion, string(encodedAdmission))
 	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=false WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
 
 	generation := "fixture-generation-v1"
 	_, err = store.db.ExecContext(ctx, `
@@ -189,6 +193,16 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	noMatch, err := store.ReadFixtures(ctx, withoutIndex, snapshotAt, 50)
 	require.NoError(t, err)
 	require.Empty(t, findFixtureRecord(noMatch, key).MatchRows)
+
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=true WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	pending, err := store.ReadFixtures(ctx, settings, snapshotAt, 50)
+	require.NoError(t, err)
+	for _, record := range pending {
+		require.NotEqual(t, key, record.Input.Key, "CLI must not export the previous verdict after an input event")
+	}
 }
 
 func findFixtureRecord(
