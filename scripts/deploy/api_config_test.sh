@@ -7,12 +7,24 @@ script="$root/scripts/deploy/api_config.sh"
 source_config="$root/scripts/deploy/api-config/testdata/agent.yaml"
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
+yaml_json="$fixture/yaml-json"
+cat >"$yaml_json" <<'PYTHON'
+#!/usr/bin/env python3
+import json
+import sys
+
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    json.dump(yaml.safe_load(source), sys.stdout)
+PYTHON
+chmod +x "$yaml_json"
 
 sha=0123456789abcdef0123456789abcdef01234567
 manifest="$fixture/configmap.yaml"
 bash "$script" render "$source_config" "$sha" "$manifest"
 
-kubectl create --dry-run=client --validate=false -f "$manifest" -o json >"$fixture/configmap.json"
+"$yaml_json" "$manifest" >"$fixture/configmap.json"
 name=$(jq -er '.metadata.name' "$fixture/configmap.json")
 [[ $name =~ ^ai-forge-api-config-0123456789ab-[0-9a-f]{24}$ ]]
 jq -e '
@@ -36,11 +48,11 @@ grep -Fqx '  requireVersionSettings: true' "$fixture/api.yaml"
 grep -Fqx '    - https://softline.ksg.rocks' "$fixture/api.yaml"
 
 bash "$script" render "$source_config" "$sha" "$fixture/same.yaml"
-same_name=$(kubectl create --dry-run=client --validate=false -f "$fixture/same.yaml" -o jsonpath='{.metadata.name}')
+same_name=$("$yaml_json" "$fixture/same.yaml" | jq -er '.metadata.name')
 [[ $same_name == "$name" ]]
 sed 's/model: matching-model/model: matching-model-v2/' "$source_config" >"$fixture/changed-agent.yaml"
 bash "$script" render "$fixture/changed-agent.yaml" "$sha" "$fixture/changed.yaml"
-changed_name=$(kubectl create --dry-run=client --validate=false -f "$fixture/changed.yaml" -o jsonpath='{.metadata.name}')
+changed_name=$("$yaml_json" "$fixture/changed.yaml" | jq -er '.metadata.name')
 [[ $changed_name != "$name" ]]
 
 sed 's#/var/run/ai-forge/cockroach/username#/arbitrary/username#' "$source_config" >"$fixture/bad-ref.yaml"
@@ -54,8 +66,7 @@ if bash "$script" render "$fixture/missing-version.yaml" "$sha" "$fixture/missin
   exit 1
 fi
 
-real_kubectl=$(command -v kubectl)
-export PATH="$fixture/bin:$PATH" API_CONFIG_TEST_FIXTURE="$fixture" API_CONFIG_REAL_KUBECTL="$real_kubectl"
+export PATH="$fixture/bin:$PATH" API_CONFIG_TEST_FIXTURE="$fixture" API_CONFIG_TEST_YAML_JSON="$yaml_json"
 mkdir -p "$fixture/bin"
 cat >"$fixture/bin/kubectl" <<'MOCK'
 #!/usr/bin/env bash
@@ -69,7 +80,7 @@ case "$1" in
     if [[ ! -s $fixture/stored.yaml ]]; then
       exit 0
     fi
-    "$API_CONFIG_REAL_KUBECTL" create --dry-run=client --validate=false -f "$fixture/stored.yaml" -o json |
+    "$API_CONFIG_TEST_YAML_JSON" "$fixture/stored.yaml" |
       if [[ ${API_CONFIG_EXISTING_MODE:-valid} == mismatch ]]; then
         jq '.metadata.annotations["ai-forge/config-sha256"] = "bad"'
       else
@@ -78,7 +89,7 @@ case "$1" in
     ;;
   create)
     cp "$3" "$fixture/stored.yaml"
-    printf 'configmap/%s\n' "$("$API_CONFIG_REAL_KUBECTL" create --dry-run=client --validate=false -f "$3" -o jsonpath='{.metadata.name}')"
+    printf 'configmap/%s\n' "$("$API_CONFIG_TEST_YAML_JSON" "$3" | jq -er '.metadata.name')"
     ;;
   *) exit 97 ;;
 esac
