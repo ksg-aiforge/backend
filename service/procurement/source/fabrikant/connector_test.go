@@ -259,8 +259,15 @@ func (f *fakeRegistry) handler(t *testing.T) http.HandlerFunc {
 			body.WriteString(`<tr><td class="mte-grid-notfound">Данных не найдено</td></tr>`)
 		}
 		for i := range rows {
-			fmt.Fprintf(&body, `<tr><td><a href="/44/procedure/zmo/%s-%s-%d-%d">Row</a></td></tr>`,
-				strings.ReplaceAll(window, "..", "-"), dir, page, i)
+			rank := (page-1)*10 + i
+			if dir == "asc" {
+				rank = total - 1 - rank
+			}
+			published := time.Date(2026, 11, 27, 23, 0, 0, 0, time.UTC).Add(-time.Duration(rank) * time.Second)
+			fmt.Fprintf(&body,
+				`<tr><td class="row-publication_datetime">%s<span class="tz"><br/>(MSK+00:00)</span></td>`+
+					`<td><a href="/44/procedure/zmo/%s-%d">Row</a></td></tr>`,
+				published.Format("02.01.2006 15:04:05"), strings.ReplaceAll(window, "..", "-"), rank)
 		}
 		fmt.Fprintf(&body, `</table><span class="input-group-addon">Всего: %d</span>`, total)
 		if total > 0 {
@@ -326,8 +333,8 @@ func TestWindowAboveRegistryLimitIsReadByDays(t *testing.T) {
 	for page := 1; page <= 100; page++ {
 		want = append(want, fmt.Sprintf("27.11.2026..27.11.2026 desc %d", page))
 	}
-	// 170 rows beyond the first 1000 are 17 ascending pages plus the margin.
-	for page := 1; page <= 19; page++ {
+	// 170 rows beyond the first 1000 are 17 ascending pages plus the margin, read from the last page down.
+	for page := 19; page >= 1; page-- {
 		want = append(want, fmt.Sprintf("27.11.2026..27.11.2026 asc %d", page))
 	}
 	want = append(want, "26.11.2026..26.11.2026 desc 1", "25.11.2026..25.11.2026 desc 1")
@@ -358,7 +365,8 @@ func TestSingleBigDayEndsAfterItsTail(t *testing.T) {
 		To:   time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC),
 	})
 	require.Equal(t, "27.11.2026..27.11.2026 desc 1", registry.requests[0])
-	require.Equal(t, "27.11.2026..27.11.2026 asc 3", registry.requests[len(registry.requests)-1])
+	require.Equal(t, "27.11.2026..27.11.2026 asc 1", registry.requests[len(registry.requests)-1])
+	require.Equal(t, "27.11.2026..27.11.2026 asc 3", registry.requests[101])
 }
 
 func TestUnboundedWindowIsNotSliced(t *testing.T) {
@@ -380,4 +388,35 @@ func TestInvalidCursorIsRejected(t *testing.T) {
 		require.Error(t, err, cursor)
 	}
 	require.Empty(t, registry.requests)
+}
+
+func TestDayTailKeepsNewestFirstOrder(t *testing.T) {
+	connector, _ := newRegistry(t, map[string]int{"27.11.2026..27.11.2026": 1170})
+	query := source.ListQuery{
+		Mode: entities.ProcurementPollIncremental,
+		From: time.Date(2026, 11, 27, 5, 0, 0, 0, time.UTC),
+		To:   time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC),
+	}
+	seen := make(map[string]bool)
+	var previous *time.Time
+	for range 400 {
+		page, err := connector.List(t.Context(), query)
+		require.NoError(t, err)
+		for _, row := range page.Observations {
+			if seen[row.Number] {
+				continue
+			}
+			seen[row.Number] = true
+			require.NotNil(t, row.PublishedAt)
+			if previous != nil {
+				require.False(t, row.PublishedAt.After(*previous), "row %s is newer than the previous one", row.Number)
+			}
+			previous = row.PublishedAt
+		}
+		if page.End {
+			break
+		}
+		query.Cursor = page.NextCursor
+	}
+	require.Len(t, seen, 1170)
 }

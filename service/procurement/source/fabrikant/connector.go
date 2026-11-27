@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,10 +30,11 @@ type Connector struct {
 	client    *http.Client
 	eisClient *http.Client
 	endpoint  *url.URL
+	log       *slog.Logger
 }
 
 func New(client *http.Client, endpoint *url.URL) *Connector {
-	return &Connector{client: client, eisClient: newEISClient(client), endpoint: endpoint}
+	return &Connector{client: client, eisClient: newEISClient(client), endpoint: endpoint, log: slog.Default()}
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
@@ -126,7 +129,7 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	empty := position.page == 1 && len(result.Observations) == 0 &&
 		source.Text(source.FirstClass(root, "mte-grid-notfound")) == "Данных не найдено"
 	if position.day != "" {
-		return c.dayPage(query, position, root, result, empty)
+		return c.dayPage(ctx, query, position, root, result, empty)
 	}
 	if empty {
 		result.End = true
@@ -148,10 +151,15 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	return result, nil
 }
 
-// dayPage decides where to continue after a page of a one-day window: the next page, the ascending tail
-// of a day with more than registryMaxRows rows, the previous day, or the end of the window.
+// dayPage decides where to continue after a page of a one-day window: the next page, the tail of a day
+// with more than registryMaxRows rows, the previous day, or the end of the window.
+//
+// The tail (the oldest rows of the day) is read through the ascending order, from its last page down to the
+// first, with the rows of each page reversed. The whole poll therefore stays newest-first, which keeps the
+// manager's stop at the publication cutoff correct: it can never fire before the rows newer than the cutoff
+// have been read.
 func (c *Connector) dayPage(
-	query source.ListQuery, position cursor, root *html.Node, result source.ListPage, empty bool,
+	ctx context.Context, query source.ListQuery, position cursor, root *html.Node, result source.ListPage, empty bool,
 ) (source.ListPage, error) {
 
 	total := totalRows(root)
@@ -163,14 +171,21 @@ func (c *Connector) dayPage(
 		}
 		finished = last || position.page >= registryMaxPages
 		if position.dir == dirAsc {
-			finished = last || position.page >= ascendingPages(total)
+			finished = position.page <= 1
+			slices.Reverse(result.Observations)
 		}
 	}
 	switch {
+	case !finished && position.dir == dirAsc:
+		result.NextCursor = cursor{day: position.day, dir: dirAsc, page: position.page - 1}.String()
 	case !finished:
-		result.NextCursor = cursor{day: position.day, dir: position.dir, page: position.page + 1}.String()
+		result.NextCursor = cursor{day: position.day, dir: dirDesc, page: position.page + 1}.String()
 	case position.dir == dirDesc && total > registryMaxRows:
-		result.NextCursor = cursor{day: position.day, dir: dirAsc, page: 1}.String()
+		if total > 2*registryMaxRows {
+			c.log.WarnContext(ctx, "fabrikant day has more rows than the registry can show",
+				slog.String("day", position.day), slog.Int("total", total), slog.Int("reachable", 2*registryMaxRows))
+		}
+		result.NextCursor = cursor{day: position.day, dir: dirAsc, page: ascendingPages(total)}.String()
 	default:
 		previous, ok := c.previousDay(query, position.day)
 		if !ok {
