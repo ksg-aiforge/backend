@@ -62,9 +62,6 @@ func (s *TenderServer) ListTenders(
 		}
 		return nil, status.Error(codes.Internal, "reading tenders")
 	}
-	if result.Total > math.MaxInt32 {
-		return nil, status.Error(codes.ResourceExhausted, "tender count exceeds the contract limit")
-	}
 	items := make([]*procurementv1.Tender, 0, len(result.Items))
 	for i := range result.Items {
 		items = append(items, tenderProto(result.Items[i]))
@@ -80,7 +77,7 @@ func (s *TenderServer) ListTenders(
 		nextPageToken = &result.NextPageToken
 	}
 	return &procurementv1.ListTendersResponse{
-		Items: items, Total: boundedInt32(result.Total), UpdatedAt: timestamppb.New(result.UpdatedAt.UTC()),
+		Items: items, UpdatedAt: timestamppb.New(result.UpdatedAt.UTC()),
 		Sources: sources, Now: timestamppb.New(result.Now.UTC()), NextPageToken: nextPageToken,
 	}, nil
 }

@@ -127,6 +127,7 @@ func (m *frontendJSON) NewEncoder(writer io.Writer) runtime.Encoder {
 }
 
 func fillListJSON(object map[string]any) {
+	delete(object, "total")
 	items, _ := object["items"].([]any)
 	if items == nil {
 		items = []any{}

@@ -45,6 +45,7 @@ type TenderReadStore interface {
 		time.Time,
 		[]entities.ProcurementKey,
 	) ([]entities.ProcurementReadProcedure, error)
+	ReadTenderListSettings(context.Context) (entities.ProcurementFixtureSettings, string, error)
 	ReadTenderSourceStates(context.Context) ([]entities.ProcurementSourceReadState, error)
 	IndexGeneration(context.Context, string) (string, error)
 	MatchRows(context.Context, entities.MatchKey) ([]entities.MatchState, error)
@@ -75,7 +76,6 @@ type TenderReadQuery struct {
 
 type TenderReadResult struct {
 	Items         []TenderSummary
-	Total         int
 	UpdatedAt     time.Time
 	Sources       []TenderSourceStatus
 	Now           time.Time
@@ -266,15 +266,20 @@ func (m *TenderReadManager) List(
 	var page entities.TenderListPage
 	var procedures []entities.ProcurementReadProcedure
 	var states []entities.ProcurementSourceReadState
+	var listSettings entities.ProcurementFixtureSettings
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
-		if err = m.setTenderMatchingScope(txCtx, &request); err != nil {
-			return err
+		var matchingScope string
+		var settingsErr error
+		listSettings, matchingScope, settingsErr = m.store.ReadTenderListSettings(txCtx)
+		if settingsErr != nil {
+			return fmt.Errorf("reading tender list settings: %w", settingsErr)
 		}
+		request.QualificationVersion, request.MatchingScope = listSettings.QualificationVersion, matchingScope
 		page, err = m.store.ReadTenderListPage(txCtx, request)
 		if err != nil {
 			return fmt.Errorf("reading tender list page: %w", err)
 		}
-		procedures, err = m.readTenderListProcedures(txCtx, now, page.Keys)
+		procedures, err = m.readTenderListProcedures(txCtx, now, page.Keys, listSettings)
 		if err != nil {
 			return err
 		}
@@ -288,7 +293,9 @@ func (m *TenderReadManager) List(
 		return TenderReadResult{}, err
 	}
 
-	items, err := m.materializeTenderList(ctx, now, page.Keys, procedures)
+	items, err := m.materializeTenderList(
+		ctx, now, page.Keys, procedures, listSettings.QualificationVersion,
+	)
 	if err != nil {
 		return TenderReadResult{}, err
 	}
@@ -305,7 +312,7 @@ func (m *TenderReadManager) List(
 		}
 	}
 	return TenderReadResult{
-		Items: items, Total: page.Total, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
+		Items: items, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
 		NextPageToken: page.NextPageToken,
 	}, nil
 }
@@ -329,30 +336,11 @@ func (m *TenderReadManager) tenderListRequest(
 	}, nil
 }
 
-func (m *TenderReadManager) setTenderMatchingScope(
-	ctx context.Context, request *entities.TenderListPageRequest,
-) error {
-
-	request.MatchingScope = ""
-	if m.settings.Index == "" || m.settings.MatchingPipeline == "" || m.settings.QualificationVersion == "" {
-		return nil
-	}
-	generation, err := m.store.IndexGeneration(ctx, m.settings.Index)
-	if err != nil {
-		return fmt.Errorf("reading tender list matching generation: %w", err)
-	}
-	if generation != "" {
-		request.MatchingScope = matching.Digest(
-			m.settings.MatchingPipeline,
-			m.settings.QualificationVersion,
-			generation,
-		)
-	}
-	return nil
-}
-
 func (m *TenderReadManager) readTenderListProcedures(
-	ctx context.Context, now time.Time, keys []entities.TenderListPageKey,
+	ctx context.Context,
+	now time.Time,
+	keys []entities.TenderListPageKey,
+	settings entities.ProcurementFixtureSettings,
 ) ([]entities.ProcurementReadProcedure, error) {
 
 	if len(keys) == 0 {
@@ -366,7 +354,7 @@ func (m *TenderReadManager) readTenderListProcedures(
 			procurementKeys = append(procurementKeys, key.ProcurementKey)
 		}
 	}
-	procedures, err := m.store.ReadTenderListPageProcedures(ctx, m.settings, now, procurementKeys)
+	procedures, err := m.store.ReadTenderListPageProcedures(ctx, settings, now, procurementKeys)
 	if err != nil {
 		return nil, fmt.Errorf("reading tender page procedures: %w", err)
 	}
@@ -378,6 +366,7 @@ func (m *TenderReadManager) materializeTenderList(
 	now time.Time,
 	keys []entities.TenderListPageKey,
 	procedures []entities.ProcurementReadProcedure,
+	qualificationVersion string,
 ) ([]TenderSummary, error) {
 
 	byKey := make(map[entities.ProcurementKey]entities.ProcurementReadProcedure, len(procedures))
@@ -395,7 +384,7 @@ func (m *TenderReadManager) materializeTenderList(
 				"tender list projection is unavailable for %s/%s", key.Source, key.ExternalID,
 			)
 		}
-		item, ok := tenderSummaryForLot(procedure, m.settings.QualificationVersion, key.Lot, now)
+		item, ok := tenderSummaryForLot(procedure, qualificationVersion, key.Lot, now)
 		if !ok {
 			return nil, fmt.Errorf(
 				"selected tender list unit is not materializable for %s/%s/%s",

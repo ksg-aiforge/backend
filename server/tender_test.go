@@ -20,6 +20,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	procurementv1 "git.limits.run/ksg/ai_forge/backend/gen/procurement/v1"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
@@ -56,7 +58,7 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	summary := transportSummary(now)
 	reader := &tenderReader{
 		list: manager.TenderReadResult{
-			Items: []manager.TenderSummary{summary}, Total: 1, UpdatedAt: now.Add(-time.Minute),
+			Items: []manager.TenderSummary{summary}, UpdatedAt: now.Add(-time.Minute),
 			Sources: []manager.TenderSourceStatus{}, Now: now, NextPageToken: "next-cursor",
 		},
 		detail: manager.TenderDetail{
@@ -97,7 +99,7 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	require.Equal(t, "https://softline.ksg.rocks", response.Header.Get("Access-Control-Allow-Origin"))
 	body := decodeJSON(t, response.Body)
-	require.InDelta(t, 1, body["total"], 0)
+	require.NotContains(t, body, "total")
 	require.Equal(t, now.Format(time.RFC3339), body["now"])
 	row := body["items"].([]any)[0].(map[string]any)
 	require.Nil(t, row["decision"])
@@ -132,6 +134,30 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	require.Nil(t, system["payment"])
 	require.Nil(t, system["deliveryDate"])
 	require.Nil(t, system["validUntil"])
+}
+
+func TestListTendersWireOmitsDeprecatedTotalAndDecodesLegacy(t *testing.T) {
+	response, err := NewTenderServer(&tenderReader{}, nil).ListTenders(
+		t.Context(),
+		&procurementv1.ListTendersRequest{},
+	)
+	require.NoError(t, err)
+	wire, err := proto.Marshal(response)
+	require.NoError(t, err)
+	for len(wire) > 0 {
+		number, kind, tagLength := protowire.ConsumeTag(wire)
+		require.GreaterOrEqual(t, tagLength, 0)
+		require.NotEqual(t, protowire.Number(2), number)
+		valueLength := protowire.ConsumeFieldValue(number, kind, wire[tagLength:])
+		require.GreaterOrEqual(t, valueLength, 0)
+		wire = wire[tagLength+valueLength:]
+	}
+
+	legacyWire := protowire.AppendTag(nil, 2, protowire.VarintType)
+	legacyWire = protowire.AppendVarint(legacyWire, 37)
+	legacy := &procurementv1.ListTendersResponse{}
+	require.NoError(t, proto.Unmarshal(legacyWire, legacy))
+	require.Equal(t, int32(37), legacy.GetTotal()) //nolint:staticcheck // Verify deprecated wire compatibility.
 }
 
 func TestTenderServerMapsOnlyInvalidPageTokenToInvalidArgument(t *testing.T) {
@@ -267,7 +293,7 @@ func TestTenderHandlerCarriesTenThousandRowsWithinClientTimeout(t *testing.T) {
 		items[i].ID = fmt.Sprintf("id-%05d", i)
 	}
 	reader := &tenderReader{list: manager.TenderReadResult{
-		Items: items, Total: len(items), UpdatedAt: now, Sources: []manager.TenderSourceStatus{}, Now: now,
+		Items: items, UpdatedAt: now, Sources: []manager.TenderSourceStatus{}, Now: now,
 	}}
 	service := NewTenderServer(reader, func() time.Time { return now })
 	grpcServer := grpc.NewServer(grpc.MaxSendMsgSize(64 << 20))
