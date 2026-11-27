@@ -55,3 +55,14 @@ procurement:
     - id: roseltorg
     - id: fabrikant
     - id: rts
+
+meilisearch:
+  url: http://ai-forge-meilisearch:7700
+  index: products
+  embedder: catalog
+  indexKeyFile: /var/run/ai-forge/indexer/index-key
+  embedderKeyFile: /var/run/ai-forge/indexer/embedding-key
+  searchKeyFile: /var/run/ai-forge/matching/search-key
+  templateBytes: 2048
+  limit: 20
+  expandBelow: 5

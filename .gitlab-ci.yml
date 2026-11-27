@@ -167,3 +167,11 @@ deploy_meilisearch:
     - test "$(git ls-remote --exit-code origin "refs/heads/$CI_DEFAULT_BRANCH" | cut -f1)" = "$CI_COMMIT_SHA"
     - kubectl --namespace "$NAMESPACE" apply -f .helm/meilisearch.yaml
     - kubectl --namespace "$NAMESPACE" rollout status deployment/ai-forge-meilisearch --timeout=5m
+
+catalog_search_index:
+  extends: .catalog_job
+  resource_group: ai-forge-catalog
+  timeout: 3h 5m
+  script:
+    - kubectl --namespace "$NAMESPACE" rollout status deployment/ai-forge-meilisearch --timeout=60s
+    - bash scripts/deploy/catalog_job.sh search-index

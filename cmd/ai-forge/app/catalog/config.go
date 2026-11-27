@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"git.limits.run/ksg/ai_forge/backend/storage/meilisearch"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/agent"
@@ -14,6 +15,7 @@ import (
 
 // config is the part of the shared agent YAML the catalog commands read; procurement sections are ignored.
 type config struct {
+	Search    *meilisearch.Config      `yaml:"meilisearch"`
 	Cockroach *cockroach.Config        `yaml:"cockroach"`
 	S3        *s3.Config               `yaml:"s3"`
 	Health    *health.HTTPConfig       `yaml:"health"`

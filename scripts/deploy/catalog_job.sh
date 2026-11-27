@@ -57,8 +57,10 @@ render_job() (
   export CATALOG_IMAGE="$repository@$digest"
   CATALOG_ARGS=$(jq -cn '$ARGS.positional' --args -- catalog "$operation" --config /opt/ai-forge/agent.yaml "$@")
   export CATALOG_ARGS
+  local template="$root/.helm/catalog-job.yaml"
+  if [[ $operation == search-index ]]; then template="$root/.helm/catalog-search-index-job.yaml"; fi
   envsubst '$CATALOG_JOB_NAME $CATALOG_OPERATION $CATALOG_DEADLINE $CATALOG_TTL $CATALOG_IMAGE $CATALOG_ARGS
-    $CI_COMMIT_SHA $CI_PIPELINE_ID $PLATFORM_CONFIG_NAME' < "$root/.helm/catalog-job.yaml"
+    $CI_COMMIT_SHA $CI_PIPELINE_ID $PLATFORM_CONFIG_NAME' < "$template"
 )
 
 publish_import_template() {
@@ -146,6 +148,15 @@ case $operation in
       args+=(--publish-latest)
     fi
     ;;
+  search-index)
+    check_revision
+    check_legacy
+    kube get jobs -l app.kubernetes.io/component=import -o json | jq -e '
+      all(.items[]; any(.status.conditions[]?; .status == "True" and (.type == "Complete" or .type == "Failed")))
+    ' >/dev/null || die 'Finish the catalog import before indexing'
+    name=ai-forge-catalog-search-index deadline=10900 ttl=300
+    args=()
+    ;;
   logs)
     job=$(kube get job "$import_job" -o json)
     jq '{active: .status.active, succeeded: .status.succeeded, failed: .status.failed,
@@ -153,7 +164,7 @@ case $operation in
     logs_for_uid "$(job_uid <<< "$job")"
     exit
     ;;
-  *) die 'Usage: catalog_job.sh publish-template|status|feed|logs';;
+  *) die 'Usage: catalog_job.sh publish-template|status|feed|search-index|logs';;
 esac
 
 manifest=$(render_job "$operation" "$name" "$deadline" "$ttl" "${args[@]}")
