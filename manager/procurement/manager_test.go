@@ -461,3 +461,23 @@ func TestTruncatedAttachmentIsNeverStored(t *testing.T) {
 	require.False(t, objects.stored)
 	require.NotNil(t, store.failure.RetryAt)
 }
+
+func TestUnknownFutureCardAwaitsConfirmedOpening(t *testing.T) {
+	now := time.Now().UTC()
+	deadline := now.Add(4 * time.Hour)
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Status: entities.ProcurementStatusUnknown, Deadline: &deadline,
+	}}
+	settings := Settings{Connector: &sourceStub{}, RefreshInterval: time.Hour}
+	setRefresh(&card, settings, now)
+	require.Equal(t, entities.ProcurementStatus("awaiting_open"), card.Status)
+	require.Equal(t, now.Add(time.Hour), *card.RefreshAt)
+
+	setRefresh(&card, settings, deadline)
+	require.Equal(t, entities.ProcurementStatus("awaiting_open"), card.Status)
+	require.Nil(t, card.RefreshAt)
+
+	card.Status = entities.ProcurementStatusOpen
+	setRefresh(&card, settings, now)
+	require.Equal(t, entities.ProcurementStatusOpen, card.Status)
+}

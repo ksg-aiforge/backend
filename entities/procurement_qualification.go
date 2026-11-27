@@ -113,6 +113,9 @@ type QualificationInput struct {
 }
 
 func (i QualificationInput) WaitingForImport() bool {
+	if i.Card.Status == ProcurementStatusAwaitingOpen {
+		return true
+	}
 	if i.Card.Status == ProcurementStatusClosed || i.CardUnavailable {
 		return false
 	}

@@ -20,7 +20,12 @@ func (s *Storage) MatchingCandidates(
 
 	var rows []qualificationKey
 	err := s.connection(ctx).
-		SelectContext(ctx, &rows, `SELECT source,external_id FROM procurement_qualification WHERE (source,external_id)>($1,$2) ORDER BY source,external_id LIMIT $3`, after.Source, after.ExternalID, limit)
+		SelectContext(ctx, &rows, `
+			SELECT q.source,q.external_id FROM procurement_qualification q
+			JOIN procurement p USING (source,external_id)
+			WHERE p.status <> 'awaiting_open' AND (q.source,q.external_id)>($1,$2)
+			ORDER BY q.source,q.external_id LIMIT $3
+		`, after.Source, after.ExternalID, limit)
 	out := make([]entities.ProcurementKey, len(rows))
 	for i, r := range rows {
 		out[i] = r.domain()
@@ -66,7 +71,10 @@ func (s *Storage) PruneMatches(ctx context.Context, k entities.ProcurementKey, k
 		keep = []string{}
 	}
 	_, err := s.connection(ctx).
-		ExecContext(ctx, `DELETE FROM procurement_match WHERE source=$1 AND external_id=$2 AND NOT (lot=ANY($3::STRING[]))`, k.Source, k.ExternalID, keep)
+		ExecContext(ctx, `
+			DELETE FROM procurement_match WHERE source=$1 AND external_id=$2 AND NOT (lot=ANY($3::STRING[]))
+			AND NOT EXISTS (SELECT 1 FROM procurement WHERE (source,external_id)=($1,$2) AND status='awaiting_open')
+		`, k.Source, k.ExternalID, keep)
 	return err
 }
 func (s *Storage) ClaimMatch(ctx context.Context, scope string, lease time.Duration) (*entities.MatchClaim, error) {
@@ -83,7 +91,10 @@ func (s *Storage) ClaimMatch(ctx context.Context, scope string, lease time.Durat
 		}
 		err := s.connection(ctx).GetContext(ctx, &r, `WITH due AS (
  SELECT w.source,w.external_id,w.lot,w.unit,m.version FROM procurement_match_work w JOIN procurement_match m USING(source,external_id,lot)
- WHERE m.scope=$3 AND NOT w.done AND w.retry_at<=now() AND w.lease_until<=now() ORDER BY w.retry_at,w.source,w.external_id,w.lot,w.unit LIMIT 1)
+  WHERE m.scope=$3 AND NOT w.done AND w.retry_at<=now() AND w.lease_until<=now()
+ AND NOT EXISTS (SELECT 1 FROM procurement p
+     WHERE (p.source,p.external_id)=(w.source,w.external_id) AND p.status='awaiting_open')
+ ORDER BY w.retry_at,w.source,w.external_id,w.lot,w.unit LIMIT 1)
  UPDATE procurement_match_work AS w SET token=$1,lease_until=now()+$2::INTERVAL,attempts=w.attempts+1 FROM due
  WHERE (w.source,w.external_id,w.lot,w.unit)=(due.source,due.external_id,due.lot,due.unit)
  RETURNING w.source,w.external_id,w.lot,w.unit,due.version,w.input,w.lease_until,w.attempts`, token, lease.String(), scope)
@@ -113,7 +124,10 @@ func (s *Storage) checkMatch(ctx context.Context, c entities.MatchClaim) error {
 	var one int
 	err := s.connection(ctx).
 		GetContext(ctx, &one, `SELECT 1 FROM procurement_match_work w JOIN procurement_match m USING(source,external_id,lot)
- WHERE w.source=$1 AND w.external_id=$2 AND w.lot=$3 AND w.unit=$4 AND w.token=$5 AND w.lease_until>now() AND NOT w.done AND m.version=$6 FOR UPDATE`,
+ WHERE w.source=$1 AND w.external_id=$2 AND w.lot=$3 AND w.unit=$4 AND w.token=$5 AND w.lease_until>now() AND NOT w.done AND m.version=$6
+ AND NOT EXISTS (SELECT 1 FROM procurement p
+     WHERE (p.source,p.external_id)=(w.source,w.external_id) AND p.status='awaiting_open')
+ FOR UPDATE`,
 			c.Source, c.ExternalID, c.Lot, c.Unit, c.Token, c.Version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storage.ErrStaleLease

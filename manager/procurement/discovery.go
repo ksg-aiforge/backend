@@ -115,6 +115,10 @@ func (m *Manager) readPage(
 		pageErr = errors.New("source returned an invalid next cursor")
 	}
 	if pageErr == nil {
+		now := time.Now()
+		for i := range page.Observations {
+			page.Observations[i].Status = page.Observations[i].StatusForImport(now)
+		}
 		cutoff := query.PublishedSince
 		if query.From.After(cutoff) {
 			cutoff = query.From

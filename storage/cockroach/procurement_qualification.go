@@ -45,7 +45,7 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 			SELECT source, external_id,
 				coalesce(qualification_summary->'read' ? 'techSpecLots', false) AS tech_spec_ready
 			FROM procurement
-			WHERE (source, external_id) > ($1, $2)
+			WHERE status <> 'awaiting_open' AND (source, external_id) > ($1, $2)
 			ORDER BY source, external_id LIMIT $3
 		`, cursor.Source, cursor.ExternalID, limit); err != nil {
 			return fmt.Errorf("listing qualification candidates: %w", err)
@@ -343,7 +343,8 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 		err := s.connection(ctx).GetContext(ctx, &row, `
 			WITH due AS (
 				SELECT q.source, q.external_id FROM procurement_qualification q
-				WHERE q.pipeline_version = $1 AND q.retry_at <= now() AND q.attempts < 3
+				JOIN procurement p USING (source, external_id)
+				WHERE p.status <> 'awaiting_open' AND q.pipeline_version = $1 AND q.retry_at <= now() AND q.attempts < 3
 				  AND (q.lease_until IS NULL OR q.lease_until <= now())
 				ORDER BY q.retry_at, q.source, q.external_id LIMIT 1
 			)
