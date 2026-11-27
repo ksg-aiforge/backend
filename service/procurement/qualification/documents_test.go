@@ -107,6 +107,8 @@ func (f documentSignerFunc) PresignGet(ctx context.Context, key string, ttl time
 	return f(ctx, key, ttl)
 }
 
+const genericAttachmentType = "application/octet-stream"
+
 func TestConversionFileNameUsesSavedDocumentFormat(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	for _, tc := range []struct {
@@ -120,19 +122,31 @@ func TestConversionFileNameUsesSavedDocumentFormat(t *testing.T) {
 		},
 		{name: "DOC label", fileName: "Контракт", media: "application/msword", want: "Контракт.doc"},
 		{
-			name: "ROS URL with saved generic MIME", fileName: "Контракт", media: "application/octet-stream",
+			name: "ROS URL with saved generic MIME", fileName: "Контракт", media: genericAttachmentType,
 			sourceURL: "https://com.roseltorg.ru/file/get/t/20/id/123/name/original.docx?download=1",
 			want:      "Контракт.docx",
 		},
 		{
-			name: "generic type with filename in query", fileName: "Контракт", media: "application/octet-stream",
+			name: "generic type with filename in query", fileName: "Контракт", media: genericAttachmentType,
 			sourceURL: "https://example.test/download?name=contract.docx",
 		},
 		{name: "missing title", media: "application/pdf", want: "attachment.pdf"},
 		{name: "reject shell named PDF", fileName: "Contract.pdf", media: "text/html; charset=UTF-8"},
-		{name: "inconsistent known format", fileName: "Contract.docx", media: "application/pdf"},
+		{
+			name: "header cannot override an explicit name", fileName: "Contract.docx", media: pdfMediaType,
+			want: "Contract.docx",
+		},
+		{
+			name: "original name takes precedence over MIME hint", fileName: "Контракт", media: pdfMediaType,
+			sourceURL: "https://com.roseltorg.ru/file/get/t/20/id/123/name/original.docx",
+			want:      "Контракт.docx",
+		},
+		{
+			name: "unknown ROS URL path", fileName: "Контракт",
+			sourceURL: "https://com.roseltorg.ru/file/get/t/20/unrelated/123/name/original.docx",
+		},
 		{name: "avoid inferring HTML", fileName: "Документы", media: "text/html"},
-		{name: "keep existing file name", fileName: "Notice.pdf", media: "application/octet-stream", want: "Notice.pdf"},
+		{name: "keep existing file name", fileName: "Notice.pdf", media: genericAttachmentType, want: "Notice.pdf"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := conversionFileName(entities.QualificationDocument{

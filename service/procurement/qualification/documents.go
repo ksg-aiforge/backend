@@ -16,11 +16,11 @@ import (
 	"unicode"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/roseltorg"
 )
 
 const (
 	pdfMediaType          = "application/pdf"
-	binaryMediaType       = "application/octet-stream"
 	jpegExtension         = ".jpg"
 	htmlExtension         = ".html"
 	secureScheme          = "https"
@@ -126,16 +126,16 @@ func conversionFileName(file entities.QualificationDocument) (string, error) {
 	mediaType, _, _ := mime.ParseMediaType(file.Object.MediaType)
 	mediaExtension := extensionForMediaType(mediaType)
 	if supportedDocumentExtension(extension) && len(extension) != len(name) {
-		if mediaExtension != "" && normalizedExtension(extension) != mediaExtension {
-			return "", errors.New("attachment name conflicts with saved media type")
+		if mediaExtension == htmlExtension && normalizedExtension(extension) != htmlExtension {
+			return "", errors.New("HTML response is not the named document")
 		}
 		return name, nil
 	}
 	if mediaExtension == htmlExtension {
 		return "", errors.New("HTML attachment requires an explicit file name")
 	}
-	if mediaExtension == "" && (file.Object.MediaType == "" || mediaType == binaryMediaType) {
-		mediaExtension = roseltorgDownloadExtension(file.File.URL)
+	if originalExtension := roseltorgDownloadExtension(file.File.URL); originalExtension != "" {
+		mediaExtension = originalExtension
 	}
 	if mediaExtension == "" {
 		return "", errors.New("unsupported attachment format")
@@ -205,13 +205,14 @@ func extensionForMediaType(mediaType string) string {
 func roseltorgDownloadExtension(rawURL string) string {
 	// The object was already saved. Use only the original name in the public download path as a type hint.
 	address, err := url.Parse(rawURL)
-	if err != nil || address.Scheme != secureScheme || address.Host != "com.roseltorg.ru" || address.User != nil {
+	if err != nil {
 		return ""
 	}
-	if !strings.HasPrefix(address.Path, "/file/get/t/") || path.Base(path.Dir(address.Path)) != "name" {
+	_, originalName, ok := roseltorg.DownloadPath(address)
+	if !ok {
 		return ""
 	}
-	extension := normalizedExtension(strings.ToLower(path.Ext(address.Path)))
+	extension := normalizedExtension(strings.ToLower(path.Ext(originalName)))
 	if extension != htmlExtension && supportedDocumentExtension(extension) {
 		return extension
 	}

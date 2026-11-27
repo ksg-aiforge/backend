@@ -17,13 +17,12 @@ SET retry_at = NULL, lease_token = NULL, lease_until = NULL, attempts = 0,
     last_error = 'attachment_invalid_content';
 
 -- The file bytes are unchanged, so invalidate only verdicts that can read a newly recoverable type.
-UPDATE procurement_qualification q
-SET input_version = 'recover-attachment-format-v1', retry_at = now(), attempts = 0,
-    lease_token = NULL, lease_until = NULL
-FROM procurement p
+WITH affected AS (
+SELECT q.source, q.external_id
+FROM procurement_qualification q
+JOIN procurement p ON (p.source, p.external_id) = (q.source, q.external_id)
 JOIN procurement_card_version c ON (c.source, c.external_id, c.hash) = (p.source, p.external_id, p.card_hash)
-WHERE (p.source, p.external_id) = (q.source, q.external_id)
-  AND q.source = 'roseltorg'
+WHERE q.source = 'roseltorg'
   AND q.input_version <> 'recover-attachment-format-v1'
   AND p.status = 'open'
   AND (c.card->>'deadline' IS NULL OR (c.card->>'deadline')::TIMESTAMPTZ > now())
@@ -55,9 +54,17 @@ WHERE (p.source, p.external_id) = (q.source, q.external_id)
             OR (
                 lower(btrim(split_part(v.object->>'mediaType', ';', 1))) IN ('', 'application/octet-stream')
                 AND lower(split_part(split_part(f.file->>'url', '?', 1), '#', 1))
-                    ~ '^https://com\.roseltorg\.ru/file/get/t/.+/name/[^/]+\.(doc|docx|pdf|xls|xlsx|txt|rtf|odt|csv|xml|png|jpe?g|tiff)$'
+                    ~ '^https://com\.roseltorg\.ru/file/get/t/[^/]+/id/[^/]+/name/[^/]+\.(doc|docx|pdf|xls|xlsx|txt|rtf|odt|csv|xml|png|jpe?g|tiff)$'
             )
         )
-  );
+  )
+ORDER BY q.external_id
+LIMIT 200
+)
+UPDATE procurement_qualification q
+SET input_version = 'recover-attachment-format-v1', retry_at = now(), attempts = 0,
+    lease_token = NULL, lease_until = NULL
+FROM affected
+WHERE (q.source, q.external_id) = (affected.source, affected.external_id);
 
 COMMIT;

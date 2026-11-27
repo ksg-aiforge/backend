@@ -480,15 +480,23 @@ func publicFileID(node *html.Node, file, card *url.URL) (string, bool) {
 	if file.Scheme == card.Scheme && file.Host == card.Host && strings.Contains(file.Path, "/procedure/") {
 		return path.Base(file.Path), true
 	}
-	if file.Scheme != "https" || file.Host != "com.roseltorg.ru" || !source.HasClass(node, "lot-docs__file") {
+	if !source.HasClass(node, "lot-docs__file") {
 		return "", false
+	}
+	id, _, ok := DownloadPath(file)
+	return id, ok
+}
+
+// DownloadPath returns the file ID and original name from the public download route.
+func DownloadPath(file *url.URL) (string, string, bool) {
+	if file.User != nil || file.Scheme != "https" || file.Host != "com.roseltorg.ru" {
+		return "", "", false
 	}
 	parts := strings.Split(strings.Trim(file.Path, "/"), "/")
 	if len(parts) != 8 || parts[0] != "file" || parts[1] != "get" || parts[2] != "t" || parts[3] == "" ||
 		parts[4] != "id" || parts[5] == "" || parts[6] != "name" || parts[7] == "" {
 
-		return "", false
+		return "", "", false
 	}
-
-	return parts[5], true
+	return parts[5], parts[7], true
 }
