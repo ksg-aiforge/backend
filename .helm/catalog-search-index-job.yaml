@@ -22,7 +22,26 @@ spec:
     spec:
       restartPolicy: Never
       terminationGracePeriodSeconds: 90
+      serviceAccountName: ai-forge-index-preflight
       automountServiceAccountToken: false
+      initContainers:
+        - name: preflight
+          image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
+          command: [bash, -c]
+          args: ${CATALOG_PREFLIGHT_ARGS}
+          env:
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: DOCKER_TAG
+              value: "${DOCKER_TAG}"
+            - name: PLATFORM_CONFIG_NAME
+              value: ${PLATFORM_CONFIG_NAME}
+          volumeMounts:
+            - name: cluster-read
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
       imagePullSecrets:
         - name: craas-auth
       securityContext:
@@ -49,6 +68,22 @@ spec:
               mountPath: /var/run/ai-forge/cockroach
               readOnly: true
       volumes:
+        - name: cluster-read
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
         - name: search-keys
           secret:
             secretName: ai-forge-matching-indexer
