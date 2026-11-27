@@ -112,7 +112,10 @@ func (s *Storage) SaveProcurementListPage(
 	})
 }
 
-func (s *Storage) FinishProcurementPoll(ctx context.Context, poll entities.ProcurementPoll, complete bool) error {
+func (s *Storage) FinishProcurementPoll(
+	ctx context.Context, poll entities.ProcurementPoll, outcome entities.ProcurementPollResult,
+) error {
+
 	result, err := s.connection(ctx).ExecContext(ctx, `
 		UPDATE procurement_source_state SET
 			first_completed = first_completed OR $3,
@@ -122,9 +125,10 @@ func (s *Storage) FinishProcurementPoll(ctx context.Context, poll entities.Procu
 			next_cursor = CASE WHEN $3 THEN NULL ELSE next_cursor END,
 			last_reconciled_at = CASE WHEN $3 AND poll_mode = 'reconcile'
 				THEN now() ELSE last_reconciled_at END,
+			last_poll_error = CASE WHEN $5 THEN last_poll_error ELSE $4 END,
 			lease_token = NULL, lease_until = NULL
 		WHERE source = $1 AND lease_token = $2 AND lease_until > now()
-	`, poll.Source, poll.Token, complete)
+	`, poll.Source, poll.Token, outcome.Complete, outcome.ErrorCode, outcome.Interrupted)
 
 	return requireLease(result, err, "completing source poll")
 }

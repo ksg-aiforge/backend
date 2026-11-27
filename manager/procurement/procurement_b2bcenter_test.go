@@ -54,12 +54,14 @@ func TestB2BCenterReturnsToNewestAfterAFailedSearch(t *testing.T) {
 			var rateLimit *source.HTTPError
 			require.ErrorAs(t, err, &rateLimit)
 			require.Equal(t, 2*time.Second, rateLimit.RetryAfter)
-			require.False(t, store.complete)
+			require.False(t, store.outcome.Complete)
+			require.Equal(t, "http_429", store.outcome.ErrorCode)
 
 			store.started.Cursor = strconv.Itoa(failedQuery)
 			_, err = manager.Poll(t.Context(), b2bcenter.ID, entities.ProcurementPollIncremental)
 			require.NoError(t, err)
-			require.True(t, store.complete)
+			require.True(t, store.outcome.Complete)
+			require.Empty(t, store.outcome.ErrorCode)
 			require.Len(t, store.records, 2)
 			require.Equal(t, "472", store.records[1].Key.ExternalID)
 		})

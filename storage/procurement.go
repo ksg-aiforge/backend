@@ -22,7 +22,7 @@ type Procurement interface {
 	BeginProcurementPoll(context.Context, string, entities.ProcurementPollMode) (entities.ProcurementPoll, error)
 	RenewProcurementPoll(context.Context, entities.ProcurementPoll) error
 	SaveProcurementListPage(context.Context, entities.ProcurementPoll, entities.ProcurementListObservation) error
-	FinishProcurementPoll(context.Context, entities.ProcurementPoll, bool) error
+	FinishProcurementPoll(context.Context, entities.ProcurementPoll, entities.ProcurementPollResult) error
 	EnqueueDueProcurementCards(context.Context, string, time.Time) error
 	ClaimProcurementWork(
 		ctx context.Context,

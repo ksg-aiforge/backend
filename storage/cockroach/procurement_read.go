@@ -1041,16 +1041,12 @@ func (s *Storage) ReadTenderSourceStates(ctx context.Context) ([]entities.Procur
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
 		WITH freshness AS (
 			SELECT source, max(last_seen) AS updated_at FROM procurement GROUP BY source
-		), failures AS (
-			SELECT source, max(last_error) AS error
-			FROM procurement_work WHERE last_error IS NOT NULL GROUP BY source
 		)
 		SELECT s.source,
 			coalesce(s.completed_through, f.updated_at, '1970-01-01T00:00:00Z'::TIMESTAMPTZ) AS updated_at,
-			coalesce(e.error, '') AS error
+			s.last_poll_error AS error
 		FROM procurement_source_state s
 		LEFT JOIN freshness f ON f.source = s.source
-		LEFT JOIN failures e ON e.source = s.source
 		ORDER BY s.source
 	`)
 	if err != nil {
