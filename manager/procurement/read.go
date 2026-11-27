@@ -381,9 +381,6 @@ func (m *TenderReadManager) Get(
 		if err != nil {
 			return TenderDetail{}, false, fmt.Errorf("assembling saved matching result: %w", err)
 		}
-		if matchingVATUnconfirmed(match) {
-			summary.Risks = append(summary.Risks, "НДС цены каталога не подтверждён")
-		}
 	}
 	summary.QuotePrep = match.State
 	items := tenderItems(fixtureUnit(procedure.Card, lot), lot, match)
@@ -400,21 +397,6 @@ func (m *TenderReadManager) Get(
 		DecisionHistory: []TenderDecision{},
 		Now:             now,
 	}, true, nil
-}
-
-func matchingVATUnconfirmed(result MatchingResult) bool {
-	for _, item := range result.Items {
-		quote := item.Match.Quote
-		if quote == nil {
-			continue
-		}
-		for _, component := range quote.Components {
-			if component.HasVAT == nil || !*component.HasVAT {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (q *TenderReadQuery) normalize() {
@@ -571,6 +553,9 @@ func makeTenderSummary(
 	}
 	item.ScoreExplanation = tenderScoreExplanation(item, now)
 	item.Risks = tenderRisks(item, now)
+	if procedure.Match[admission.LotID].CatalogVATUnconfirmed {
+		item.Risks = append(item.Risks, "НДС цены каталога не подтверждён")
+	}
 	return item, true
 }
 

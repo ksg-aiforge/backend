@@ -476,6 +476,9 @@ func tenderMatchProjection(
 			if component.Price == nil {
 				return projection, facts, fmt.Errorf("matched row %s has an unpriced component", row.Unit)
 			}
+			if component.HasVAT == nil || !*component.HasVAT {
+				projection.CatalogVATUnconfirmed = true
+			}
 			lines++
 		}
 		value, ok := new(big.Rat).SetString(result.Quote.Total)
