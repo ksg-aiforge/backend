@@ -178,6 +178,7 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 		AttachmentsComplete: true,
 	}
 	result.Record.Organizer.Name = annotatedText(root, "OrganizationName")
+	result.Record.InitialPrice, result.Record.Currency = initialPrice(root)
 	if items := parsePositions(root); len(items) > 0 {
 		result.Record.Lots = []entities.ProcurementLot{{ID: summary.Number, Subject: summary.Title, Items: items}}
 	}
@@ -231,6 +232,33 @@ func (c *Connector) summary(root *html.Node) entities.ProcurementSummary {
 	}
 
 	return summary
+}
+
+func initialPrice(root *html.Node) (*string, string) {
+	card := source.FirstClass(root, cardClass)
+	if card == nil {
+		return nil, ""
+	}
+	for cell := range source.Elements(card, "div") {
+		if source.Attr(cell, "itemprop") != "priceSpecification" ||
+			source.Text(source.FirstClass(cell, "card-item__properties-name")) != "Начальная цена" {
+
+			continue
+		}
+		var amount, currency string
+		for node := range source.Elements(cell, "meta") {
+			switch source.Attr(node, "itemprop") {
+			case "price":
+				amount = strings.TrimSpace(source.Attr(node, "content"))
+			case "priceCurrency":
+				currency = strings.TrimSpace(source.Attr(node, "content"))
+			}
+		}
+		if amount != "" {
+			return &amount, currency
+		}
+	}
+	return nil, ""
 }
 
 func originalStatus(root *html.Node) string {

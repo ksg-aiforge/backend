@@ -30,9 +30,10 @@ type procedureData struct {
 }
 
 type publicFile struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	ID     string `json:"id"`
+	FileID string `json:"fileId"`
+	Name   string `json:"name"`
+	URL    string `json:"url"`
 }
 
 type position struct {

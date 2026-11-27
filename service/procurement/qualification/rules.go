@@ -21,6 +21,21 @@ const (
 
 var money = regexp.MustCompile(`^[0-9]+(?:[.,][0-9]{1,2})?$`)
 
+const softwareProduct = `(?:kaspersky endpoint security|касперский endpoint security|ptaf(?: ngfw)?|` +
+	`astra linux|астра линукс|firewall checkpoint)`
+
+var softwareProductSubject = regexp.MustCompile(
+	`^(?:(?:(?:поставка|продление|закупка|приобретение) )?лицензи[яиюй] (?:на )?)?` +
+		softwareProduct + `(?:[[:space:][:punct:]]|$)`,
+)
+
+var softwareProductMention = regexp.MustCompile(`(?:^[[:space:]]*|[[:space:][:punct:]])` +
+	softwareProduct + `(?:[[:space:][:punct:]]|$)`)
+
+var softwareRightsSubject = regexp.MustCompile(
+	`^(?:услуга по )?предоставлени[ею] (?:неисключительных )?прав на по(?:[[:space:][:punct:]]|$)`,
+)
+
 func CheckCard(card entities.ProcurementCard, at time.Time) entities.QualificationFacts {
 	facts := entities.QualificationFacts{Status: card.Status}
 	if card.Deadline != nil && !card.Deadline.After(at) && card.Status == entities.ProcurementStatusOpen {
@@ -45,7 +60,7 @@ func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, b
 			switch {
 			case strings.HasPrefix(item.OKPD2, "58.29.") || softwareSubject(item.Name):
 				software = true
-			case outOfScopeCode(item.OKPD2):
+			case outOfScopeCode(item.OKPD2) || nonSoftwareSubject(item.Name):
 				other = true
 			default:
 				uncertain = true
@@ -59,12 +74,15 @@ func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, b
 	case software:
 		return check(entities.QualificationSoftware, entities.QualificationYes,
 			"Позиции закупки содержат лицензии или программное обеспечение.", "card.lots.items", ""), false
-	case other && !uncertain && !softwareSubject(card.Title):
+	case other && !uncertain && !hasSoftwareClues(card.Title):
 		return check(entities.QualificationSoftware, entities.QualificationNo,
 			"Позиции закупки относятся к товарам вне категории ПО.", "card.lots.items", ""), false
+	case !software && !uncertain && nonSoftwareSubject(card.Title):
+		return check(entities.QualificationSoftware, entities.QualificationNo,
+			"В названии указан предмет закупки вне категории ПО.", cardTitleSource, card.Title), false
 	case !other && !uncertain && softwareSubject(card.Title):
 		return check(entities.QualificationSoftware, entities.QualificationYes,
-			"В названии прямо указана закупка ПО или права его использования.", "card.title", card.Title), false
+			"В названии прямо указана закупка ПО или права его использования.", cardTitleSource, card.Title), false
 	default:
 		return check(entities.QualificationSoftware, entities.QualificationUnknown,
 			"Предмет закупки ПО требует подтверждения по позициям или документам.", "", ""), false
@@ -73,11 +91,42 @@ func subjectCheck(card entities.ProcurementCard) (entities.QualificationCheck, b
 
 func softwareSubject(value string) bool {
 	text := strings.ReplaceAll(normalized(value), " (лицензий)", "")
-	return strings.HasPrefix(text, "поставка программного обеспечения") ||
+	if subject, _ := labeledSubject(text); subject != "" {
+		text = subject
+	}
+	return softwareProductSubject.MatchString(text) || softwareRightsSubject.MatchString(text) ||
+		strings.HasPrefix(text, "поставка программного обеспечения") ||
 		strings.HasPrefix(text, "закупка лицензий") ||
 		strings.Contains(text, "прав на использование программного обеспечения") ||
 		strings.Contains(text, "право использования программного обеспечения") ||
 		strings.Contains(text, "предоставление неисключительных прав на использование программы для эвм")
+}
+
+func nonSoftwareSubject(value string) bool {
+	text := normalized(value)
+	if hasSoftwareClues(text) {
+		return false
+	}
+	return strings.HasPrefix(text, "замена линолеума") ||
+		strings.HasPrefix(text, "продажа аккумуляторн") ||
+		strings.HasPrefix(text, "методическая литература")
+}
+
+func hasSoftwareClues(value string) bool {
+	text := normalized(value)
+	return strings.Contains(text, "программ") || strings.Contains(text, "лицензи") ||
+		softwareRightsSubject.MatchString(text) || softwareProductMention.MatchString(text)
+}
+
+func labeledSubject(line string) (string, string) {
+	label, subject, _ := strings.Cut(line, ":")
+	label = strings.TrimSpace(label)
+	switch label {
+	case "предмет закупки", "наименование закупки", "наименование":
+		return strings.TrimSpace(subject), label
+	default:
+		return "", ""
+	}
 }
 
 func outOfScopeCode(code string) bool {

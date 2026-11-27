@@ -87,3 +87,87 @@ func TestApplyFindingsRequiresConsistentEvidenceForUnpublishedNMC(t *testing.T) 
 	require.Equal(t, entities.QualificationUnknown, result.Conditions[nmcIndex].Verdict)
 	require.Contains(t, result.Conditions[nmcIndex].Note, "расходятся")
 }
+
+func TestSoftwareTitleRecognizesProductAndUnrelatedPurchase(t *testing.T) {
+	for _, sample := range []struct {
+		title string
+		want  entities.QualificationVerdict
+	}{
+		{"Лицензии PTAF NGFW", entities.QualificationYes},
+		{"Kaspersky Endpoint Security для бизнеса", entities.QualificationYes},
+		{"Лицензия Kaspersky Endpoint Security", entities.QualificationYes},
+		{"Приобретение лицензий Kaspersky Endpoint Security", entities.QualificationYes},
+		{"Лицензия Касперский Endpoint Security", entities.QualificationYes},
+		{"Услуга по предоставлению прав на ПО Астра Линукс", entities.QualificationYes},
+		{"Услуга по предоставлению прав на ПО: Лицензии Astra Linux Special Edition", entities.QualificationYes},
+		{"замена линолеума", entities.QualificationNo},
+		{"Продажа Аккумуляторная батареи – Б/У (307 шт.)", entities.QualificationNo},
+		{"Методическая литература", entities.QualificationNo},
+		{"Серверы с лицензиями Kaspersky Endpoint Security", entities.QualificationUnknown},
+		{"Техническая поддержка Kaspersky Endpoint Security", entities.QualificationUnknown},
+	} {
+		t.Run(sample.title, func(t *testing.T) {
+			card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{Title: sample.title}}
+			require.Equal(t, sample.want, CheckCard(card, time.Time{}).Conditions[softwareIndex].Verdict)
+		})
+	}
+}
+
+func TestSoftwareFindingRequiresEvidenceForAnUnrelatedSubject(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, text, quote, other string
+		want                             entities.QualificationVerdict
+	}{
+		{
+			name: "complete unrelated title", source: cardTitleSource,
+			text: "Поставка офисной мебели", quote: "Поставка офисной мебели", want: entities.QualificationNo,
+		},
+		{
+			name: "complete subject line in document", source: "notice",
+			text:  "Информация для поставщиков\nПредмет закупки: Поставка офисной мебели",
+			quote: "Предмет закупки: Поставка офисной мебели", want: entities.QualificationNo,
+		},
+		{
+			name: "unrelated words outside subject", source: "notice",
+			text: "Сотрудникам доступна методическая литература", quote: "методическая литература",
+			want: entities.QualificationUnknown,
+		},
+		{
+			name: "generic document field", source: "notice",
+			text: "Наименование: Методическая литература", quote: "Наименование: Методическая литература",
+			want: entities.QualificationUnknown,
+		},
+		{
+			name: "incomplete quotation", source: cardTitleSource,
+			text: "Поставка офисной мебели и компьютеров", quote: "Поставка офисной мебели",
+			want: entities.QualificationUnknown,
+		},
+		{
+			name: "conflicting ordinary software phrase", source: cardTitleSource,
+			text: "Поставка офисной мебели", quote: "Поставка офисной мебели",
+			other: "Наименование: Приобретение лицензий Kaspersky Endpoint Security",
+			want:  entities.QualificationUnknown,
+		},
+		{
+			name: "conflicting software clue in same title", source: cardTitleSource,
+			text: "Поставка офисной мебели и лицензии на Power BI", quote: "Поставка офисной мебели и лицензии на Power BI",
+			want: entities.QualificationUnknown,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			finding := ModelFinding{
+				Code: entities.QualificationSoftware, Verdict: entities.QualificationNo,
+				Evidence: []ModelCitation{{ID: "e1", Quote: tc.quote}},
+			}
+			evidence := EvidenceSet{
+				Complete: true, Fragments: []EvidenceFragment{{ID: "e1", Source: tc.source, Text: tc.text}},
+			}
+			if tc.other != "" {
+				evidence.Fragments = append(evidence.Fragments, EvidenceFragment{ID: "e2", Text: tc.other})
+			}
+			facts := CheckCard(entities.ProcurementCard{}, time.Time{})
+			result := ApplyFindings(facts, evidence, []ModelFinding{finding})
+			require.Equal(t, tc.want, result.Conditions[softwareIndex].Verdict)
+		})
+	}
+}

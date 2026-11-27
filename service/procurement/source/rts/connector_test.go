@@ -56,9 +56,15 @@ func TestRTSOriginalIdentity(t *testing.T) {
 
 func TestCardRecognizesOpenForSubmissions(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`<div class="card-item">
+		_, _ = w.Write([]byte(`<meta itemprop="price" content="999.00"><div class="card-item">
 			<a href="https://market-lk.rts-tender.ru/Handler.ashx?Id=10913584">Original</a>
 			<div data-annotation="PurchaseName">Test procurement</div>
+			<div class="card-item__properties-cell" itemprop="priceSpecification">
+				<meta itemprop="price" content="1400000.00">
+				<meta itemprop="priceCurrency" content="RUB">
+				<div class="card-item__properties-name">Начальная цена</div>
+				<div class="card-item__properties-desc">1 400 000,00 ₽</div>
+			</div>
 			<div class="card-item__properties-cell">
 				<div class="card-item__properties-name">Статус</div>
 				<div class="card-item__properties-desc">Прием заявок</div>
@@ -75,6 +81,9 @@ func TestCardRecognizesOpenForSubmissions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, entities.ProcurementStatusOpen, card.Record.Status)
 	require.Equal(t, "Прием заявок", card.Record.OriginalStatus)
+	require.NotNil(t, card.Record.InitialPrice)
+	require.Equal(t, "1400000.00", *card.Record.InitialPrice)
+	require.Equal(t, "RUB", card.Record.Currency)
 }
 
 func TestTruncatedListCannotCompletePoll(t *testing.T) {

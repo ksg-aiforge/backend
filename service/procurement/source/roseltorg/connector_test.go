@@ -54,7 +54,17 @@ func TestCardRecognizesOpenForSubmissions(t *testing.T) {
 			<div class="lot-statuses"><div class="lot-status lot-status--acceptance">
 				Прием заявок 6 дн.</div></div>
 			<div class="lot-start-registration lot-card-info">
-				<div class="lot-card-info__value">до 02.12.26 16:00 (МСК)</div></div>`))
+				<div class="lot-card-info__value">до 02.12.26 16:00 (МСК)</div></div>
+			<div class="lot-units__list"><div class="lot-unit__no-price">НМЦ не указано</div></div>
+			<div class="lot-item__sum lot-price no-price"><span>НМЦ</span> не указано</div>
+			<div class="lot-type-name lot-card-info">
+				<div class="lot-card-info__title">Способ проведения</div>
+				<div class="lot-card-info__value">Процедура по закупке с выбором победителя</div>
+			</div>
+			<div class="lot-item__request lot-card-info">
+				<p class="lot-card-info__title">Обеспечение заявки</p>
+				<span class="lot-item__summ">Не предусмотрено</span>
+			</div>`))
 	}))
 	t.Cleanup(server.Close)
 	endpoint, err := url.Parse(server.URL)
@@ -69,6 +79,9 @@ func TestCardRecognizesOpenForSubmissions(t *testing.T) {
 	require.Equal(t, "Прием заявок", card.Record.OriginalStatus)
 	require.NotNil(t, card.Record.Deadline)
 	require.Equal(t, time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC), *card.Record.Deadline)
+	require.Equal(t, "не указано", card.Record.Properties["НМЦ"])
+	require.Equal(t, "Процедура по закупке с выбором победителя", card.Record.Properties["Способ проведения"])
+	require.Equal(t, "Не предусмотрено", card.Record.Properties["Обеспечение заявки"])
 }
 
 func TestFilteredListReadsPublicationDateFromLot(t *testing.T) {

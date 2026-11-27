@@ -330,8 +330,41 @@ func parseLot(root *html.Node, query source.CardQuery) (entities.ProcurementCard
 		label := source.Text(node)
 		record.Properties[label] = strings.TrimSpace(strings.TrimPrefix(source.Text(node.Parent), label))
 	}
+	readLotTerms(root, record.Properties)
 
 	return record, nil
+}
+
+func readLotTerms(root *html.Node, properties map[string]string) {
+	for _, term := range []struct{ section, valueClass string }{
+		{"lot-type-name", "lot-card-info__value"},
+		{"lot-item__request", "lot-item__summ"},
+	} {
+		node := source.FirstClass(root, term.section)
+		if node == nil {
+			continue
+		}
+		label := source.Text(source.FirstClass(node, "lot-card-info__title"))
+		value := source.Text(source.FirstClass(node, term.valueClass))
+		if label != "" && value != "" {
+			properties[label] = value
+		}
+	}
+	for node := range source.Elements(root, "div") {
+		if !source.HasClass(node, "lot-item__sum") || !source.HasClass(node, "no-price") {
+			continue
+		}
+		notice := strings.ToLower(source.Text(node))
+		if !strings.Contains(notice, "нмц") {
+			continue
+		}
+		for _, value := range []string{"не указано", "не указана", "не установлена"} {
+			if strings.HasSuffix(notice, value) {
+				properties["НМЦ"] = value
+				return
+			}
+		}
+	}
 }
 
 func lotDeadline(root *html.Node) *time.Time {

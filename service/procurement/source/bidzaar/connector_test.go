@@ -34,8 +34,12 @@ func TestBidzaarProcedureIdentity(t *testing.T) {
 			"totalCount":1}`))
 	})
 	handler.HandleFunc("GET /app/process/light/"+id, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`<script type="application/json" id="bidzaar-state">{
-			"one":{"b":{"id":"` + id + `","generalInformation":{"number":"401-604","name":"Software"}}},
+		_, _ = w.Write([]byte(`<a href="/app/files/download/0189e184-a551-7078-a74a-97d83bcfb7ac">Specification</a>
+		<script type="application/json" id="bidzaar-state">{
+			"one":{"b":{"id":"` + id + `","generalInformation":{"number":"401-604","name":"Software","files":[
+				{"id":"attachment-1","fileId":"0189e184-a551-7078-a74a-97d83bcfb7ac","name":"Specification.pdf"},
+				{"id":"attachment-2","fileId":"0189e184-a551-7078-a74a-97d83bcfb7ad","name":"Restricted.pdf"}
+			]}}},
 			"two":{"b":[{"id":"item","name":"Kaspersky","count":1.250,"unit":"pcs","files":[]}]}
 		}</script>`))
 	})
@@ -57,6 +61,13 @@ func TestBidzaarProcedureIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Kaspersky", card.Record.Lots[0].Items[0].Name)
 	require.Equal(t, "1.250", *card.Record.Lots[0].Items[0].Quantity)
+	require.Equal(t, []entities.ProcurementFile{
+		{
+			ID: "attachment-1", Name: "Specification.pdf",
+			URL: server.URL + "/app/files/download/0189e184-a551-7078-a74a-97d83bcfb7ac",
+		},
+		{ID: "attachment-2", Name: "Restricted.pdf"},
+	}, card.Record.Files)
 }
 
 func TestBidzaarClosedForSubmissions(t *testing.T) {

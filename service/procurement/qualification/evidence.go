@@ -13,6 +13,7 @@ import (
 
 const evidenceMaxBytes = 32000
 const fragmentMaxBytes = 2400
+const cardTitleSource = "card.title"
 
 type DocumentText struct {
 	File    entities.QualificationDocument
@@ -43,7 +44,7 @@ type EvidenceSet struct {
 
 func BuildEvidence(input entities.QualificationInput, texts []DocumentText) EvidenceSet {
 	builder := evidenceBuilder{result: EvidenceSet{Complete: input.CardVersion != ""}, budget: evidenceMaxBytes}
-	builder.add("card.title", input.CardVersion, "", input.Card.Title)
+	builder.add(cardTitleSource, input.CardVersion, "", input.Card.Title)
 	builder.add("card.kind", input.CardVersion, "", input.Card.Kind)
 	names := make([]string, 0, len(input.Card.Properties))
 	for key := range input.Card.Properties {

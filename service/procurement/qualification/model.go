@@ -69,7 +69,7 @@ func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, inde
 	if finding.Verdict != entities.QualificationYes && finding.Verdict != entities.QualificationNo {
 		return
 	}
-	if finding.Verdict == entities.QualificationYes && !evidence.Complete {
+	if !evidence.Complete && (finding.Verdict == entities.QualificationYes || index == softwareIndex) {
 		return
 	}
 	check := &facts.Conditions[index]
@@ -101,6 +101,7 @@ func markUnverifiedFinding(check *entities.QualificationCheck) {
 
 func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
 	var result []entities.QualificationEvidence
+	subjectRequired := finding.Code == entities.QualificationSoftware && finding.Verdict == entities.QualificationNo
 	for _, citation := range finding.Evidence {
 		quote := strings.Join(strings.Fields(citation.Quote), " ")
 		if len(quote) < 12 || len(quote) > 700 {
@@ -112,7 +113,9 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 				continue
 			}
 			position := strings.Index(strings.Join(strings.Fields(fragment.Text), " "), quote)
-			if position < 0 || quoteNegated(fragment.Text, quote) {
+			if position < 0 || quoteNegated(fragment.Text, quote) ||
+				(subjectRequired && !isSubjectCitation(fragment, quote)) {
+
 				continue
 			}
 			result = append(result, entities.QualificationEvidence{
@@ -127,6 +130,20 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 		}
 	}
 	return result
+}
+
+func isSubjectCitation(fragment EvidenceFragment, quote string) bool {
+	if fragment.Source == cardTitleSource {
+		return !fragment.startsMidLine && !fragment.endsMidLine &&
+			strings.Join(strings.Fields(fragment.Text), " ") == quote
+	}
+	for _, line := range fragment.intactLines() {
+		subject, label := labeledSubject(normalized(line))
+		if subject != "" && label != "наименование" && strings.Join(strings.Fields(line), " ") == quote {
+			return true
+		}
+	}
+	return false
 }
 
 func applicableFragment(fragment EvidenceFragment, lotID string) bool {
@@ -164,6 +181,10 @@ func contradictingEvidence(index int, finding ModelFinding, set EvidenceSet) boo
 		}
 		proof := []entities.QualificationEvidence{{Quote: fragment.Text}}
 		switch index {
+		case softwareIndex:
+			if finding.Verdict == entities.QualificationNo && hasSoftwareClues(fragment.Text) {
+				return true
+			}
 		case submissionIndex:
 			if finding.Verdict == entities.QualificationYes && submissionNote(entities.QualificationNo, proof) != "" {
 				return true
@@ -187,6 +208,9 @@ func findingNote(index int, f ModelFinding, proofs []entities.QualificationEvide
 	case softwareIndex:
 		if f.Verdict == entities.QualificationYes && anyProof(proofs, softwareSubject) {
 			return "В источнике прямо указана закупка ПО или лицензии."
+		}
+		if f.Verdict == entities.QualificationNo {
+			return "В источнике указан предмет закупки вне категории ПО."
 		}
 	case submissionIndex:
 		if f.Stage == submissionStage {

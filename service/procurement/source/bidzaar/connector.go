@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
+
+	"golang.org/x/net/html"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
@@ -100,7 +103,7 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 		if source.Attr(script, "id") != "bidzaar-state" {
 			continue
 		}
-		result.Record, err = c.decodeState([]byte(source.NodeText(script)), query.Key.ExternalID)
+		result.Record, err = c.decodeState([]byte(source.NodeText(script)), query.Key.ExternalID, c.downloadLinks(root))
 		return result, err
 	}
 
@@ -133,7 +136,10 @@ func (c *Connector) summary(item listItem) entities.ProcurementSummary {
 	}
 }
 
-func (c *Connector) decodeState(data []byte, id string) (entities.ProcurementCard, error) {
+func (c *Connector) decodeState(
+	data []byte, id string, downloads map[string]string,
+) (entities.ProcurementCard, error) {
+
 	var state map[string]json.RawMessage
 	if err := json.Unmarshal(data, &state); err != nil {
 		return entities.ProcurementCard{}, fmt.Errorf("decoding Bidzaar page state: %w", err)
@@ -165,10 +171,13 @@ func (c *Connector) decodeState(data []byte, id string) (entities.ProcurementCar
 	if matched.ID == "" {
 		return entities.ProcurementCard{}, errors.New("bidzaar did not return the requested procedure")
 	}
-	return c.record(matched, positions), nil
+	return c.record(matched, positions, downloads), nil
 }
 
-func (c *Connector) record(data procedureData, positions []position) entities.ProcurementCard {
+func (c *Connector) record(
+	data procedureData, positions []position, downloads map[string]string,
+) entities.ProcurementCard {
+
 	general := data.General
 	card := entities.ProcurementCard{
 		ProcurementSummary: c.summary(listItem{
@@ -183,7 +192,7 @@ func (c *Connector) record(data procedureData, positions []position) entities.Pr
 	if general.Archived {
 		card.Status = entities.ProcurementStatusClosed
 	}
-	card.Files = c.appendFiles(card.Files, general.Files)
+	card.Files = c.appendFiles(card.Files, general.Files, downloads)
 
 	var items []entities.ProcurementItem
 	for _, line := range positions {
@@ -193,7 +202,7 @@ func (c *Connector) record(data procedureData, positions []position) entities.Pr
 			item.Quantity = &count
 		}
 		items = append(items, item)
-		card.Files = c.appendFiles(card.Files, line.Files)
+		card.Files = c.appendFiles(card.Files, line.Files, downloads)
 	}
 	if len(items) > 0 {
 		card.Lots = []entities.ProcurementLot{{ID: data.ID, Subject: card.Title, Items: items}}
@@ -202,13 +211,41 @@ func (c *Connector) record(data procedureData, positions []position) entities.Pr
 	return card
 }
 
-func (c *Connector) appendFiles(files []entities.ProcurementFile, inputs []publicFile) []entities.ProcurementFile {
-	for _, input := range inputs {
-		address, err := c.endpoint.Parse(input.URL)
-		if err == nil && input.URL != "" {
-			files = append(files, entities.ProcurementFile{ID: input.ID, Name: input.Name, URL: address.String()})
+func (c *Connector) downloadLinks(root *html.Node) map[string]string {
+	downloads := make(map[string]string)
+	for link := range source.Elements(root, "a") {
+		ref := source.Attr(link, "href")
+		address, err := c.endpoint.Parse(ref)
+		if err != nil || address.Scheme != c.endpoint.Scheme || address.Host != c.endpoint.Host || address.User != nil {
+			continue
+		}
+		id, found := strings.CutPrefix(address.Path, "/app/files/download/")
+		if found && id != "" && !strings.Contains(id, "/") {
+			downloads[id] = address.String()
 		}
 	}
+	return downloads
+}
 
+func (c *Connector) appendFiles(
+	files []entities.ProcurementFile, inputs []publicFile, downloads map[string]string,
+) []entities.ProcurementFile {
+
+	for _, input := range inputs {
+		address := downloads[input.FileID]
+		if address == "" && input.URL != "" {
+			if parsed, err := c.endpoint.Parse(input.URL); err == nil {
+				address = parsed.String()
+			}
+		}
+		id := input.ID
+		if id == "" {
+			id = input.FileID
+		}
+		if id != "" || address != "" {
+			// Keep listed files with restricted access visible to qualification.
+			files = append(files, entities.ProcurementFile{ID: id, Name: input.Name, URL: address})
+		}
+	}
 	return files
 }
