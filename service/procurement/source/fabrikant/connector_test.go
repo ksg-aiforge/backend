@@ -1,10 +1,12 @@
 package fabrikant
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -209,4 +211,154 @@ func TestCardKeepsTimeTagDeadlineWithoutFields(t *testing.T) {
 	require.Equal(t, "Test", record.Title)
 	require.NotNil(t, record.Deadline)
 	require.Empty(t, record.Properties)
+}
+
+// fakeRegistry serves registry pages. totals maps a window ("from..to") to its row count; a window is a
+// single day for day slicing or the whole poll range.
+type fakeRegistry struct {
+	totals   map[string]int
+	requests []string
+}
+
+func (f *fakeRegistry) handler(t *testing.T) http.HandlerFunc {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
+		values := r.URL.Query()
+		window := values.Get("publication_datetime-from") + ".." + values.Get("publication_datetime-to")
+		page, _ := strconv.Atoi(values.Get("page"))
+		dir := values.Get("dir")
+		f.requests = append(f.requests, fmt.Sprintf("%s %s %d", window, dir, page))
+
+		total := f.totals[window]
+		rows := min(max(total-(page-1)*10, 0), 10)
+		if page > 100 {
+			rows = 0
+		}
+		var body strings.Builder
+		fmt.Fprintf(&body, `<div class="mte-grid"><table>`)
+		if total == 0 {
+			body.WriteString(`<tr><td class="mte-grid-notfound">Данных не найдено</td></tr>`)
+		}
+		for i := range rows {
+			fmt.Fprintf(&body, `<tr><td><a href="/44/procedure/zmo/%s-%s-%d-%d">Row</a></td></tr>`,
+				strings.ReplaceAll(window, "..", "-"), dir, page, i)
+		}
+		fmt.Fprintf(&body, `</table><span class="input-group-addon">Всего: %d</span>`, total)
+		if total > 0 {
+			fmt.Fprintf(&body,
+				`<div class="mte-grid-paginator"><ul class="pagination"><li class="active"><span>%d</span></li>`, page)
+			if page >= min((total+9)/10, 100) {
+				body.WriteString(`<li class="disabled"><span>→</span></li>`)
+			} else {
+				fmt.Fprintf(&body, `<li><a href="?page=%d">→</a></li>`, page+1)
+			}
+			body.WriteString(`</ul></div>`)
+		}
+		body.WriteString(`</div>`)
+		_, _ = w.Write([]byte(body.String()))
+	}
+}
+
+func readAll(t *testing.T, connector *Connector, query source.ListQuery) int {
+	t.Helper()
+	pages := 0
+	for range 400 {
+		page, err := connector.List(t.Context(), query)
+		require.NoError(t, err)
+		pages++
+		if page.End {
+			return pages
+		}
+		require.NotEmpty(t, page.NextCursor)
+		require.NotEqual(t, query.Cursor, page.NextCursor)
+		query.Cursor = page.NextCursor
+	}
+	require.Fail(t, "cursor never ended")
+
+	return pages
+}
+
+func newRegistry(t *testing.T, totals map[string]int) (*Connector, *fakeRegistry) {
+	t.Helper()
+	registry := &fakeRegistry{totals: totals}
+	server := httptest.NewServer(registry.handler(t))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	return New(server.Client(), endpoint), registry
+}
+
+func TestWindowAboveRegistryLimitIsReadByDays(t *testing.T) {
+	connector, registry := newRegistry(t, map[string]int{
+		"25.11.2026..27.11.2026": 1300,
+		"27.11.2026..27.11.2026": 1170,
+		"26.11.2026..26.11.2026": 5,
+		"25.11.2026..25.11.2026": 0,
+	})
+	readAll(t, connector, source.ListQuery{
+		Mode:           entities.ProcurementPollBootstrap,
+		PublishedSince: time.Date(2026, 11, 25, 5, 0, 0, 0, time.UTC),
+		To:             time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC),
+	})
+
+	var want []string
+	want = append(want, "25.11.2026..27.11.2026 desc 1")
+	for page := 1; page <= 100; page++ {
+		want = append(want, fmt.Sprintf("27.11.2026..27.11.2026 desc %d", page))
+	}
+	// 170 rows beyond the first 1000 are 17 ascending pages plus the margin.
+	for page := 1; page <= 19; page++ {
+		want = append(want, fmt.Sprintf("27.11.2026..27.11.2026 asc %d", page))
+	}
+	want = append(want, "26.11.2026..26.11.2026 desc 1", "25.11.2026..25.11.2026 desc 1")
+	require.Equal(t, want, registry.requests)
+}
+
+func TestSmallWindowStaysOneRequestPerPage(t *testing.T) {
+	connector, registry := newRegistry(t, map[string]int{"25.11.2026..27.11.2026": 25})
+	pages := readAll(t, connector, source.ListQuery{
+		Mode: entities.ProcurementPollIncremental,
+		From: time.Date(2026, 11, 25, 5, 0, 0, 0, time.UTC),
+		To:   time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC),
+	})
+	require.Equal(t, 3, pages)
+	require.Equal(t, []string{
+		"25.11.2026..27.11.2026 desc 1", "25.11.2026..27.11.2026 desc 2", "25.11.2026..27.11.2026 desc 3",
+	}, registry.requests)
+}
+
+func TestSingleBigDayEndsAfterItsTail(t *testing.T) {
+	connector, registry := newRegistry(t, map[string]int{
+		"27.11.2026..27.11.2026": 1005,
+	})
+	registry.totals["27.11.2026..27.11.2026"] = 1005
+	readAll(t, connector, source.ListQuery{
+		Mode: entities.ProcurementPollIncremental,
+		From: time.Date(2026, 11, 27, 5, 0, 0, 0, time.UTC),
+		To:   time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC),
+	})
+	require.Equal(t, "27.11.2026..27.11.2026 desc 1", registry.requests[0])
+	require.Equal(t, "27.11.2026..27.11.2026 asc 3", registry.requests[len(registry.requests)-1])
+}
+
+func TestUnboundedWindowIsNotSliced(t *testing.T) {
+	connector, registry := newRegistry(t, map[string]int{"..": 1500})
+	page, err := connector.List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	require.Equal(t, "2", page.NextCursor)
+	require.Len(t, registry.requests, 1)
+}
+
+func TestInvalidCursorIsRejected(t *testing.T) {
+	connector, registry := newRegistry(t, nil)
+	invalid := []string{
+		"x", "0", "2026-11-27|up|1", "2026-13-40|desc|1", "2026-11-27|desc|0",
+		"2026-11-27|desc|101", "2026-11-27|desc", "2026-11-27|desc|1|2",
+	}
+	for _, cursor := range invalid {
+		_, err := connector.List(t.Context(), source.ListQuery{Cursor: cursor})
+		require.Error(t, err, cursor)
+	}
+	require.Empty(t, registry.requests)
 }

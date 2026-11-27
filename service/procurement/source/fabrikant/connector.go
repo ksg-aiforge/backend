@@ -38,12 +38,68 @@ func (c *Connector) Capabilities() source.Capabilities {
 	return source.Capabilities{PublishedNewestFirst: true}
 }
 
+const (
+	registryPageSize = 10
+	registryMaxPages = 100
+	registryMaxRows  = registryPageSize * registryMaxPages
+	// the registry total can grow while a day is being read, so the ascending tail is read with some margin.
+	ascendingMargin = 2
+	dayLayout       = "2006-01-02"
+	dirDesc         = "desc"
+	dirAsc          = "asc"
+)
+
+var (
+	registryTotal = regexp.MustCompile(`Всего:\s*([\d\s]+)`)
+)
+
+// cursor is either a plain page number of the whole window (day is empty) or a position inside a one-day window.
+type cursor struct {
+	day  string
+	dir  string
+	page int
+}
+
+func moscow() *time.Location {
+	return time.FixedZone("MSK", 3*60*60)
+}
+
+func parseCursor(raw string) (cursor, error) {
+	parts := strings.Split(raw, "|")
+	if len(parts) == 1 {
+		page, err := source.PageNumber(raw)
+		return cursor{page: page, dir: dirDesc}, err
+	}
+	page, err := strconv.Atoi(parts[len(parts)-1])
+	_, dayErr := time.ParseInLocation(dayLayout, parts[0], moscow())
+	if len(parts) != 3 || err != nil || dayErr != nil || page < 1 || page > registryMaxPages ||
+		(parts[1] != dirDesc && parts[1] != dirAsc) {
+
+		return cursor{}, errors.New("invalid fabrikant cursor")
+	}
+
+	return cursor{day: parts[0], dir: parts[1], page: page}, nil
+}
+
+func (k cursor) String() string {
+	if k.day == "" {
+		return strconv.Itoa(k.page)
+	}
+
+	return fmt.Sprintf("%s|%s|%d", k.day, k.dir, k.page)
+}
+
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
-	page, err := source.PageNumber(query.Cursor)
+	position, err := parseCursor(query.Cursor)
 	if err != nil {
 		return source.ListPage{}, err
 	}
-	endpoint := c.listURL(query, page)
+	var endpoint *url.URL
+	if position.day == "" {
+		endpoint = c.listURL(query, position.page)
+	} else {
+		endpoint = c.registryURL(dayParam(position.day), dayParam(position.day), position.dir, position.page)
+	}
 	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: endpoint})
 	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
 	if err != nil {
@@ -67,39 +123,152 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		seen[summary.Key.ExternalID] = true
 		result.Observations = append(result.Observations, summary)
 	}
-	if page == 1 && len(result.Observations) == 0 &&
-		source.Text(source.FirstClass(root, "mte-grid-notfound")) == "Данных не найдено" {
-
+	empty := position.page == 1 && len(result.Observations) == 0 &&
+		source.Text(source.FirstClass(root, "mte-grid-notfound")) == "Данных не найдено"
+	if position.day != "" {
+		return c.dayPage(query, position, root, result, empty)
+	}
+	if empty {
 		result.End = true
 		return result, nil
 	}
-	result.End, err = pageBoundary(root, page)
+	// The registry shows at most registryMaxRows rows per window, so a larger window is read day by day.
+	if first, ok := c.firstDay(query); ok && position.page == 1 && totalRows(root) > registryMaxRows {
+		result.NextCursor = cursor{day: first, dir: dirDesc, page: 1}.String()
+		return result, nil
+	}
+	result.End, err = pageBoundary(root, position.page)
 	if err != nil {
 		return result, err
 	}
 	if !result.End {
-		result.NextCursor = strconv.Itoa(page + 1)
+		result.NextCursor = cursor{page: position.page + 1}.String()
 	}
 
 	return result, nil
 }
 
-func (c *Connector) listURL(query source.ListQuery, page int) *url.URL {
-	endpoint := c.endpoint.JoinPath("44/catalog/procedure")
-	values := url.Values{
-		"page": {strconv.Itoa(page)}, "lot_status_id[]": {"25", "103"},
-		"order": {"publication_datetime"}, "dir": {"desc"},
+// dayPage decides where to continue after a page of a one-day window: the next page, the ascending tail
+// of a day with more than registryMaxRows rows, the previous day, or the end of the window.
+func (c *Connector) dayPage(
+	query source.ListQuery, position cursor, root *html.Node, result source.ListPage, empty bool,
+) (source.ListPage, error) {
+
+	total := totalRows(root)
+	finished := empty
+	if !empty {
+		last, err := pageBoundary(root, position.page)
+		if err != nil {
+			return result, err
+		}
+		finished = last || position.page >= registryMaxPages
+		if position.dir == dirAsc {
+			finished = last || position.page >= ascendingPages(total)
+		}
 	}
-	moscow := time.FixedZone("MSK", 3*60*60)
+	switch {
+	case !finished:
+		result.NextCursor = cursor{day: position.day, dir: position.dir, page: position.page + 1}.String()
+	case position.dir == dirDesc && total > registryMaxRows:
+		result.NextCursor = cursor{day: position.day, dir: dirAsc, page: 1}.String()
+	default:
+		previous, ok := c.previousDay(query, position.day)
+		if !ok {
+			result.End = true
+			return result, nil
+		}
+		result.NextCursor = cursor{day: previous, dir: dirDesc, page: 1}.String()
+	}
+
+	return result, nil
+}
+
+// ascendingPages is the number of ascending pages that hold the rows the descending pages cannot reach.
+func ascendingPages(total int) int {
+	pages := (total-registryMaxRows+registryPageSize-1)/registryPageSize + ascendingMargin
+	return min(max(pages, 1), registryMaxPages)
+}
+
+func totalRows(root *html.Node) int {
+	for node := range source.Elements(root, "span") {
+		if !source.HasClass(node, "input-group-addon") {
+			continue
+		}
+		if match := registryTotal.FindStringSubmatch(source.Text(node)); match != nil {
+			total, err := strconv.Atoi(strings.Join(strings.Fields(match[1]), ""))
+			if err == nil {
+				return total
+			}
+		}
+	}
+
+	return 0
+}
+
+// lowerBound is the oldest publication moment the poll needs, as in listURL.
+func lowerBound(query source.ListQuery) time.Time {
 	from := query.PublishedSince
 	if query.Mode == entities.ProcurementPollIncremental && query.From.After(from) {
 		from = query.From
 	}
-	if !from.IsZero() {
-		values.Set("publication_datetime-from", from.In(moscow).Format("02.01.2006"))
+
+	return from
+}
+
+// firstDay is the newest day of the poll; slicing needs both bounds of the window.
+func (c *Connector) firstDay(query source.ListQuery) (string, bool) {
+	from := lowerBound(query)
+	if from.IsZero() || query.To.IsZero() || query.To.In(moscow()).Before(from.In(moscow())) {
+		return "", false
+	}
+
+	return query.To.In(moscow()).Format(dayLayout), true
+}
+
+// previousDay returns the day before the given one, or false when the given day is the oldest of the poll.
+func (c *Connector) previousDay(query source.ListQuery, day string) (string, bool) {
+	current, err := time.ParseInLocation(dayLayout, day, moscow())
+	from := lowerBound(query).In(moscow())
+	oldest := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, moscow())
+	if err != nil || !current.After(oldest) {
+		return "", false
+	}
+
+	return current.AddDate(0, 0, -1).Format(dayLayout), true
+}
+
+func dayParam(day string) string {
+	parsed, err := time.ParseInLocation(dayLayout, day, moscow())
+	if err != nil {
+		return ""
+	}
+
+	return parsed.Format("02.01.2006")
+}
+
+func (c *Connector) listURL(query source.ListQuery, page int) *url.URL {
+	var from, to string
+	if bound := lowerBound(query); !bound.IsZero() {
+		from = bound.In(moscow()).Format("02.01.2006")
 	}
 	if !query.To.IsZero() {
-		values.Set("publication_datetime-to", query.To.In(moscow).Format("02.01.2006"))
+		to = query.To.In(moscow()).Format("02.01.2006")
+	}
+
+	return c.registryURL(from, to, dirDesc, page)
+}
+
+func (c *Connector) registryURL(from, to, dir string, page int) *url.URL {
+	endpoint := c.endpoint.JoinPath("44/catalog/procedure")
+	values := url.Values{
+		"page": {strconv.Itoa(page)}, "lot_status_id[]": {"25", "103"},
+		"order": {"publication_datetime"}, "dir": {dir},
+	}
+	if from != "" {
+		values.Set("publication_datetime-from", from)
+	}
+	if to != "" {
+		values.Set("publication_datetime-to", to)
 	}
 	endpoint.RawQuery = values.Encode()
 
