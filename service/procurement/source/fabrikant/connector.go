@@ -23,12 +23,13 @@ const (
 )
 
 type Connector struct {
-	client   *http.Client
-	endpoint *url.URL
+	client    *http.Client
+	eisClient *http.Client
+	endpoint  *url.URL
 }
 
 func New(client *http.Client, endpoint *url.URL) *Connector {
-	return &Connector{client: client, endpoint: endpoint}
+	return &Connector{client: client, eisClient: newEISClient(client), endpoint: endpoint}
 }
 
 func (c *Connector) Capabilities() source.Capabilities {
@@ -228,6 +229,11 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 }
 
 func (c *Connector) Attachment(ctx context.Context, request source.AttachmentRequest) (source.AttachmentResult, error) {
+	address, err := url.Parse(request.File.URL)
+	if err == nil && strings.EqualFold(address.Hostname(), eisHost) {
+		return source.Download(ctx, c.eisClient, request)
+	}
+
 	return source.Download(ctx, c.client, request)
 }
 

@@ -125,11 +125,12 @@ func (p procedure) status() (entities.ProcurementStatus, string) {
 	raw := make([]string, 0, len(p.Lots))
 	for _, lot := range p.Lots {
 		raw = append(raw, lot.Status)
-		normalized := strings.ToLower(strings.ReplaceAll(lot.Status, "ё", "е"))
+		normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(lot.Status), "ё", "е"))
 		switch {
 		case strings.Contains(normalized, "прием заявок"):
 			return entities.ProcurementStatusOpen, lot.Status
-		case strings.Contains(normalized, "архив"),
+		case normalized == "работа комиссии",
+			strings.Contains(normalized, "архив"),
 			strings.Contains(normalized, "отмен"),
 			strings.Contains(normalized, "заверш"):
 			closed++

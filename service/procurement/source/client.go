@@ -2,19 +2,46 @@ package source
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
 
 // NewPublicClient checks the resolved destination on every dial, including redirects.
 func NewPublicClient(timeout, spacing time.Duration) *http.Client {
+	client := &http.Client{Transport: publicTransport(), Timeout: timeout}
+	if spacing > 0 {
+		client.Transport = &limitedTransport{base: client.Transport, interval: spacing}
+	}
+
+	return client
+}
+
+// NewHostTLSClient keeps public-address checks and restricts the supplied trust roots to one HTTPS host.
+func NewHostTLSClient(client *http.Client, host string, roots *x509.CertPool) *http.Client {
+	transport := publicTransport()
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	var base http.RoundTripper = transport
+	if limited, ok := client.Transport.(*limitedTransport); ok {
+		base = &limitedTransport{base: transport, interval: limited.interval}
+	}
+
+	return &http.Client{
+		Transport: &hostTLSTransport{host: host, base: base},
+		Timeout:   client.Timeout,
+	}
+}
+
+func publicTransport() *http.Transport {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	transport := &http.Transport{
+	return &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialPublic(ctx, dialer, network, addr)
 		},
@@ -23,12 +50,23 @@ func NewPublicClient(timeout, spacing time.Duration) *http.Client {
 		TLSHandshakeTimeout: 10 * time.Second,
 		MaxIdleConnsPerHost: 4,
 	}
-	client := &http.Client{Transport: transport, Timeout: timeout}
-	if spacing > 0 {
-		client.Transport = &limitedTransport{base: transport, interval: spacing}
+}
+
+type hostTLSTransport struct {
+	host string
+	base http.RoundTripper
+}
+
+func (t *hostTLSTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	address := req.URL
+	if address.Scheme != "https" || address.User != nil ||
+		(!strings.EqualFold(address.Host, t.host) && !strings.EqualFold(address.Host, t.host+":443")) ||
+		(req.Host != "" && !strings.EqualFold(req.Host, address.Host)) {
+
+		return nil, fmt.Errorf("marketplace TLS client requires HTTPS on %s", t.host)
 	}
 
-	return client
+	return t.base.RoundTrip(req)
 }
 
 func dialPublic(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
