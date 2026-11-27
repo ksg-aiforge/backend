@@ -305,6 +305,8 @@ func annotatedText(root *html.Node, annotation string) string {
 	return ""
 }
 
+// parsePositions reads the nested position table: a name row (leading cells are empty or hold the counter) and an
+// optional additional-info row with the OKPD2 code and the foreign-origin restriction mark for the previous position.
 func parsePositions(root *html.Node) []entities.ProcurementItem {
 	var positions []entities.ProcurementItem
 	for table := range source.Elements(root, "table") {
@@ -312,18 +314,40 @@ func parsePositions(root *html.Node) []entities.ProcurementItem {
 			continue
 		}
 		for row := range source.Elements(table, "tr") {
-			cells := make([]string, 0, 5)
-			for cell := range source.Elements(row, "td") {
-				cells = append(cells, source.Text(cell))
+			if source.HasClass(row, "card-table__additional-info") {
+				if len(positions) > 0 {
+					applyOKPD2(&positions[len(positions)-1], row)
+				}
+				continue
 			}
-			if len(cells) != 0 && cells[0] != "" {
-				positions = append(
-					positions,
-					entities.ProcurementItem{Name: cells[0], Description: strings.Join(cells, " · ")},
-				)
+			var name string
+			for cell := range source.Elements(row, "td") {
+				if source.HasClass(cell, "position-counter") {
+					continue
+				}
+				if name = source.Text(cell); name != "" {
+					break
+				}
+			}
+			if name != "" {
+				positions = append(positions, entities.ProcurementItem{Name: name})
 			}
 		}
 	}
 
 	return positions
+}
+
+func applyOKPD2(item *entities.ProcurementItem, row *html.Node) {
+	item.OKPD2 = source.Text(source.FirstClass(row, "okpd2-code"))
+	var description []string
+	if name := strings.TrimSpace(strings.TrimLeft(source.Text(source.FirstClass(row, "okpd2-name")), "-–— ")); name != "" {
+		description = append(description, name)
+	}
+	if source.FirstClass(row, "okpd2-state__prohibition") != nil {
+		description = append(description, "запрет иностранного происхождения")
+	} else if source.FirstClass(row, "okpd2-state__limitation") != nil {
+		description = append(description, "ограничение иностранного происхождения")
+	}
+	item.Description = strings.Join(description, " · ")
 }

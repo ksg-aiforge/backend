@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 
@@ -194,4 +195,50 @@ func TestListPublishesOnlyConfirmedStatuses(t *testing.T) {
 			require.Equal(t, "2", page.NextCursor)
 		})
 	}
+}
+
+func TestCardParsesPositionsFromNameCell(t *testing.T) {
+	page, err := os.ReadFile("testdata/card.html")
+	require.NoError(t, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(page)
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key:     entities.ProcurementKey{Source: ID, ExternalID: "10923661"},
+		CardURL: server.URL + "/search/number/l15472748-3-9-1/",
+	})
+	require.NoError(t, err)
+	require.Len(t, card.Record.Lots, 1)
+	items := card.Record.Lots[0].Items
+	require.Len(t, items, 1)
+	require.Contains(t, items[0].Name, "Kaspersky")
+	require.NotContains(t, items[0].Name, "1.")
+	require.Equal(t, "58.29.11.000", items[0].OKPD2)
+	require.Contains(t, items[0].Description, "Системы операционные на электронном носителе")
+	require.Contains(t, items[0].Description, "запрет")
+}
+
+func TestParsePositionsSkipsRowsWithoutName(t *testing.T) {
+	root, err := source.ParseHTML([]byte(`<table class="tru-position-table">
+		<tr><td></td><td class="position-counter">1.</td><td>Лицензия на ПО</td></tr>
+		<tr class="card-table__additional-info"><td></td><td></td><td class="okpd2">
+			<span class="okpd2-code">62.01.29.000</span>
+			<div class="okpd2-state-wrap"><p class="okpd2-state okpd2-state__limitation">ограничение</p></div>
+		</td></tr>
+		<tr><td></td><td class="position-counter">2.</td><td></td></tr>
+		<tr><td></td><td class="position-counter">3.</td><td>Поддержка</td></tr>
+	</table>`))
+	require.NoError(t, err)
+
+	items := parsePositions(root)
+	require.Len(t, items, 2)
+	require.Equal(t, "Лицензия на ПО", items[0].Name)
+	require.Equal(t, "62.01.29.000", items[0].OKPD2)
+	require.Contains(t, items[0].Description, "ограничение")
+	require.Equal(t, "Поддержка", items[1].Name)
+	require.Empty(t, items[1].OKPD2)
 }
