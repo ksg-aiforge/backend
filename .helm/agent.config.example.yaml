@@ -83,7 +83,7 @@ meilisearch:
   index: products
   embedder: catalog
   indexKeyFile: /var/run/ai-forge/indexer/index-key
-  embedderKeyFile: /var/run/ai-forge/indexer/embedding-key
+  embedderKey: ""
   searchKeyFile: /var/run/ai-forge/matching/search-key
   templateBytes: 2048
   limit: 20

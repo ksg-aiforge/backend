@@ -177,3 +177,14 @@ func TestPrintStatusShowsSummaryAndJSON(t *testing.T) {
 	require.Contains(t, text, "2026-11-26T12:00:00Z")
 	require.Contains(t, text, `"products": 10`)
 }
+
+func TestIndexConfigReadsProviderKeyFromSharedYAML(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	input := "cockroach: {}\nmeilisearch:\n  index: products\n  embedderKey: example"
+	require.NoError(t, os.WriteFile(path, []byte(input), 0o600))
+	config, err := loadConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, "products", config.Search.Index)
+	require.Equal(t, "example", config.Search.EmbedderKey)
+}

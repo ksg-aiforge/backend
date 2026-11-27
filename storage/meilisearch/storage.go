@@ -17,15 +17,15 @@ import (
 )
 
 type Config struct {
-	URL             string `yaml:"url"`
-	Index           string `yaml:"index"`
-	Embedder        string `yaml:"embedder"`
-	SearchKeyFile   string `yaml:"searchKeyFile"`
-	IndexKeyFile    string `yaml:"indexKeyFile"`
-	EmbedderKeyFile string `yaml:"embedderKeyFile"`
-	Limit           int    `yaml:"limit"`
-	ExpandBelow     int    `yaml:"expandBelow"`
-	TemplateBytes   int    `yaml:"templateBytes"`
+	URL           string `yaml:"url"`
+	Index         string `yaml:"index"`
+	Embedder      string `yaml:"embedder"`
+	SearchKeyFile string `yaml:"searchKeyFile"`
+	IndexKeyFile  string `yaml:"indexKeyFile"`
+	EmbedderKey   string `yaml:"embedderKey"   json:"-"`
+	Limit         int    `yaml:"limit"`
+	ExpandBelow   int    `yaml:"expandBelow"`
+	TemplateBytes int    `yaml:"templateBytes"`
 }
 type Storage struct {
 	embeddingEndpoint string

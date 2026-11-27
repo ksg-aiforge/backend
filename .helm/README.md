@@ -7,8 +7,8 @@
 
 1. Заполнить в копии `agent.config.example.yaml` параметры S3 `endpoint`,
    `bucket`, `accessKeyId` и `secretAccessKey`. Загрузить YAML
-   как файловую переменную GitLab CI/CD `HELM_VALUES_FILE`. Стадия `config`
-   передаёт весь YAML, включая ключи S3, в ConfigMap. Переменная
+   как файловую переменную GitLab CI/CD `HELM_VALUES_FILE`. Для индексации заполнить в том же YAML `meilisearch.embedderKey` отдельным ключом OpenRouter. Стадия `config`
+   передаёт весь YAML, включая ключи S3 и заполненный ключ OpenRouter, в ConfigMap. Переменная
    `VALUES_FILE` в пайплайне указывает на Helm values из репозитория.
 2. Задания используют подключение Kubernetes раннера `selectel`,
    а реестр настраивается переменными `SCR_URL`, `SCR_USER` и `SCR_PASS`.
@@ -136,10 +136,10 @@ Kubernetes создаст отдельный Job и pod. Проверить хо
 | Secret | Поля | Потребитель |
 | --- | --- | --- |
 | `ai-forge-meili-server` | `MEILI_MASTER_KEY` | StatefulSet Meilisearch |
-| `ai-forge-matching-indexer` | `index-key`, `embedding-key` | Job индекса |
+| `ai-forge-matching-indexer` | `index-key` | Job индекса |
 | `ai-forge-matching-agent` | `search-key`, `llm-key` (либо отдельные файлы для стадий) | Воркеры подбора |
 
-Содержимое ключей хранится вне ConfigMap. Для старой конфигурации с выключенными воркерами монтирование поискового Secret агента необязательно. Основные статусы сборки и действующий идентификатор каталога сохраняются в таблице `catalog_search_index`.
+Для старой конфигурации с выключенными воркерами монтирование поискового Secret агента необязательно. Основные статусы сборки и действующий идентификатор каталога сохраняются в таблице `catalog_search_index`.
 
 ### Результат и оценка
 

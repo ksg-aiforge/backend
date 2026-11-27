@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -28,15 +29,15 @@ func newSearchIndexCommand(f *agent.Flags) *cobra.Command {
 			if c.Search == nil {
 				return errors.New("meilisearch configuration required")
 			}
+			providerKey := strings.TrimSpace(c.Search.EmbedderKey)
+			if providerKey == "" {
+				return errors.New("meilisearch.embedderKey is required for indexing")
+			}
 			key, err := meili.ReadKey(c.Search.IndexKeyFile)
 			if err != nil {
 				return err
 			}
 			index, err := meili.New(*c.Search, key)
-			if err != nil {
-				return err
-			}
-			providerKey, err := meili.ReadKey(c.Search.EmbedderKeyFile)
 			if err != nil {
 				return err
 			}
