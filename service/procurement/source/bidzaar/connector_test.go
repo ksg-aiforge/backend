@@ -141,6 +141,11 @@ func TestBidzaarAttachmentRejectsHTMLShell(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html")
 			w.Header().Set("Content-Disposition", "attachment; filename=report.html")
 			_, _ = io.WriteString(w, "<!doctype html><title>Report</title>")
+		case "/app/files/download/partial":
+			w.Header().Set("Content-Type", "application/pdf")
+			w.Header().Set("Content-Range", "bytes 0-7/512")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "%PDF-1.7")
 		case "/app/files/download/unchanged":
 			w.WriteHeader(http.StatusNotModified)
 		default:
@@ -157,6 +162,7 @@ func TestBidzaarAttachmentRejectsHTMLShell(t *testing.T) {
 		name        string
 		unavailable bool
 		notModified bool
+		status      int
 		body        string
 	}{
 		{path: "as-html", name: "Проект договора", unavailable: true},
@@ -164,6 +170,7 @@ func TestBidzaarAttachmentRejectsHTMLShell(t *testing.T) {
 		{path: "document", name: "Спецификация", body: "%PDF-1.7 actual document"},
 		{path: "html-document", name: "report.html", body: "<!doctype html><title>Report</title>"},
 		{path: "unchanged", name: "Извещение", notModified: true},
+		{path: "partial", name: "Spec.pdf", status: http.StatusPartialContent},
 	} {
 		t.Run(example.path, func(t *testing.T) {
 			result, getErr := connector.Attachment(t.Context(), source.AttachmentRequest{
@@ -176,6 +183,13 @@ func TestBidzaarAttachmentRejectsHTMLShell(t *testing.T) {
 					_ = result.Body.Close()
 				}
 				require.ErrorIs(t, getErr, source.ErrInvalidAttachmentContent)
+				require.Nil(t, result.Body)
+				return
+			}
+			if example.status != 0 {
+				var httpErr *source.HTTPError
+				require.ErrorAs(t, getErr, &httpErr)
+				require.Equal(t, example.status, httpErr.Status)
 				require.Nil(t, result.Body)
 				return
 			}

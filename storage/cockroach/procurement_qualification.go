@@ -278,15 +278,7 @@ func (s *Storage) qualificationInput(
 			return input, err
 		}
 	}
-	stable := input
-	stable.Card.Files = append([]entities.ProcurementFile(nil), input.Card.Files...)
-	for i := range stable.Card.Files {
-		stable.Card.Files[i].URL = unsignedURL(stable.Card.Files[i].URL)
-	}
-	stable.Documents = append([]entities.QualificationDocument(nil), input.Documents...)
-	for i := range stable.Documents {
-		stable.Documents[i].File.URL = unsignedURL(stable.Documents[i].File.URL)
-	}
+	stable := stableQualificationInput(input)
 	// Retain the original listing in the fingerprint so identical confirmed cards keep existing verdicts.
 	payload, err := json.Marshal(struct {
 		Input   entities.QualificationInput `json:"input"`
@@ -302,6 +294,25 @@ func (s *Storage) qualificationInput(
 	}
 	input.Version = fingerprint(payload)
 	return input, nil
+}
+
+func stableQualificationInput(input entities.QualificationInput) entities.QualificationInput {
+	stable := input
+	stable.Card.Files = append([]entities.ProcurementFile(nil), input.Card.Files...)
+	for i := range stable.Card.Files {
+		stable.Card.Files[i].URL = unsignedURL(stable.Card.Files[i].URL)
+	}
+	stable.Documents = append([]entities.QualificationDocument(nil), input.Documents...)
+	for i := range stable.Documents {
+		document := &stable.Documents[i]
+		document.File.URL = unsignedURL(document.File.URL)
+		if document.Object != nil && document.Object.DownloadName != "" {
+			object := *document.Object
+			object.DownloadName = ""
+			document.Object = &object
+		}
+	}
+	return stable
 }
 
 func (s *Storage) qualificationDocuments(

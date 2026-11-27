@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -20,7 +19,6 @@ import (
 )
 
 const (
-	pdfMediaType          = "application/pdf"
 	jpegExtension         = ".jpg"
 	htmlExtension         = ".html"
 	secureScheme          = "https"
@@ -114,17 +112,20 @@ func conversionFileName(file entities.QualificationDocument) (string, error) {
 	if err != nil || len(digest) != 32 || file.Object.Key != "sha256/"+key {
 		return "", errors.New("invalid attachment version")
 	}
-	if strings.ContainsFunc(file.File.Name, unicode.IsControl) {
+	label := file.File.Name
+	if name := file.Object.DownloadName; supportedDocumentExtension(strings.ToLower(path.Ext(name))) {
+		label = name
+	}
+	if strings.ContainsFunc(label, unicode.IsControl) {
 		return "", errors.New("invalid attachment name")
 	}
-	name := strings.TrimSpace(path.Base(strings.ReplaceAll(file.File.Name, "\\", "/")))
+	name := strings.TrimSpace(path.Base(strings.ReplaceAll(label, "\\", "/")))
 	if name == "" || name == "." || name == "/" || name == ".." {
 		name = "attachment"
 	}
 
 	extension := strings.ToLower(path.Ext(name))
-	mediaType, _, _ := mime.ParseMediaType(file.Object.MediaType)
-	mediaExtension := extensionForMediaType(mediaType)
+	mediaExtension := entities.ProcurementMediaExtension(file.Object.MediaType)
 	if supportedDocumentExtension(extension) && len(extension) != len(name) {
 		if mediaExtension == htmlExtension && normalizedExtension(extension) != htmlExtension {
 			return "", errors.New("HTML response is not the named document")
@@ -167,52 +168,9 @@ func supportedDocumentExtension(extension string) bool {
 	}
 }
 
-func extensionForMediaType(mediaType string) string {
-	switch mediaType {
-	case pdfMediaType:
-		return ".pdf"
-	case "application/msword":
-		return ".doc"
-	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-		return ".docx"
-	case "application/vnd.ms-excel":
-		return ".xls"
-	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
-		return ".xlsx"
-	case "application/vnd.oasis.opendocument.text":
-		return ".odt"
-	case "application/rtf", "text/rtf":
-		return ".rtf"
-	case "text/csv":
-		return ".csv"
-	case "text/plain":
-		return ".txt"
-	case "text/xml", "application/xml":
-		return ".xml"
-	case "text/html", "application/xhtml+xml":
-		return htmlExtension
-	case "image/png":
-		return ".png"
-	case "image/jpeg":
-		return jpegExtension
-	case "image/tiff":
-		return ".tiff"
-	default:
-		return ""
-	}
-}
-
 func roseltorgDownloadExtension(rawURL string) string {
 	// The object was already saved. Use only the original name in the public download path as a type hint.
-	address, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	_, originalName, ok := roseltorg.DownloadPath(address)
-	if !ok {
-		return ""
-	}
-	extension := normalizedExtension(strings.ToLower(path.Ext(originalName)))
+	extension := normalizedExtension(strings.ToLower(path.Ext(roseltorg.DownloadName(rawURL))))
 	if extension != htmlExtension && supportedDocumentExtension(extension) {
 		return extension
 	}

@@ -206,3 +206,15 @@ func TestTruncatedListCannotCompletePoll(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, result.End)
 }
+
+func TestCancelledLotOverridesAnOpenListing(t *testing.T) {
+	deadline := time.Now().Add(time.Hour)
+	summary := entities.ProcurementSummary{Status: entities.ProcurementStatusOpen, Deadline: &deadline}
+	root, err := source.ParseHTML([]byte(`<div class="lot-status">Отменен</div>`))
+	require.NoError(t, err)
+
+	setLotStatus(&summary, source.FirstClass(root, "lot-status"), "lot-status--acceptance")
+
+	require.Equal(t, entities.ProcurementStatusClosed, summary.Status)
+	require.Equal(t, "Отменен", summary.OriginalStatus)
+}

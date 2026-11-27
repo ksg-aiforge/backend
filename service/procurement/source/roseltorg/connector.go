@@ -285,13 +285,16 @@ func setLotStatus(summary *entities.ProcurementSummary, badge *html.Node, accept
 	summary.Status = entities.ProcurementStatusUnknown
 	summary.OriginalStatus = source.Text(badge)
 	switch {
+	case summary.OriginalStatus == "Процедура завершена",
+		summary.OriginalStatus == "Процедура отменена",
+		summary.OriginalStatus == "Работа комиссии",
+		summary.OriginalStatus == "Отменен",
+		summary.OriginalStatus == "Отменён",
+		summary.OriginalStatus == "Отменена":
+		summary.Status = entities.ProcurementStatusClosed
 	case source.HasClass(badge, acceptanceClass):
 		summary.Status = entities.ProcurementStatusOpen
 		summary.OriginalStatus = acceptanceLabel
-	case summary.OriginalStatus == "Процедура завершена",
-		summary.OriginalStatus == "Процедура отменена",
-		summary.OriginalStatus == "Работа комиссии":
-		summary.Status = entities.ProcurementStatusClosed
 	}
 }
 
@@ -499,4 +502,14 @@ func DownloadPath(file *url.URL) (string, string, bool) {
 		return "", "", false
 	}
 	return parts[5], parts[7], true
+}
+
+// DownloadName returns the original filename from a recognized public download URL.
+func DownloadName(rawURL string) string {
+	address, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	_, name, _ := DownloadPath(address)
+	return name
 }

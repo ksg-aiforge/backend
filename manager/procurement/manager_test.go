@@ -3,6 +3,8 @@ package procurement
 import (
 	"context"
 	"errors"
+	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -223,10 +225,13 @@ type cardStore struct {
 	saved   bool
 	failed  bool
 	failure entities.ProcurementWorkFailure
+
+	attachment    entities.ProcurementAttachment
+	attachmentErr error
 }
 
 func (s *cardStore) ClaimProcurementWork(
-	context.Context, entities.ProcurementStage, int,
+	context.Context, entities.ProcurementStage, int, []string, string,
 ) ([]entities.ProcurementClaim, error) {
 
 	return []entities.ProcurementClaim{s.claim}, nil
@@ -310,4 +315,149 @@ func TestInvalidAttachmentIsTerminal(t *testing.T) {
 	require.Equal(t, "attachment_invalid_content", store.failure.Reason)
 	require.Nil(t, store.failure.RetryAt)
 	require.False(t, store.failure.RefreshCard)
+}
+
+func (s *cardStore) SaveProcurementAttachment(
+	_ context.Context, _ entities.ProcurementClaim, attachment entities.ProcurementAttachment,
+) error {
+
+	s.attachment = attachment
+	return s.attachmentErr
+}
+
+type attachmentSource struct {
+	source.Connector
+
+	result source.AttachmentResult
+}
+
+func (s attachmentSource) Attachment(context.Context, source.AttachmentRequest) (source.AttachmentResult, error) {
+	return s.result, nil
+}
+
+type attachmentStorage struct {
+	stored bool
+}
+
+func (s *attachmentStorage) Store(_ context.Context, b []byte, media string) (entities.ProcurementObject, error) {
+	s.stored = true
+	return entities.ProcurementObject{Size: int64(len(b)), MediaType: media}, nil
+}
+
+func TestAttachmentStoresResolvedDownloadName(t *testing.T) {
+	for _, tc := range []struct {
+		name, sourceName, disposition, mediaType, want string
+	}{
+		{
+			name: "encoded attachment name takes precedence", sourceName: "Source.pdf",
+			disposition: "attachment; filename=fallback.pdf; filename*=UTF-8''%D0%A2%D0%97.pdf",
+			mediaType:   "application/pdf", want: "ТЗ.pdf",
+		},
+		{
+			name: "uses source extension", sourceName: "source.xlsx",
+			disposition: "attachment; filename=description", mediaType: "application/octet-stream", want: "source.xlsx",
+		},
+		{name: "MIME extension", sourceName: "Извещение 27.11.2026", mediaType: "application/pdf", want: "Извещение 27.11.2026.pdf"},
+		{
+			name: "safe basename and extension", sourceName: "label",
+			disposition: `attachment; filename="../../download.docx"`, want: "download.docx",
+		},
+		{name: "unknown format", sourceName: "label", mediaType: "application/octet-stream"},
+		{name: "HTML requires an extension", sourceName: "label", mediaType: "text/html"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &cardStore{}
+			objects := &attachmentStorage{}
+			m := New(store, objects, nil)
+			result := source.AttachmentResult{
+				Body: io.NopCloser(
+					strings.NewReader("body"),
+				),
+				ContentDisposition: tc.disposition,
+				MediaType:          tc.mediaType,
+			}
+			require.NoError(t, m.processAttachment(t.Context(), entities.ProcurementClaim{
+				File: entities.ProcurementFile{Name: tc.sourceName},
+			}, attachmentSource{result: result}))
+			require.True(t, objects.stored)
+			require.NotNil(t, store.attachment.Object)
+			require.Equal(t, tc.want, store.attachment.Object.DownloadName)
+		})
+	}
+}
+
+func TestAttachmentRetriesNotModifiedWithoutVersion(t *testing.T) {
+	store := &cardStore{attachmentErr: storage.ErrAttachmentNotModifiedWithoutVersion}
+	objects := &attachmentStorage{}
+	m := New(store, objects, nil)
+	require.ErrorIs(t, m.processAttachment(t.Context(), entities.ProcurementClaim{
+		Stage: entities.ProcurementStageAttachment, Attempt: 1,
+	}, attachmentSource{result: source.AttachmentResult{NotModified: true}}), store.attachmentErr)
+	require.False(t, objects.stored)
+	require.Equal(t, "attachment_304_without_version", store.failure.Reason)
+	require.NotNil(t, store.failure.RetryAt)
+}
+
+type emptyWorkStore struct {
+	storage.Procurement
+
+	preferences []string
+	sources     []string
+}
+
+func (s *emptyWorkStore) ClaimProcurementWork(
+	_ context.Context, _ entities.ProcurementStage, _ int, sources []string, preferred string,
+) ([]entities.ProcurementClaim, error) {
+
+	s.preferences = append(s.preferences, preferred)
+	s.sources = sources
+	return nil, nil
+}
+
+func TestWorkPreferenceRotatesIndependentlyAfterEmptyClaims(t *testing.T) {
+	store := &emptyWorkStore{}
+	m := New(store, nil, map[string]Settings{"sberb2b": {}, "mosreg": {}, "bidzaar": {}})
+	card, attachment := entities.ProcurementStageCard, entities.ProcurementStageAttachment
+
+	for _, stage := range []entities.ProcurementStage{card, card, attachment, card, attachment, card} {
+		done, err := m.ProcessNext(t.Context(), stage)
+		require.NoError(t, err)
+		require.False(t, done)
+	}
+
+	require.Equal(t, []string{"bidzaar", "mosreg", "sberb2b"}, store.sources)
+	require.Equal(t, []string{"bidzaar", "mosreg", "bidzaar", "sberb2b", "mosreg", "bidzaar"}, store.preferences)
+	m = New(store, nil, nil)
+	done, err := m.ProcessNext(t.Context(), card)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.Len(t, store.preferences, 6)
+}
+
+type truncatedAttachmentBody struct {
+	io.Reader
+}
+
+func (b truncatedAttachmentBody) Read(dst []byte) (int, error) {
+	n, err := b.Reader.Read(dst)
+	if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (truncatedAttachmentBody) Close() error { return nil }
+
+func TestTruncatedAttachmentIsNeverStored(t *testing.T) {
+	store := &cardStore{}
+	objects := &attachmentStorage{}
+	m := New(store, objects, nil)
+	err := m.processAttachment(t.Context(), entities.ProcurementClaim{
+		Stage: entities.ProcurementStageAttachment, Attempt: 1,
+	}, attachmentSource{result: source.AttachmentResult{
+		Body: truncatedAttachmentBody{Reader: strings.NewReader("%PDF-")},
+	}})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.False(t, objects.stored)
+	require.NotNil(t, store.failure.RetryAt)
 }

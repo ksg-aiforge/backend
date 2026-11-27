@@ -97,7 +97,7 @@ func TestStaleClaimCannotComplete(t *testing.T) {
 		Records: []entities.ProcurementSummary{summary},
 	}))
 
-	claims, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
+	claims, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1, []string{id}, "")
 	require.NoError(t, err)
 	require.Len(t, claims, 1)
 	stale := claims[0]
@@ -108,7 +108,7 @@ func TestStaleClaimCannotComplete(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
+	claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1, []string{id}, "")
 	require.NoError(t, err)
 	require.Len(t, claims, 1)
 	require.NotEqual(t, stale.Token, claims[0].Token)
@@ -222,16 +222,16 @@ func TestProcurementUnavailableCardRevivedBySameObservation(t *testing.T) {
 	page := entities.ProcurementListObservation{Records: []entities.ProcurementSummary{summary}}
 	require.NoError(t, db.SaveProcurementListPage(ctx, poll, page))
 
-	claims, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
+	claims, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1, []string{id}, "")
 	require.NoError(t, err)
 	require.Len(t, claims, 1)
 	require.NoError(t, db.FailProcurementWork(ctx, claims[0], entities.ProcurementWorkFailure{Reason: "http_404"}))
-	claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
+	claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1, []string{id}, "")
 	require.NoError(t, err)
 	require.Empty(t, claims)
 
 	require.NoError(t, db.SaveProcurementListPage(ctx, poll, page))
-	claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
+	claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1, []string{id}, "")
 	require.NoError(t, err)
 	require.Len(t, claims, 1)
 	require.Equal(t, key, claims[0].Key)
@@ -281,14 +281,14 @@ func TestProcurementUnavailableAttachmentRevivedByCardRefresh(t *testing.T) {
 			}
 			saveCard := func() {
 				t.Helper()
-				claims, claimErr := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
+				claims, claimErr := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1, []string{id}, "")
 				require.NoError(t, claimErr)
 				require.Len(t, claims, 1)
 				require.NoError(t, db.SaveProcurementCard(ctx, claims[0], card))
 			}
 			saveCard()
 
-			claims, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1)
+			claims, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{id}, "")
 			require.NoError(t, err)
 			require.Len(t, claims, 1)
 			stale := claims[0]
@@ -298,13 +298,38 @@ func TestProcurementUnavailableAttachmentRevivedByCardRefresh(t *testing.T) {
 			require.NoError(t, db.EnqueueDueProcurementCards(ctx, id, time.Now().UTC()))
 			card.Files[0].URL = tc.currentURL
 			saveCard()
-			claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1)
+			claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{id}, "")
 			require.NoError(t, err)
 			require.Len(t, claims, 1)
 			require.Equal(t, stale.FileKey, claims[0].FileKey)
 			require.Equal(t, tc.currentURL, claims[0].File.URL)
 			require.NotEqual(t, stale.Token, claims[0].Token)
+			require.ErrorIs(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{}),
+				storage.ErrAttachmentNotModifiedWithoutVersion)
+			require.NoError(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{
+				Object: &entities.ProcurementObject{SHA256: "version", Key: "sha256/version"},
+				ETag:   "validator", LastModified: "yesterday",
+			}))
+
+			fileKey := claims[0].FileKey
+			require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, false))
+			claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{id}, "")
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			require.Equal(t, "validator", claims[0].ETag)
 			require.NoError(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{}))
+
+			card.Title = "Revised procedure"
+			require.NoError(t, db.EnqueueDueProcurementCards(ctx, id, time.Now().UTC()))
+			saveCard()
+			claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{id}, "")
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			require.Empty(t, claims[0].ETag)
+			require.Empty(t, claims[0].LastModified)
+			require.NoError(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{
+				Object: &entities.ProcurementObject{SHA256: "version", Key: "sha256/version"},
+			}))
 		})
 	}
 }
@@ -328,7 +353,7 @@ func TestPartialProcurementCardPreservesKnownFilesAndCompleteVersion(t *testing.
 
 	save := func(card entities.ProcurementCard) entities.QualificationInput {
 		t.Helper()
-		claims, claimErr := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1)
+		claims, claimErr := db.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1, []string{id}, "")
 		require.NoError(t, claimErr)
 		require.Len(t, claims, 1)
 		require.Equal(t, key, claims[0].Key)
@@ -371,4 +396,99 @@ func TestPartialProcurementCardPreservesKnownFilesAndCompleteVersion(t *testing.
 	require.Equal(t, fullVersion, in.CardVersion)
 	require.Len(t, in.Documents, 1)
 	require.Equal(t, second, in.Documents[0].File)
+}
+
+func TestProcurementQueuePrefersEnabledSourcesWithoutReissuingLeases(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	prefix := "queue-" + rand.Text()
+	bidzaar, mosreg, sber, disabled := prefix+"-bidzaar", prefix+"-mosreg", prefix+"-sber", prefix+"-disabled"
+	enabled := []string{bidzaar, mosreg, sber}
+
+	for _, src := range []string{bidzaar, mosreg, sber, disabled} {
+		t.Cleanup(func() { cleanupTenderReadData(t, db, src) })
+		count := 4
+		if src == bidzaar {
+			count = 500
+		}
+		_, err := db.db.ExecContext(ctx, `
+			INSERT INTO procurement (source, external_id, number, summary, status)
+			SELECT $1, id::STRING, id::STRING, '{}', 'open' FROM generate_series(1, $2) AS g(id)
+		`, src, count)
+		require.NoError(t, err)
+		_, err = db.db.ExecContext(ctx, `
+			INSERT INTO procurement_file (source, external_id, file_key, file, active)
+			SELECT source, external_id, 'file', '{}', true FROM procurement WHERE source = $1
+		`, src)
+		require.NoError(t, err)
+		for _, stage := range []entities.ProcurementStage{
+			entities.ProcurementStageCard, entities.ProcurementStageAttachment,
+		} {
+			_, err = db.db.ExecContext(ctx, `
+				INSERT INTO procurement_work (source, external_id, stage, file_key, retry_at, lease_token, lease_until)
+				SELECT source, external_id, $2, CASE WHEN $2 = 'card' THEN '' ELSE 'file' END,
+					CASE WHEN external_id = '1' AND source = $4 THEN NULL
+						WHEN source = $5 THEN now() - INTERVAL '3 hours'
+						WHEN source = $3 THEN now() - INTERVAL '2 hours'
+						ELSE now() - INTERVAL '1 hour' END,
+					CASE WHEN external_id IN ('2', '3') AND source = $4 THEN 'previous' END,
+					CASE WHEN external_id = '2' AND source = $4 THEN now() + INTERVAL '1 hour'
+						WHEN external_id = '3' AND source = $4 THEN now() - INTERVAL '1 hour' END
+				FROM procurement WHERE source = $1
+			`, src, stage, bidzaar, mosreg, disabled)
+			require.NoError(t, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		stage   entities.ProcurementStage
+		workers int
+	}{
+		{stage: entities.ProcurementStageCard, workers: 4},
+		{stage: entities.ProcurementStageAttachment, workers: 3},
+	} {
+		stage, workers := tc.stage, tc.workers
+		t.Run(string(stage), func(t *testing.T) {
+			results := make(chan struct {
+				preferred string
+				claims    []entities.ProcurementClaim
+				err       error
+			}, workers)
+			for i := range workers {
+				preferred := enabled[i%len(enabled)]
+				go func() {
+					claims, err := db.ClaimProcurementWork(ctx, stage, 1, enabled, preferred)
+					results <- struct {
+						preferred string
+						claims    []entities.ProcurementClaim
+						err       error
+					}{preferred: preferred, claims: claims, err: err}
+				}()
+			}
+
+			seen := make(map[entities.ProcurementKey]bool)
+			for range workers {
+				result := <-results
+				require.NoError(t, result.err)
+				require.Len(t, result.claims, 1)
+				claim := result.claims[0]
+				require.Equal(t, result.preferred, claim.Key.Source)
+				require.False(t, seen[claim.Key])
+				seen[claim.Key] = true
+				if result.preferred == mosreg {
+					require.Equal(t, "3", claim.Key.ExternalID)
+					require.NotEqual(t, "previous", claim.Token)
+				}
+			}
+
+			claims, err := db.ClaimProcurementWork(ctx, stage, 1, enabled, mosreg)
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			require.Equal(t, entities.ProcurementKey{Source: mosreg, ExternalID: "4"}, claims[0].Key)
+			claims, err = db.ClaimProcurementWork(ctx, stage, 1, enabled, mosreg)
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			require.Equal(t, bidzaar, claims[0].Key.Source)
+		})
+	}
 }
