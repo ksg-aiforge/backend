@@ -65,6 +65,59 @@ type tenderReadMeta struct {
 	documents []entities.QualificationDocument
 }
 
+type tenderListBaseRow struct {
+	Source               string                     `db:"source"`
+	ExternalID           string                     `db:"external_id"`
+	Status               entities.ProcurementStatus `db:"status"`
+	CardVersion          string                     `db:"card_version"`
+	Number               string                     `db:"number"`
+	URL                  string                     `db:"url"`
+	Channel              string                     `db:"channel"`
+	CardURL              string                     `db:"card_url"`
+	Title                string                     `db:"title"`
+	OriginalStatus       string                     `db:"original_status"`
+	PublishedAt          *time.Time                 `db:"published_at"`
+	InitialPrice         *string                    `db:"initial_price"`
+	SmallBusinessesOnly  *bool                      `db:"small_businesses_only"`
+	CustomerName         string                     `db:"customer_name"`
+	Deadline             *time.Time                 `db:"deadline"`
+	Kind                 string                     `db:"kind"`
+	Organizer            []byte                     `db:"organizer"`
+	Price                *string                    `db:"price"`
+	Currency             string                     `db:"currency"`
+	Properties           []byte                     `db:"properties"`
+	Partial              bool                       `db:"partial"`
+	InputVersion         string                     `db:"input_version"`
+	QualificationVersion string                     `db:"qualification_version"`
+	Admission            []byte                     `db:"admission"`
+	QualificationPending bool                       `db:"qualification_pending"`
+	CardChanged          bool                       `db:"card_changed"`
+	CardUnavailable      bool                       `db:"card_unavailable"`
+	LastSeen             time.Time                  `db:"last_seen"`
+}
+
+type tenderListDocument struct {
+	Source     string `db:"source"`
+	ExternalID string `db:"external_id"`
+	ID         string `db:"id"`
+	LotID      string `db:"lot_id"`
+	Name       string `db:"name"`
+	URL        string `db:"url"`
+	Version    string `db:"version"`
+	State      string `db:"state"`
+}
+
+type tenderListLotRow struct {
+	Source         string  `db:"source"`
+	ExternalID     string  `db:"external_id"`
+	ID             string  `db:"id"`
+	Number         string  `db:"number"`
+	Subject        string  `db:"subject"`
+	Price          *string `db:"price"`
+	OriginalStatus string  `db:"original_status"`
+	Customers      []byte  `db:"customers"`
+}
+
 func (s *Storage) ReadTenderProcedures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
@@ -242,6 +295,169 @@ func (s *Storage) readTenderBaseRows(
 		return nil, fmt.Errorf("projecting tender procedures: %w", err)
 	}
 	return rows, nil
+}
+
+//nolint:unused // Wired into List only after the exact qualification marker is approved.
+func (s *Storage) readTenderListBaseRows(
+	ctx context.Context,
+	qualificationVersion string,
+) ([]tenderListBaseRow, error) {
+
+	var rows []tenderListBaseRow
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT p.source, p.external_id, p.status, p.last_seen,
+			coalesce(v.hash, '') AS card_version,
+			coalesce(coalesce(v.card, p.summary)->>'number', '') AS number,
+			coalesce(coalesce(v.card, p.summary)->>'url', '') AS url,
+			coalesce(coalesce(v.card, p.summary)->>'channel', '') AS channel,
+			coalesce(coalesce(v.card, p.summary)->>'cardUrl', '') AS card_url,
+			coalesce(coalesce(v.card, p.summary)->>'title', '') AS title,
+			coalesce(coalesce(v.card, p.summary)->>'originalStatus', '') AS original_status,
+			nullif(coalesce(v.card, p.summary)->>'publishedAt', '')::TIMESTAMPTZ AS published_at,
+			coalesce(v.card, p.summary)->>'initialPrice' AS initial_price,
+			(coalesce(v.card, p.summary)->>'smallBusinessesOnly')::BOOL AS small_businesses_only,
+			coalesce(coalesce(v.card, p.summary)->>'customerName', '') AS customer_name,
+			nullif(coalesce(v.card, p.summary)->>'deadline', '')::TIMESTAMPTZ AS deadline,
+			coalesce(coalesce(v.card, p.summary)->>'kind', '') AS kind,
+			coalesce(coalesce(v.card, p.summary)->'organizer', '{}'::JSONB) AS organizer,
+			coalesce(v.card, p.summary)->>'price' AS price,
+			coalesce(coalesce(v.card, p.summary)->>'currency', '') AS currency,
+			coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB) AS properties,
+			coalesce((coalesce(v.card, p.summary)->>'partial')::BOOL, false) AS partial,
+			coalesce(q.input_version, '') AS input_version,
+			coalesce(q.pipeline_version, '') AS qualification_version,
+			coalesce(q.admission, 'null'::JSONB) AS admission,
+			(q.source IS NULL OR ($1 <> '' AND q.pipeline_version <> $1)
+				OR q.admission IS NULL OR q.retry_at IS NOT NULL) AS qualification_pending,
+			CASE WHEN p.qualification_summary IS NOT NULL THEN
+				((p.qualification_summary->'observed') - 'updatedAt') IS DISTINCT FROM (p.summary - 'updatedAt')
+			ELSE (card_work.retry_at IS NOT NULL OR card_work.last_error IS NOT NULL) AND (
+				p.next_refresh IS NOT NULL OR coalesce(p.summary->>'status' <> p.status, false)
+				OR coalesce(p.summary->>'title' <> v.card->>'title', false)
+				OR coalesce(p.summary->>'deadline' <> v.card->>'deadline', false)
+				OR coalesce(p.summary->>'initialPrice' <> v.card->>'initialPrice', false)
+				OR coalesce(p.summary->>'smallBusinessesOnly' <> v.card->>'smallBusinessesOnly', false)
+			) END AS card_changed,
+			(card_work.source IS NOT NULL AND card_work.retry_at IS NULL AND card_work.last_error IS NOT NULL
+				AND (p.card_hash IS NULL OR p.card_hash = '')) AS card_unavailable
+		FROM procurement p
+		LEFT JOIN procurement_card_version v
+		  ON (v.source, v.external_id, v.hash) = (p.source, p.external_id, p.card_hash)
+		LEFT JOIN procurement_qualification q
+		  ON (q.source, q.external_id) = (p.source, p.external_id)
+		LEFT JOIN procurement_work card_work
+		  ON (card_work.source,card_work.external_id,card_work.stage,card_work.file_key) =
+		     (p.source,p.external_id,'card','')
+		WHERE p.status IN ('open', 'unknown')
+		ORDER BY p.source, p.external_id
+	`, qualificationVersion)
+	if err != nil {
+		return nil, fmt.Errorf("projecting tender list procedures: %w", err)
+	}
+	return rows, nil
+}
+
+//nolint:unused // Wired into List only after the exact qualification marker is approved.
+func (s *Storage) readTenderListLots(ctx context.Context) ([]tenderListLotRow, error) {
+	var rows []tenderListLotRow
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT p.source, p.external_id,
+			coalesce(lot->>'id', '') AS id, coalesce(lot->>'number', '') AS number,
+			coalesce(lot->>'subject', '') AS subject, lot->>'price' AS price,
+			coalesce(lot->>'originalStatus', '') AS original_status,
+			coalesce(lot->'customers', '[]'::JSONB) AS customers
+		FROM procurement p
+		LEFT JOIN procurement_card_version v
+		  ON (v.source, v.external_id, v.hash) = (p.source, p.external_id, p.card_hash)
+		CROSS JOIN LATERAL jsonb_array_elements(
+			coalesce(coalesce(v.card, p.summary)->'lots', '[]'::JSONB)
+		) WITH ORDINALITY AS expanded(lot, ordinal)
+		WHERE p.status IN ('open', 'unknown')
+		ORDER BY p.source, p.external_id, ordinal
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("projecting tender list lots: %w", err)
+	}
+	return rows, nil
+}
+
+//nolint:unused // Wired into List only after the exact qualification marker is approved.
+func (s *Storage) readTenderListDocuments(ctx context.Context) ([]tenderListDocument, error) {
+	var rows []tenderListDocument
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT f.source, f.external_id, coalesce(f.file->>'id', '') AS id,
+			coalesce(f.file->>'lotId', '') AS lot_id, coalesce(f.file->>'name', '') AS name,
+			coalesce(f.file->>'url', '') AS url,
+			coalesce(f.content_hash, '') AS version,
+			CASE
+				WHEN file_version.hash IS NOT NULL THEN 'ready'
+				WHEN file_work.file_key IS NOT NULL AND file_work.retry_at IS NULL THEN 'unavailable'
+				WHEN file_work.retry_at IS NOT NULL THEN 'pending'
+				ELSE 'missing'
+			END AS state
+		FROM procurement_file f
+		JOIN procurement p ON (p.source,p.external_id) = (f.source,f.external_id)
+		LEFT JOIN procurement_file_version file_version
+		  ON (file_version.source,file_version.external_id,file_version.file_key,file_version.hash) =
+		     (f.source,f.external_id,f.file_key,f.content_hash)
+		LEFT JOIN procurement_work file_work
+		  ON (file_work.source,file_work.external_id,file_work.stage,file_work.file_key) =
+		     (f.source,f.external_id,'attachment',f.file_key)
+		WHERE f.active AND p.status IN ('open', 'unknown')
+		ORDER BY f.source, f.external_id, f.file_key
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("projecting tender list documents: %w", err)
+	}
+	return rows, nil
+}
+
+func tenderListCard(
+	row tenderListBaseRow,
+	lots []tenderListLotRow,
+) (entities.ProcurementCard, error) {
+
+	key := entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{
+			Key: key, Number: row.Number, URL: row.URL, Channel: row.Channel, CardURL: row.CardURL,
+			Title: row.Title, Status: row.Status, OriginalStatus: row.OriginalStatus,
+			PublishedAt: row.PublishedAt, InitialPrice: row.InitialPrice,
+			SmallBusinessesOnly: row.SmallBusinessesOnly, CustomerName: row.CustomerName, Deadline: row.Deadline,
+		},
+		Kind: row.Kind, Price: row.Price, Currency: row.Currency, Partial: row.Partial,
+		Lots: make([]entities.ProcurementLot, 0, len(lots)),
+	}
+	if err := json.Unmarshal(row.Organizer, &card.Organizer); err != nil {
+		return entities.ProcurementCard{}, fmt.Errorf("decoding tender list organizer: %w", err)
+	}
+	if err := json.Unmarshal(row.Properties, &card.Properties); err != nil {
+		return entities.ProcurementCard{}, fmt.Errorf("decoding tender list properties: %w", err)
+	}
+	for _, rowLot := range lots {
+		lot := entities.ProcurementLot{
+			ID: rowLot.ID, Number: rowLot.Number, Subject: rowLot.Subject,
+			Price: rowLot.Price, OriginalStatus: rowLot.OriginalStatus,
+		}
+		if err := json.Unmarshal(rowLot.Customers, &lot.Customers); err != nil {
+			return entities.ProcurementCard{}, fmt.Errorf("decoding tender list lot customers: %w", err)
+		}
+		card.Lots = append(card.Lots, lot)
+	}
+	return card, nil
+}
+
+func tenderListQualificationDocuments(rows []tenderListDocument) []entities.QualificationDocument {
+	documents := make([]entities.QualificationDocument, 0, len(rows))
+	for _, row := range rows {
+		documents = append(documents, entities.QualificationDocument{
+			File: entities.ProcurementFile{
+				ID: row.ID, LotID: row.LotID, Name: row.Name, URL: row.URL,
+			},
+			State: row.State,
+		})
+	}
+	return documents
 }
 
 func (s *Storage) readTenderDocuments(
