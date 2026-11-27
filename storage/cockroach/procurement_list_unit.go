@@ -2,17 +2,26 @@ package cockroach
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/listing"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 )
+
+var tenderListKnownVendors = map[string]struct{}{
+	"astra_rusbitech": {}, "basalt_spo": {}, "contentai": {}, "cryptopro": {}, "cyberprotect": {},
+	"drweb": {}, "kaspersky": {}, "other": {}, "positive_technologies": {}, "pro32": {},
+	"redsoft": {}, "usergate": {}, "yandex": {},
+}
 
 type tenderListUnit struct {
 	Lot            string
@@ -30,6 +39,253 @@ type tenderListUnit struct {
 	CustomerSort   []byte
 	ContractFormat string
 	HasTechSpec    *bool
+}
+
+type tenderListProjectionInput struct {
+	ProcurementStatus    string
+	AnalysisPending      bool
+	QualificationPresent bool
+	QualificationCurrent bool
+	AdmissionState       string
+	EvaluationState      string
+	NMC                  *float64
+	PaymentKind          string
+	PaymentDays          *int
+	MatchCurrent         bool
+	Vendors              []string
+	ContractFormat       string
+	HasTechSpec          *bool
+}
+
+type tenderListProjection struct {
+	Visible      bool
+	PublicStatus string
+	Score        *int
+	QueueScore   int
+	QueueNMC     float64
+	PaymentRisk  int
+	VendorRisk   int
+	VendorSort   *int
+	Vendors      []string
+	StatusRank   int
+}
+
+func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection {
+	result := tenderListProjection{
+		QueueScore:  -1,
+		QueueNMC:    -1,
+		PaymentRisk: 3,
+		VendorRisk:  1,
+	}
+	if input.NMC != nil {
+		result.QueueNMC = *input.NMC
+	}
+	pending := input.AnalysisPending || !input.QualificationPresent || !input.QualificationCurrent ||
+		input.AdmissionState == "" || input.EvaluationState == string(entities.QualificationEvaluationPending)
+	if pending {
+		result.PublicStatus = "processing"
+		result.StatusRank = 0
+	} else {
+		result.PublicStatus = "new"
+		result.StatusRank = 1
+	}
+	result.Visible = (input.ProcurementStatus == string(entities.ProcurementStatusOpen) ||
+		input.ProcurementStatus == string(entities.ProcurementStatusUnknown)) &&
+		(pending || input.AdmissionState != string(entities.QualificationExcluded))
+	if pending || input.AdmissionState != string(entities.QualificationAdmitted) {
+		return result
+	}
+	score := 0
+	if input.ContractFormat == "by_invoice" {
+		score++
+	}
+	if input.HasTechSpec != nil && !*input.HasTechSpec {
+		score++
+	}
+	if input.MatchCurrent {
+		if input.PaymentKind == "prepay" {
+			score++
+			result.PaymentRisk = 0
+		} else if input.PaymentKind == "postpay" && input.PaymentDays != nil && *input.PaymentDays <= 7 {
+			result.PaymentRisk = 1
+		} else if input.PaymentKind == "postpay" && input.PaymentDays != nil {
+			result.PaymentRisk = 2
+		}
+		result.Vendors = sortedClone(input.Vendors)
+		if len(result.Vendors) > 0 {
+			rank := tenderVendorSortRank(result.Vendors[0])
+			result.VendorSort = &rank
+			if !slices.Contains(result.Vendors, "other") {
+				result.VendorRisk = 0
+			}
+		}
+	}
+	result.Score = &score
+	result.QueueScore = score
+	return result
+}
+
+func tenderVendorSortRank(vendor string) int {
+	switch vendor {
+	case "basalt_spo":
+		return 0
+	case "cyberprotect":
+		return 2
+	case "cryptopro":
+		return 3
+	case "redsoft":
+		return 4
+	case "yandex":
+		return 5
+	case "astra_rusbitech":
+		return 6
+	case "contentai":
+		return 7
+	case "drweb":
+		return 8
+	case "kaspersky":
+		return 9
+	case "positive_technologies":
+		return 10
+	case "pro32":
+		return 11
+	case "usergate":
+		return 12
+	default:
+		return 1
+	}
+}
+
+type tenderListProjectionSettings struct {
+	Fingerprint          string `db:"fingerprint"`
+	QualificationVersion string `db:"qualification_version"`
+	Index                string `db:"index_name"`
+	MatchingPipeline     string `db:"matching_pipeline"`
+	MatchingScope        string `db:"matching_scope"`
+	Prepared             bool   `db:"prepared"`
+}
+
+func tenderListSettingsFingerprint(qualificationVersion, matchingScope string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(qualificationVersion+"\x00"+matchingScope)))
+}
+
+func normalizeTenderListVendors(values []string) []string {
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if _, ok := tenderListKnownVendors[value]; !ok {
+			value = "other"
+		}
+		if !slices.Contains(result, value) {
+			result = append(result, value)
+		}
+	}
+	slices.Sort(result)
+	return result
+}
+
+type tenderListProjectionRow struct {
+	Lot                  string          `db:"lot"`
+	ProcurementStatus    string          `db:"procurement_status"`
+	AnalysisPending      bool            `db:"analysis_pending"`
+	QualificationPresent bool            `db:"qualification_present"`
+	QualificationCurrent bool            `db:"qualification_current"`
+	AdmissionState       string          `db:"admission_state"`
+	EvaluationState      string          `db:"evaluation_state"`
+	NMC                  *float64        `db:"nmc"`
+	PaymentKind          string          `db:"payment_kind"`
+	PaymentDays          *int            `db:"payment_days"`
+	MatchCurrent         bool            `db:"match_current"`
+	VendorsJSON          json.RawMessage `db:"vendors"`
+	ContractFormat       string          `db:"contract_format"`
+	HasTechSpec          *bool           `db:"has_tech_spec"`
+	PublishedNano        *int64          `db:"published_unix_nano"`
+	LastSeen             time.Time       `db:"last_seen"`
+	LotNumber            *string         `db:"lot_number"`
+}
+
+func (s *Storage) refreshTenderListProjection(ctx context.Context, key entities.ProcurementKey) error {
+	db := s.connection(ctx)
+	var settings tenderListProjectionSettings
+	err := db.GetContext(ctx, &settings, `
+		SELECT fingerprint,qualification_version,index_name,matching_pipeline,matching_scope,prepared
+		FROM procurement_list_projection WHERE singleton
+	`)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = db.ExecContext(ctx, `
+			UPDATE procurement_list_unit SET list_visible=false,settings_fingerprint=''
+			WHERE (source,external_id)=($1,$2)
+		`, key.Source, key.ExternalID)
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("reading tender list projection settings: %w", err)
+	}
+	var rows []tenderListProjectionRow
+	if err = db.SelectContext(ctx, &rows, `
+		SELECT u.lot,p.status AS procurement_status,
+			(p.analysis_pending IS DISTINCT FROM false) AS analysis_pending,
+			(q.source IS NOT NULL) AS qualification_present,
+			(q.source IS NOT NULL AND q.pipeline_version=$3 AND q.admission IS NOT NULL
+			 AND q.retry_at IS NULL AND coalesce(jsonb_array_length(q.admission),0)>0) AS qualification_current,
+			coalesce(u.admission_state,'') AS admission_state,
+			coalesce(u.evaluation_state,'') AS evaluation_state,u.nmc,u.payment_kind,u.payment_days,
+			(u.match_input_version=q.input_version AND m.source IS NOT NULL
+			 AND coalesce(root.done,false) AND coalesce(root.reason,'')='') AS match_current,
+			coalesce((SELECT jsonb_agg(DISTINCT product.vendor_slug ORDER BY product.vendor_slug)
+				FROM unnest(u.vendor_product_ids) ids(product_id)
+				JOIN catalog_products product ON product.product_id=ids.product_id
+				WHERE product.vendor_slug<>''),'[]'::JSONB) AS vendors,
+			u.contract_format,u.has_tech_spec,u.published_unix_nano,p.last_seen,u.lot_number
+		FROM procurement_list_unit u
+		JOIN procurement p USING(source,external_id)
+		LEFT JOIN procurement_qualification q USING(source,external_id)
+		LEFT JOIN procurement_match m ON
+			(m.source,m.external_id,m.lot)=(u.source,u.external_id,u.lot) AND m.scope=$4
+		LEFT JOIN procurement_match_work root ON
+			(root.source,root.external_id,root.lot,root.unit)=(m.source,m.external_id,m.lot,'')
+		WHERE (u.source,u.external_id)=($1,$2)
+	`, key.Source, key.ExternalID, settings.QualificationVersion, settings.MatchingScope); err != nil {
+		return fmt.Errorf("reading tender list projection facts: %w", err)
+	}
+	for _, row := range rows {
+		var vendors []string
+		if err = json.Unmarshal(row.VendorsJSON, &vendors); err != nil {
+			return fmt.Errorf("decoding tender list vendors: %w", err)
+		}
+		projection := projectTenderListUnit(tenderListProjectionInput{
+			ProcurementStatus: row.ProcurementStatus, AnalysisPending: row.AnalysisPending,
+			QualificationPresent: row.QualificationPresent, QualificationCurrent: row.QualificationCurrent,
+			AdmissionState: row.AdmissionState, EvaluationState: row.EvaluationState, NMC: row.NMC,
+			PaymentKind: row.PaymentKind, PaymentDays: row.PaymentDays, MatchCurrent: row.MatchCurrent,
+			Vendors: normalizeTenderListVendors(vendors), ContractFormat: row.ContractFormat,
+			HasTechSpec: row.HasTechSpec,
+		})
+		published := row.LastSeen.UnixNano()
+		if row.PublishedNano != nil {
+			published = *row.PublishedNano
+		}
+		lotNumber := ""
+		if row.LotNumber != nil {
+			lotNumber = *row.LotNumber
+		}
+		if _, err = db.ExecContext(ctx, `
+			UPDATE procurement_list_unit SET list_visible=$4,public_status=$5,status_rank=$6,
+				score=$7,queue_score=$8,queue_nmc=$9,payment_risk=$10,vendor_risk=$11,
+				vendors=$12,vendor_sort=$13,effective_published_unix_nano=$14,
+				effective_lot_number=$15,settings_fingerprint=$16
+			WHERE (source,external_id,lot)=($1,$2,$3)
+		`, key.Source, key.ExternalID, row.Lot, projection.Visible, projection.PublicStatus,
+			projection.StatusRank, projection.Score, projection.QueueScore, projection.QueueNMC,
+			projection.PaymentRisk, projection.VendorRisk, projection.Vendors, projection.VendorSort,
+			published, lotNumber, settings.Fingerprint); err != nil {
+			return fmt.Errorf("saving tender list projection: %w", err)
+		}
+	}
+	return nil
 }
 
 const tenderListJSONNull = "null"
