@@ -127,9 +127,9 @@ Kubernetes создаст отдельный Job и pod. Проверить хо
 
 ### Первый выпуск в ai-forge
 
-1. Подготовить `Secret/ai-forge-meili-server` с полем `MEILI_MASTER_KEY` в namespace `ai-forge`. Релиз Meilisearch и постоянный том описаны в инфраструктурном репозитории Flux, файл `selectel/k8s-limits/workloads/meilisearch/chart-ai-forge.yaml`. Дождаться состояния Ready у `HelmRelease/meilisearch` и `StatefulSet/ai-forge-meilisearch`, состояния Bound у `PersistentVolumeClaim/ai-forge-meilisearch` и успешного ответа `GET /health` через Service.
-2. Через API ключей Meilisearch выпустить два ключа с ограничением на индекс из YAML. Поисковому ключу нужен `search`. Индексатору нужны `indexes.get`, `indexes.create`, `indexes.delete`, `documents.add`, `settings.update`, `tasks.get`, `stats.get` и `search`. Передать значения обычным для окружения способом в Secrets из таблицы. Не публиковать ответ API управления ключами в логах CI.
-3. Выпустить приложение с `matchingWorkers: 0`. Штатный hook `ai-forge-agent-init` применяет миграции. Для ключей новых LLM-стадий указать `keyFile`. Нужны доступ агента к NeuralProxy и конвертеру, доступ конвертера к подписанному S3 GET и доступ агента к карточкам store.softline.ru.
+1. Flux управляет HelmRelease и тремя Secret в namespace `ai-forge`. В каталоге `selectel/k8s-limits/workloads/meilisearch/` инфраструктурного репозитория находятся `chart-ai-forge.yaml` (релиз и том) и `secrets-ai-forge.yaml` (мастер-ключ сервера и два ключа доступа к `products`). Дождаться состояния Ready у `HelmRelease/meilisearch` и `StatefulSet/ai-forge-meilisearch`, состояния Bound у `PersistentVolumeClaim/ai-forge-meilisearch` и успешного ответа `GET /health` через Service.
+2. При установке на пустой том проверить наличие в Meilisearch обоих API-ключей с UID из аннотаций `ai-forge/managed-meili-key-uid` в Secret. Отсутствующий UID зарегистрировать через API управления ключами с тем же мастер-ключом, индексом `products` и `expiresAt: null`. Поисковому ключу нужен `search`. Индексатору нужны `indexes.get`, `indexes.create`, `indexes.delete`, `documents.add`, `settings.update`, `tasks.get`, `stats.get` и `search`. Сверить полученные значения с Secret без вывода в логи. При обычном обновлении с сохранённым томом ключи уже зарегистрированы.
+3. Выпустить приложение с `matchingWorkers: 0`. Штатный hook `ai-forge-agent-init` применяет миграции. Перед включением воркеров настроить ключи трёх LLM-стадий через `llmStages.*.keyFile` или `llmStages.*.key`. Нужны доступ агента к NeuralProxy и конвертеру, доступ конвертера к подписанному S3 GET и доступ агента к карточкам store.softline.ru.
 4. Дождаться завершения каталожного импорта и на время индексирования отложить новые ручные импорты. Запустить `catalog_search_index` из пайплайна текущей основной ветки. Job сверяет версию конфигурации агента и ожидает успешного завершения операций Meilisearch. Ключ эмбеддингов служит для REST-вызова OpenRouter от Meilisearch. Проверяются число действующих карточек и векторов, точный артикул (при наличии) и гибридный поиск. Пустой источник, таймаут или ошибка эмбеддера оставляют индекс неготовым. У повторной полной загрузки есть стоимость эмбеддингов. Перезапускать её при остановленном подборе.
 5. После успешного завершения Job выпустить новую неизменяемую конфигурацию с нужным числом воркеров, для пилота — 1. Перед взятием первого задания агент проверяет выдачу новым поисковым ключом. Квалификация и сбор продолжают работать со своими настройками.
 
@@ -137,7 +137,7 @@ Kubernetes создаст отдельный Job и pod. Проверить хо
 | --- | --- | --- |
 | `ai-forge-meili-server` | `MEILI_MASTER_KEY` | StatefulSet Meilisearch |
 | `ai-forge-matching-indexer` | `index-key` | Job индекса |
-| `ai-forge-matching-agent` | `search-key`, `llm-key` (либо отдельные файлы для стадий) | Воркеры подбора |
+| `ai-forge-matching-agent` | `search-key` | Воркеры подбора |
 
 Для старой конфигурации с выключенными воркерами монтирование поискового Secret агента необязательно. Основные статусы сборки и действующий идентификатор каталога сохраняются в таблице `catalog_search_index`.
 
