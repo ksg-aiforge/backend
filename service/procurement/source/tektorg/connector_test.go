@@ -110,8 +110,18 @@ func TestLotUnitsBecomeItems(t *testing.T) {
 	require.Len(t, items, 2)
 	require.Equal(t, "Рукав пожарный напорный 77мм 1,6 МПа с головками ГР-80 (скатка 20м)", items[0].Name)
 	require.Equal(t, "22.19.30.137", items[0].OKPD2)
-	require.Equal(t, "796", items[0].Unit)
+	require.Equal(t, "шт", items[0].Unit)
+	require.Equal(t, "964067-1", items[0].ID)
+	require.Equal(t, "964067-2", items[1].ID)
 	require.NotNil(t, items[0].Quantity)
 	require.Equal(t, "18", *items[0].Quantity)
 	require.Equal(t, "50", *items[1].Quantity)
+}
+
+func TestUnitNameByOKEI(t *testing.T) {
+	require.Equal(t, "кг", unitName("166"))
+	require.Equal(t, "м²", unitName("055"))
+	require.Equal(t, "усл. ед.", unitName(" 876 "))
+	require.Equal(t, "ОКЕИ 999", unitName("999"))
+	require.Empty(t, unitName(""))
 }
