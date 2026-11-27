@@ -120,13 +120,21 @@ func configuredSources() map[string]connectorDefinition {
 
 func validateSources(config ProcurementConfig) error {
 	definitions := configuredSources()
-	if !config.AllowPartialSources && len(config.Sources) != len(definitions) {
-		return errors.New("procurement.sources must include all nine sources")
-	}
-
+	configured := make(map[string]bool, len(config.Sources))
 	for _, item := range config.Sources {
 		if _, exists := definitions[item.ID]; !exists {
 			return fmt.Errorf("unknown procurement source %q", item.ID)
+		}
+		configured[item.ID] = true
+	}
+
+	if config.AllowPartialSources {
+		return nil
+	}
+	for id := range definitions {
+		// b2bcenter is optional so existing deployments with the original eight sources keep starting.
+		if id != b2bcenter.ID && !configured[id] {
+			return errors.New("procurement.sources must include all eight required sources (b2bcenter is optional)")
 		}
 	}
 

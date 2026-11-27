@@ -93,8 +93,10 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 	}
 
 	card := entities.ProcurementCard{
-		ProcurementSummary:  summary,
-		AttachmentsComplete: true,
+		ProcurementSummary: summary,
+		// Documents are shown to registered users only, so "no public files" does not mean "no documents".
+		// Incomplete attachments keep tenderHasTechSpec undefined instead of concluding that there is no spec.
+		AttachmentsComplete: false,
 		Kind:                parsed.kind,
 		Organizer:           entities.ProcurementParty{Name: parsed.organizer},
 		Currency:            parsed.currency,
@@ -111,7 +113,8 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 		card.Lots = []entities.ProcurementLot{lot}
 	}
 	if total > len(items) {
-		// The market-next positions table is paginated and only its first page is read.
+		// The market-next positions table is paginated and only its first page is read. Card.Partial is not
+		// set: the manager rejects partial cards of every source except clickmarket, so the gap is recorded here.
 		card.Properties["positionsTotal"] = strconv.Itoa(total)
 		card.Properties["positionsRead"] = strconv.Itoa(len(items))
 	}
@@ -132,7 +135,7 @@ func (c *Connector) fetchHTML(ctx context.Context, card *source.Card, address *u
 
 // normalizeStatus maps the stage shown on the card. Unrecognized stages stay unknown rather than guessed.
 func normalizeStatus(original string) entities.ProcurementStatus {
-	text := strings.ToLower(strings.ReplaceAll(original, "ё", "е"))
+	text := strings.ReplaceAll(strings.ToLower(original), "ё", "е")
 	switch {
 	case text == "":
 		return entities.ProcurementStatusUnknown

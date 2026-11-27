@@ -26,9 +26,13 @@ const (
 	searchLimit = "20"
 )
 
-// searchQueries is the fixed software-related query set. A guest cannot page the search API
-// (every page returns the same newest records), so one List call reads the newest records of one query.
+// searchQueries is the fixed query set. The first, empty query has no text filter: the API then honours
+// sort=date_desc and returns the 20 newest purchases of all categories, which is the freshness channel
+// for incremental polls. With a non-empty query the API ignores sort=date_desc and returns the 20 most
+// relevant records instead, so the software queries only add relevant records and do not follow publication order.
+// A guest cannot page the search API (every page returns the same records), so each query yields at most 20 records.
 var searchQueries = []string{
+	"",
 	"программное обеспечение", "лицензия", "лицензии на программное обеспечение", "подписка",
 	"право использования программы", "неисключительные права", "продление лицензий", "антивирус",
 	"1С", "Kaspersky", "Касперского", "Microsoft", "Контур", "СКЗИ", "сертификат ЭЦП",
@@ -50,25 +54,30 @@ func New(client *http.Client, endpoint *url.URL) *Connector {
 }
 
 // Capabilities: each poll rereads the same bounded query set, so known records are not reported as updated
-// and publication order across queries is not monotonic; the cursor is the stable query index.
+// and publication order across queries is not monotonic; the cursor is the stable query position.
 func (c *Connector) Capabilities() source.Capabilities {
 	return source.Capabilities{StableCursor: true}
 }
 
-// List reads the newest actual purchases of one search query. The cursor is the index of that query.
+// List reads up to 20 records of one search query; the cursor is its 1-based position in searchQueries.
+// An unreadable or out-of-range cursor (for example after the query set changed) restarts from the first query.
 // From, To and PublishedSince are not used: the API has no date filter and a poll always covers the query set.
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
-	index, err := queryIndex(query.Cursor)
-	if err != nil {
-		return source.ListPage{}, err
+	page, err := source.PageNumber(query.Cursor)
+	if err != nil || page > len(searchQueries) {
+		page = 1
 	}
 
 	address := c.endpoint.JoinPath(searchPath)
-	address.RawQuery = url.Values{
-		"query": {searchQueries[index]}, "fz_type": {"all"}, "company_type": {"2"},
-		"mod_derivatives": {"false"}, "mod_phrase": {"false"}, "page_size": {searchLimit},
-		"sort": {"date_desc"}, "macro_trade_type": {"buy"}, "tab": {"actual"}, "is_seo": {"0"},
-	}.Encode()
+	values := url.Values{
+		"fz_type": {"all"}, "company_type": {"2"}, "mod_derivatives": {"false"}, "mod_phrase": {"false"},
+		"page_size": {searchLimit}, "sort": {"date_desc"}, "macro_trade_type": {"buy"}, "tab": {"actual"},
+		"is_seo": {"0"},
+	}
+	if text := searchQueries[page-1]; text != "" {
+		values.Set("query", text)
+	}
+	address.RawQuery = values.Encode()
 	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: address})
 	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
 	if err != nil {
@@ -81,42 +90,48 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	}
 	seen := make(map[int64]bool, len(*response.Trades))
 	for _, record := range *response.Trades {
-		if seen[record.ID] {
+		summary, ok := c.summary(record)
+		if !ok || seen[record.ID] {
 			continue
 		}
-		summary, summaryErr := c.summary(record)
-		if summaryErr != nil {
-			return result, summaryErr
+		if summary.PublishedAt == nil {
+			// An undated record would fail the whole poll, so take the date from its card, as roseltorg does.
+			dated, dateErr := c.publicationDate(ctx, summary)
+			if dateErr != nil {
+				return result, dateErr
+			}
+			if dated == nil {
+				continue
+			}
+			summary.PublishedAt = dated
 		}
 		seen[record.ID] = true
 		result.Observations = append(result.Observations, summary)
 	}
-
-	if index+1 >= len(searchQueries) {
-		result.End = true
-	} else {
-		result.NextCursor = strconv.Itoa(index + 1)
-	}
+	result.SetPageBoundary(page, page >= len(searchQueries))
 
 	return result, nil
 }
 
-func queryIndex(cursor string) (int, error) {
-	if cursor == "" {
-		return 0, nil
-	}
-	index, err := strconv.Atoi(cursor)
-	if err != nil || index < 0 || index >= len(searchQueries) {
-		return 0, errors.New("invalid B2B-Center query cursor")
+func (c *Connector) publicationDate(ctx context.Context, summary entities.ProcurementSummary) (*time.Time, error) {
+	card, err := c.Card(ctx, source.CardQuery{Key: summary.Key, CardURL: summary.CardURL, Summary: summary})
+	if err != nil {
+		var response *source.HTTPError
+		if errors.As(err, &response) && (response.Status == http.StatusNotFound || response.Status == http.StatusGone) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("reading B2B-Center procurement %s publication date: %w", summary.Number, err)
 	}
 
-	return index, nil
+	return card.Record.PublishedAt, nil
 }
 
-func (c *Connector) summary(record trade) (entities.ProcurementSummary, error) {
+// summary reports false for a record with a foreign host, a path without its own ID, or a missing ID.
+func (c *Connector) summary(record trade) (entities.ProcurementSummary, bool) {
 	cardURL, err := c.cardURL(record.URL)
 	if err != nil || record.ID <= 0 || !strings.HasSuffix(strings.TrimSuffix(cardURL.Path, "/"), "-"+strconv.FormatInt(record.ID, 10)) {
-		return entities.ProcurementSummary{}, errors.New("B2B-Center list contains a procedure without a valid ID or URL")
+		return entities.ProcurementSummary{}, false
 	}
 	id := strconv.FormatInt(record.ID, 10)
 	deadline := source.ParseMoscowDate(record.Deadline)
@@ -134,7 +149,7 @@ func (c *Connector) summary(record trade) (entities.ProcurementSummary, error) {
 		PublishedAt:  source.ParseMoscowDate(record.Published),
 		Deadline:     deadline,
 		CustomerName: strings.Join(strings.Fields(html.UnescapeString(record.Organizer)), " "),
-	}, nil
+	}, true
 }
 
 // cardURL makes the list link absolute on the configured host and drops the tracking fragment.

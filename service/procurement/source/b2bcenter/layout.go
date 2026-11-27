@@ -110,15 +110,13 @@ func parsePositionsClassic(root *html.Node) []entities.ProcurementItem {
 // parseNext reads the /app/market-next/ page, which is server-rendered with stable data-xid markers.
 func parseNext(root *html.Node) page {
 	result := page{props: make(map[string]string)}
-	if h1 := firstElement(root, func(n *html.Node) bool { return source.HasClass(n, "trade-header-title") }); h1 != nil {
-		result.title = source.Text(h1)
-	}
+	result.title = source.Text(source.FirstClass(root, "trade-header-title"))
 	if id := byXID(root, "trade-id"); id != nil {
 		if match := numberPattern.FindStringSubmatch(source.Text(id)); match != nil {
 			result.number = match[2]
 		}
 	}
-	if step := firstElement(root, func(n *html.Node) bool { return source.HasClass(n, "cds-steps__item--current") }); step != nil {
+	if step := source.FirstClass(root, "cds-steps__item--current"); step != nil {
 		result.status = source.Text(source.FirstClass(step, "cds-steps__item-title"))
 	}
 	if link := byXID(root, "organizer-information-firm-link"); link != nil {
