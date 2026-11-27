@@ -1,6 +1,9 @@
 package entities
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 type QualificationState string
 type QualificationVerdict string
@@ -43,6 +46,7 @@ const (
 	QualificationUnverifiedFinding   QualificationReasonCode = "unverified_finding"
 	QualificationNotEvaluated        QualificationReasonCode = "not_evaluated"
 	QualificationPendingCard         QualificationReasonCode = "pending_card"
+	QualificationPendingDocuments    QualificationReasonCode = "pending_documents"
 	QualificationPriceAbsent         QualificationReasonCode = "price_absent"
 	QualificationLegacyReason        QualificationReasonCode = "legacy_unspecified"
 )
@@ -84,19 +88,34 @@ type QualificationAdmission struct {
 }
 
 type QualificationDocument struct {
-	File   ProcurementFile    `json:"file"`
-	Object *ProcurementObject `json:"object,omitempty"`
-	State  string             `json:"state"`
+	File       ProcurementFile    `json:"file"`
+	Object     *ProcurementObject `json:"object,omitempty"`
+	State      string             `json:"state"`
+	Refreshing bool               `json:"-"`
 }
 
 type QualificationInput struct {
 	Key             ProcurementKey          `json:"key"`
 	Card            ProcurementCard         `json:"card"`
 	CardVersion     string                  `json:"cardVersion"`
+	CardRefreshing  bool                    `json:"-"`
+	CardUnavailable bool                    `json:"cardUnavailable,omitempty"`
 	Documents       []QualificationDocument `json:"documents"`
 	Version         string                  `json:"-"`
 	PipelineVersion string                  `json:"pipelineVersion"`
 	LeaseToken      string                  `json:"-"`
 	LeaseUntil      time.Time               `json:"-"`
 	Attempts        int                     `json:"-"`
+}
+
+func (i QualificationInput) WaitingForImport() bool {
+	if i.Card.Status == ProcurementStatusClosed || i.CardUnavailable {
+		return false
+	}
+	if i.CardRefreshing || i.CardVersion == "" {
+		return true
+	}
+	return slices.ContainsFunc(i.Documents, func(doc QualificationDocument) bool {
+		return doc.Refreshing || doc.State == "pending" || doc.State == "missing"
+	})
 }

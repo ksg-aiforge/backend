@@ -253,3 +253,54 @@ func (f qualificationModelFunc) Assess(
 
 	return f(ctx, req)
 }
+
+func TestQualificationSkipsExternalCallsBeforeImportCompletes(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		evaluation  entities.QualificationEvaluationState
+	}{
+		{"attachment still loading", "pending", entities.QualificationEvaluationPending},
+		{"attachment cannot be found yet", "missing", entities.QualificationEvaluationPending},
+		{"attachment unavailable at source", "unavailable", entities.QualificationEvaluationCurrent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := entities.QualificationInput{
+				CardVersion: "card-v1",
+				Card: entities.ProcurementCard{
+					ProcurementSummary: entities.ProcurementSummary{
+						Title: "Поставка программного обеспечения", Status: entities.ProcurementStatusOpen,
+					},
+				},
+				Documents: []entities.QualificationDocument{
+					{File: entities.ProcurementFile{ID: "one"}, State: qualificationDocumentReady,
+						Object: &entities.ProcurementObject{SHA256: "doc-v1"}},
+					{File: entities.ProcurementFile{ID: "two"}, State: tc.state},
+				},
+			}
+			extractions, modelCalls := 0, 0
+			extractor := qualificationDocumentExtractor(func(
+				_ context.Context, doc entities.QualificationDocument,
+			) (qualification.DocumentText, error) {
+
+				extractions++
+				return qualification.DocumentText{File: doc, Text: "Текст приложения"}, nil
+			})
+			model := qualificationModelFunc(func(
+				context.Context, qualification.ModelRequest,
+			) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+				modelCalls++
+				return nil, qualification.ModelUsage{}, nil
+			})
+			m := NewQualificationManager(nil, extractor, model, "test", slog.New(slog.DiscardHandler))
+			got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
+			require.Zero(t, modelCalls)
+			if tc.evaluation == entities.QualificationEvaluationPending {
+				require.Zero(t, extractions)
+			}
+			require.False(t, retry)
+			require.Equal(t, entities.QualificationReview, got.State)
+			require.Equal(t, tc.evaluation, got.EvaluationState)
+		})
+	}
+}

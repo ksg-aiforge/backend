@@ -47,6 +47,9 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 			if err != nil {
 				return err
 			}
+			if input.WaitingForImport() {
+				continue
+			}
 			if err = s.scheduleQualificationInput(ctx, input); err != nil {
 				return err
 			}
@@ -65,15 +68,19 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 }
 
 func (s *Storage) scheduleQualificationInput(ctx context.Context, input entities.QualificationInput) error {
+	ready := !input.WaitingForImport()
 	_, err := s.connection(ctx).ExecContext(ctx, `
 		INSERT INTO procurement_qualification (source, external_id, input_version, pipeline_version, retry_at)
-		VALUES ($1, $2, $3, $4, now())
+		VALUES ($1, $2, $3, $4, CASE WHEN $5::BOOL THEN now() END)
 		ON CONFLICT (source, external_id) DO UPDATE SET
 			input_version = excluded.input_version, pipeline_version = excluded.pipeline_version,
-			retry_at = now(), attempts = 0, lease_token = NULL, lease_until = NULL, admission = NULL
+			retry_at = excluded.retry_at, attempts = 0, lease_token = NULL, lease_until = NULL, admission = NULL
 		WHERE procurement_qualification.input_version <> excluded.input_version
 		   OR procurement_qualification.pipeline_version <> excluded.pipeline_version
-	`, input.Key.Source, input.Key.ExternalID, input.Version, input.PipelineVersion)
+		   OR ($5 AND procurement_qualification.retry_at IS NULL
+		          AND procurement_qualification.admission IS NULL AND procurement_qualification.attempts = 0)
+		   OR (NOT $5 AND procurement_qualification.retry_at IS NOT NULL)
+	`, input.Key.Source, input.Key.ExternalID, input.Version, input.PipelineVersion, ready)
 	if err != nil {
 		return fmt.Errorf("scheduling procurement qualification: %w", err)
 	}
@@ -94,10 +101,19 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 		}
 		err := s.connection(ctx).GetContext(ctx, &row, `
 			WITH due AS (
-				SELECT source, external_id FROM procurement_qualification
-				WHERE pipeline_version = $1 AND retry_at <= now() AND attempts < 3
-				  AND (lease_until IS NULL OR lease_until <= now())
-				ORDER BY retry_at, source, external_id LIMIT 1
+				SELECT q.source, q.external_id FROM procurement_qualification q
+				JOIN procurement p USING (source, external_id)
+				WHERE q.pipeline_version = $1 AND q.retry_at <= now() AND q.attempts < 3
+				  AND (q.lease_until IS NULL OR q.lease_until <= now())
+				  AND (p.status = 'closed' OR NOT EXISTS (
+				    SELECT 1 FROM procurement_work w
+				    WHERE (w.source,w.external_id)=(q.source,q.external_id) AND w.retry_at IS NOT NULL
+				      AND (w.stage='card' OR (w.stage='attachment' AND EXISTS (
+				        SELECT 1 FROM procurement_file f
+				        WHERE (f.source,f.external_id,f.file_key)=(w.source,w.external_id,w.file_key) AND f.active
+				      )))
+				  ))
+				ORDER BY q.retry_at, q.source, q.external_id LIMIT 1
 			)
 			UPDATE procurement_qualification q SET
 				lease_token = $2, lease_until = now() + INTERVAL '4 minutes', attempts = q.attempts + 1
@@ -114,7 +130,7 @@ func (s *Storage) ClaimQualification(ctx context.Context, version string) (*enti
 		if err != nil {
 			return err
 		}
-		if current.Version != row.InputVersion {
+		if current.Version != row.InputVersion || current.WaitingForImport() {
 			return s.scheduleQualificationInput(ctx, current)
 		}
 		current.LeaseToken, current.LeaseUntil, current.Attempts = token, row.LeaseUntil, row.Attempts
@@ -218,14 +234,17 @@ func (s *Storage) qualificationInput(
 ) (entities.QualificationInput, error) {
 
 	var row struct {
-		Status      entities.ProcurementStatus `db:"status"`
-		CardVersion string                     `db:"card_version"`
-		Card        []byte                     `db:"card"`
+		Status          entities.ProcurementStatus `db:"status"`
+		CardVersion     string                     `db:"card_version"`
+		Card            []byte                     `db:"card"`
+		Summary         []byte                     `db:"summary"`
+		CardRefreshing  bool                       `db:"card_refreshing"`
+		CardUnavailable bool                       `db:"card_unavailable"`
 	}
 	err := s.connection(ctx).GetContext(ctx, &row, `
-		SELECT p.status,
-			CASE WHEN w.source IS NULL THEN coalesce(v.hash, '') ELSE '' END AS card_version,
-			CASE WHEN w.source IS NULL THEN coalesce(v.card, p.summary) ELSE p.summary END AS card
+		SELECT p.status, coalesce(v.hash, '') AS card_version, coalesce(v.card, p.summary) AS card,
+			p.summary, w.retry_at IS NOT NULL AS card_refreshing,
+			(w.source IS NOT NULL AND w.retry_at IS NULL AND w.last_error IS NOT NULL) AS card_unavailable
 		FROM procurement p
 		LEFT JOIN procurement_card_version v
 		  ON (v.source, v.external_id, v.hash) = (p.source, p.external_id, p.card_hash)
@@ -236,7 +255,10 @@ func (s *Storage) qualificationInput(
 	if err != nil {
 		return entities.QualificationInput{}, fmt.Errorf("reading qualification card: %w", err)
 	}
-	input := entities.QualificationInput{Key: key, CardVersion: row.CardVersion, PipelineVersion: pipeline}
+	input := entities.QualificationInput{
+		Key: key, CardVersion: row.CardVersion, PipelineVersion: pipeline,
+		CardRefreshing: row.CardRefreshing, CardUnavailable: row.CardUnavailable,
+	}
 	if err = json.Unmarshal(row.Card, &input.Card); err != nil {
 		return input, fmt.Errorf("decoding qualification card: %w", err)
 	}
@@ -256,11 +278,14 @@ func (s *Storage) qualificationInput(
 	for i := range stable.Documents {
 		stable.Documents[i].File.URL = unsignedURL(stable.Documents[i].File.URL)
 	}
+	// A changed listing invalidates results immediately. Periodic refresh leases are not evidence changes.
 	payload, err := json.Marshal(struct {
 		Input   entities.QualificationInput `json:"input"`
+		Summary json.RawMessage             `json:"summary"`
 		Expired bool                        `json:"expired"`
 	}{
 		Input:   stable,
+		Summary: json.RawMessage(row.Summary),
 		Expired: stable.Card.Deadline != nil && !stable.Card.Deadline.After(time.Now()),
 	})
 	if err != nil {
@@ -275,17 +300,18 @@ func (s *Storage) qualificationDocuments(
 ) ([]entities.QualificationDocument, error) {
 
 	var rows []struct {
-		File   []byte `db:"file"`
-		Object []byte `db:"object"`
-		State  string `db:"state"`
+		File       []byte `db:"file"`
+		Object     []byte `db:"object"`
+		State      string `db:"state"`
+		Refreshing bool   `db:"refreshing"`
 	}
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
-		SELECT f.file, coalesce(v.object, '{}'::JSONB) AS object,
+		SELECT f.file, coalesce(v.object, '{}'::JSONB) AS object, w.retry_at IS NOT NULL AS refreshing,
 			CASE
-				WHEN w.file_key IS NOT NULL AND w.retry_at IS NOT NULL THEN 'pending'
-				WHEN w.file_key IS NOT NULL THEN 'unavailable'
-				WHEN v.hash IS NULL THEN 'missing'
-				ELSE 'ready'
+				WHEN w.file_key IS NOT NULL AND w.retry_at IS NULL THEN 'unavailable'
+				WHEN v.hash IS NOT NULL THEN 'ready'
+				WHEN w.retry_at IS NOT NULL THEN 'pending'
+				ELSE 'missing'
 			END AS state
 		FROM procurement_file f
 		LEFT JOIN procurement_file_version v
@@ -299,7 +325,7 @@ func (s *Storage) qualificationDocuments(
 	}
 	byID := make(map[string]entities.QualificationDocument, len(rows))
 	for _, row := range rows {
-		doc := entities.QualificationDocument{State: row.State}
+		doc := entities.QualificationDocument{State: row.State, Refreshing: row.Refreshing}
 		if err = json.Unmarshal(row.File, &doc.File); err != nil {
 			return nil, fmt.Errorf("decoding attachment metadata: %w", err)
 		}

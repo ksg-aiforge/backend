@@ -88,7 +88,7 @@ func (m *QualificationManager) qualifyUnit(
 
 	facts := qualificationCardFacts(unit)
 	initial := qualification.Decide(facts)
-	if unit.CardVersion == "" {
+	if unit.WaitingForImport() || unit.CardUnavailable {
 		return pendingQualification(unit, initial), false
 	}
 	if unit.Card.Status != entities.ProcurementStatusOpen || facts.StatusConflict ||
@@ -99,8 +99,11 @@ func (m *QualificationManager) qualifyUnit(
 	}
 	docs, ok := m.extractDocuments(ctx, unit, texts)
 	evidence := qualification.BuildEvidence(unit, docs)
-	modelOK := m.assessEvidence(ctx, &facts, evidence)
-	if !evidence.Complete {
+	modelOK := true
+	if evidence.Complete {
+		modelOK = m.assessEvidence(ctx, &facts, evidence)
+	} else {
+		facts = qualification.ApplyFindings(facts, evidence, nil)
 		if evidence.Issue == entities.QualificationTruncatedEvidence {
 			describeUnknown(&facts, evidence.Issue, " Часть текста не вошла в объём проверки.")
 		} else {
@@ -272,13 +275,24 @@ func pendingQualification(
 	result.EvaluationState = entities.QualificationEvaluationPending
 	result.State, result.Selection = entities.QualificationReview, entities.QualificationNone
 	result.Reason = "Текущая версия закупки ещё не проверена."
-	if input.CardVersion == "" {
+	reason := entities.QualificationPendingCard
+	switch {
+	case input.CardUnavailable:
+		result.EvaluationState = entities.QualificationEvaluationCurrent
+		result.Reason = "Актуальная карточка закупки недоступна на площадке."
+		reason = entities.QualificationIncompleteSource
+	case input.CardVersion == "":
 		result.Reason = "Полная карточка закупки ещё не загружена."
+	case input.CardRefreshing:
+		result.Reason = "Карточка закупки ожидает обновления с площадки."
+	case input.WaitingForImport():
+		result.Reason = "Ожидается загрузка или обновление вложений закупки."
+		reason = entities.QualificationPendingDocuments
 	}
 	for i := range result.Conditions {
 		check := &result.Conditions[i]
 		if check.Verdict == entities.QualificationUnknown && check.ReasonCode == entities.QualificationMissingEvidence {
-			check.ReasonCode = entities.QualificationPendingCard
+			check.ReasonCode = reason
 			check.Note += " " + result.Reason
 		}
 	}

@@ -210,7 +210,7 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 		return result, err
 	}
 	record.URL = address.String()
-	record.Files = publicFiles(root, address)
+	record.Files = publicFiles(root, address, record.Lots[0].ID)
 	record.AttachmentsComplete = true
 	result.Record = record
 
@@ -321,7 +321,9 @@ func parseLot(root *html.Node, query source.CardQuery) (entities.ProcurementCard
 	}
 
 	record.Number, record.Currency = number, "RUB"
-	record.Lots = []entities.ProcurementLot{{ID: lot, Number: lot, Subject: record.Title}}
+	record.Lots = []entities.ProcurementLot{{
+		ID: lot, Number: lot, Subject: record.Title, Items: parseLotItems(root, lot),
+	}}
 	record.Properties = make(map[string]string)
 	for node := range source.Elements(root, "h3") {
 		if !source.HasClass(node, "lot-common-info__headline") || node.Parent == nil {
@@ -401,16 +403,61 @@ func parseLotDate(value string) *time.Time {
 	return &utc
 }
 
-func publicFiles(root *html.Node, address *url.URL) []entities.ProcurementFile {
+func parseLotItems(root *html.Node, lot string) []entities.ProcurementItem {
+	var itemsRoot *html.Node
+	hasLotIDs := false
+	for node := range source.Elements(root, "div") {
+		if !source.HasClass(node, "lot-units__list") {
+			continue
+		}
+		if source.Attr(node, "id") != "" {
+			hasLotIDs = true
+			if source.Attr(node, "id") == "lot-units-list-wrapper-"+lot {
+				itemsRoot = node
+				break
+			}
+		}
+	}
+	if itemsRoot == nil && !hasLotIDs {
+		itemsRoot = source.FirstClass(root, "lot-units__list")
+	}
+	if itemsRoot == nil {
+		return nil
+	}
+
+	var items []entities.ProcurementItem
+	for node := range source.Elements(itemsRoot, "div") {
+		if !source.HasClass(node, "lot-units__item") {
+			continue
+		}
+		name := source.Text(source.FirstClass(node, "lot-unit__name"))
+		if name == "" {
+			continue
+		}
+		item := entities.ProcurementItem{Name: name, Unit: source.Text(source.FirstClass(node, "lot-unit__okei"))}
+		if quantity := source.Text(source.FirstClass(node, "lot-unit__quantity")); quantity != "" {
+			item.Quantity = &quantity
+		}
+		items = append(items, item)
+	}
+
+	return items
+}
+
+func publicFiles(root *html.Node, address *url.URL, lot string) []entities.ProcurementFile {
 	seen := make(map[string]bool)
 	var files []entities.ProcurementFile
 	for node := range source.Elements(root, "a") {
 		ref := source.Attr(node, "href")
-		if ref == "" || !strings.Contains(ref, "/procedure/") {
+		if ref == "" {
 			continue
 		}
 		parsed, err := address.Parse(ref)
-		if err != nil || parsed.Host != address.Host || seen[parsed.String()] {
+		if err != nil {
+			continue
+		}
+		fileID, ok := publicFileID(node, parsed, address)
+		if !ok || seen[parsed.String()] {
 			continue
 		}
 		extension := strings.ToLower(path.Ext(parsed.Path))
@@ -418,10 +465,30 @@ func publicFiles(root *html.Node, address *url.URL) []entities.ProcurementFile {
 		case ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".zip":
 			seen[parsed.String()] = true
 			files = append(files, entities.ProcurementFile{
-				ID: path.Base(parsed.Path), URL: parsed.String(), Name: source.Text(node),
+				ID: fileID, LotID: lot, URL: parsed.String(), Name: source.Text(node),
 			})
 		}
 	}
 
 	return files
+}
+
+func publicFileID(node *html.Node, file, card *url.URL) (string, bool) {
+	if file.User != nil {
+		return "", false
+	}
+	if file.Scheme == card.Scheme && file.Host == card.Host && strings.Contains(file.Path, "/procedure/") {
+		return path.Base(file.Path), true
+	}
+	if file.Scheme != "https" || file.Host != "com.roseltorg.ru" || !source.HasClass(node, "lot-docs__file") {
+		return "", false
+	}
+	parts := strings.Split(strings.Trim(file.Path, "/"), "/")
+	if len(parts) != 8 || parts[0] != "file" || parts[1] != "get" || parts[2] != "t" || parts[3] == "" ||
+		parts[4] != "id" || parts[5] == "" || parts[6] != "name" || parts[7] == "" {
+
+		return "", false
+	}
+
+	return parts[5], true
 }

@@ -22,7 +22,7 @@ const (
 var money = regexp.MustCompile(`^[0-9]+(?:[.,][0-9]{1,2})?$`)
 
 const softwareProduct = `(?:kaspersky endpoint security|касперский endpoint security|ptaf(?: ngfw)?|` +
-	`astra linux|астра линукс|firewall checkpoint)`
+	`astra linux|астра линукс|firewall checkpoint|pix robotics)`
 
 var softwareProductSubject = regexp.MustCompile(
 	`^(?:(?:(?:поставка|продление|закупка|приобретение) )?лицензи[яиюй] (?:на )?)?` +
@@ -33,7 +33,8 @@ var softwareProductMention = regexp.MustCompile(`(?:^[[:space:]]*|[[:space:][:pu
 	softwareProduct + `(?:[[:space:][:punct:]]|$)`)
 
 var softwareRightsSubject = regexp.MustCompile(
-	`^(?:услуга по )?предоставлени[ею] (?:неисключительных )?прав на по(?:[[:space:][:punct:]]|$)`,
+	`^(?:услуга по )?предоставлени[ею] (?:неисключительных )?прав(?:а)? на ` +
+		`(?:использование )?(?:по|программного обеспечения)(?:[[:space:][:punct:]]|$)`,
 )
 
 func CheckCard(card entities.ProcurementCard, at time.Time) entities.QualificationFacts {
@@ -108,6 +109,7 @@ func nonSoftwareSubject(value string) bool {
 		return false
 	}
 	return strings.HasPrefix(text, "замена линолеума") ||
+		strings.HasPrefix(text, "ремонт кровел") ||
 		strings.HasPrefix(text, "продажа аккумуляторн") ||
 		strings.HasPrefix(text, "методическая литература")
 }

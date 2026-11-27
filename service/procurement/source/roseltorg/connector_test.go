@@ -84,6 +84,75 @@ func TestCardRecognizesOpenForSubmissions(t *testing.T) {
 	require.Equal(t, "Не предусмотрено", card.Record.Properties["Обеспечение заявки"])
 }
 
+func TestCardReadsLotPositionsAndPublicDocuments(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<h1 class="lot-expand-text__text">Test lot</h1>
+			<div class="lot-units__list">
+				<div class="lot-units__item">
+					<div class="lot-unit__name">Предоставление права на использование программного обеспечения сканер уязвимостей</div>
+					<div class="lot-unit__quantity">1984</div>
+					<div class="lot-unit__okei">шт</div>
+				</div>
+			</div>
+			<nav><a href="/imuschestvo/akcii-i-cennye-bumagi/prava-polzovaniya-i-litsenzii">Права пользования и лицензии</a></nav>
+			<a href="/documents/navigation.pdf">Navigation PDF</a>
+			<div class="lot-docs" id="documents"><a class="lot-docs__file file-docx"
+				href="https://com.roseltorg.ru/file/get/t/LotDocuments/id/4615651/name/requirements.docx">Requirements</a>
+				<a class="lot-docs__file file-docx"
+				href="https://com.roseltorg.ru/file/get/t/LotDocuments/id/4615652/name/requirements.docx">Requirements copy</a></div>`))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key: entities.ProcurementKey{Source: ID, ExternalID: "COM25112600125/1"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []entities.ProcurementItem{{
+		Name:     "Предоставление права на использование программного обеспечения сканер уязвимостей",
+		Quantity: ptr("1984"), Unit: "шт",
+	}}, card.Record.Lots[0].Items)
+	require.Equal(t, []entities.ProcurementFile{
+		{
+			ID: "4615651", LotID: "1", Name: "Requirements",
+			URL: "https://com.roseltorg.ru/file/get/t/LotDocuments/id/4615651/name/requirements.docx",
+		},
+		{
+			ID: "4615652", LotID: "1", Name: "Requirements copy",
+			URL: "https://com.roseltorg.ru/file/get/t/LotDocuments/id/4615652/name/requirements.docx",
+		},
+	}, card.Record.Files)
+}
+
+func TestCardReadsOnlyRequestedLotPositions(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<h1 class="lot-expand-text__text">Server procurement</h1>
+			<div id="lot-units-list-wrapper-1" class="lot-units__list">
+				<div class="lot-units__item"><div class="lot-unit__name">Сервер Supermicro GPU 4U Server 422GB-NR</div>
+					<div class="lot-unit__quantity">1</div><div class="lot-unit__okei">Штука</div></div>
+			</div>
+			<div id="lot-units-list-wrapper-2" class="lot-units__list">
+				<div class="lot-units__item"><div class="lot-unit__name">Related lot</div></div>
+			</div>`))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key: entities.ProcurementKey{Source: ID, ExternalID: "B2611261912256/1"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []entities.ProcurementItem{{
+		Name: "Сервер Supermicro GPU 4U Server 422GB-NR", Quantity: ptr("1"), Unit: "Штука",
+	}}, card.Record.Lots[0].Items)
+}
+
+func ptr(value string) *string {
+	return &value
+}
+
 func TestFilteredListReadsPublicationDateFromLot(t *testing.T) {
 	handler := http.NewServeMux()
 	handler.HandleFunc("GET /procedures/search", func(w http.ResponseWriter, r *http.Request) {
