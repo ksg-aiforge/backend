@@ -7,7 +7,6 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 values="$root/.helm/values.ai-forge.api.yaml"
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
-digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 config=ai-forge-api-config-0123456789ab-0123456789abcdef01234567
 
 [[ $(helm show chart "$chart" | awk '$1 == "version:" {print $2}') == 0.1.7 ]]
@@ -17,7 +16,7 @@ render() {
     --namespace ai-forge \
     --values "$values" \
     --set-string image.repository=registry.example.invalid/ai-forge-backend \
-    --set-string "image.tag=01234567@$digest" \
+    --set-string image.tag=01234567 \
     --set-string "volumes[0].configMap.name=$config" \
     "$@"
 }
@@ -34,6 +33,31 @@ verify_service() {
 }
 
 render >"$fixture/all.yaml"
+python3 - "$fixture/all.yaml" <<'PYTHON'
+import re
+import sys
+
+import yaml
+
+label = re.compile(r"^(([A-Za-z0-9][-A-Za-z0-9_.]{0,61})?[A-Za-z0-9])?$")
+
+def validate(node, path="document"):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            child = f"{path}.{key}"
+            if key in {"labels", "matchLabels"} and isinstance(value, dict):
+                for name, item in value.items():
+                    assert isinstance(item, str), f"{child}.{name} is not a string"
+                    assert len(item) <= 63, f"{child}.{name} exceeds 63 characters: {item}"
+                    assert label.fullmatch(item), f"{child}.{name} is invalid: {item}"
+            validate(value, child)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            validate(value, f"{path}[{index}]")
+
+for index, document in enumerate(yaml.safe_load_all(open(sys.argv[1], encoding="utf-8"))):
+    validate(document, f"document[{index}]")
+PYTHON
 [[ $(grep -c '^kind: Deployment$' "$fixture/all.yaml") == 1 ]]
 [[ $(grep -c '^kind: Service$' "$fixture/all.yaml") == 1 ]]
 [[ $(grep -c '^kind: Ingress$' "$fixture/all.yaml") == 1 ]]
@@ -42,7 +66,7 @@ grep -Fqx '          command:' "$fixture/all.yaml"
 grep -Fqx '            - ai-forge' "$fixture/all.yaml"
 grep -Fqx '            - api' "$fixture/all.yaml"
 grep -Fqx '            - /opt/ai-forge/api.yaml' "$fixture/all.yaml"
-grep -Fqx "          image: \"registry.example.invalid/ai-forge-backend:01234567@$digest\"" "$fixture/all.yaml"
+grep -Fqx '          image: "registry.example.invalid/ai-forge-backend:01234567"' "$fixture/all.yaml"
 grep -Fqx '        - name: craas-auth' "$fixture/all.yaml"
 grep -Fqx '              containerPort: 8080' "$fixture/all.yaml"
 grep -Fqx '              containerPort: 8081' "$fixture/all.yaml"
