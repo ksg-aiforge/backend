@@ -76,6 +76,24 @@ config_selectel:
     reports:
       dotenv: config.env
 
+config_api:
+  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
+  stage: config
+  tags:
+    - selectel
+  script:
+    - |
+      set -eu
+      if [ ! -s "${HELM_VALUES_FILE:-}" ]; then
+        echo "Set HELM_VALUES_FILE to a non-empty GitLab file variable" >&2
+        exit 1
+      fi
+      api_config_name="$(bash scripts/deploy/api_config.sh publish "$HELM_VALUES_FILE")"
+      printf 'API_CONFIG_NAME=%s\n' "$api_config_name" > api-config.env
+  artifacts:
+    reports:
+      dotenv: api-config.env
+
 deploy_selectel:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
   stage: deploy
@@ -112,6 +130,30 @@ deploy_selectel:
         --set-string "image.tag=$DOCKER_TAG" \
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
+
+deploy_api:
+  image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
+  stage: deploy
+  tags:
+    - selectel
+  needs:
+    - job: build_selectel
+      artifacts: true
+    - job: config_api
+      artifacts: true
+  resource_group: ai-forge-api
+  environment:
+    name: ai-forge/api
+  variables:
+    API_CHART: oci://cr.selcloud.ru/helm-chart/limits-chart
+    API_VALUES_FILE: .helm/values.ai-forge.api.yaml
+  script:
+    - |
+      set -eu
+      : "${SCR_USER:?Set the registry user}"
+      : "${SCR_PASS:?Set the registry password}"
+      printf '%s' "$SCR_PASS" | helm registry login cr.selcloud.ru --username "$SCR_USER" --password-stdin
+      bash scripts/deploy/api_release.sh
 
 # The agent deployment applies migrations before any catalog command opens the database.
 .catalog_job:

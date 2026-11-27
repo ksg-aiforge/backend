@@ -9,10 +9,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"gopkg.in/yaml.v3"
+
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
 	"git.limits.run/ksg/ai_forge/backend/storage/meilisearch"
-	"gopkg.in/yaml.v3"
 )
 
 func TestTenderReadSettingsMatchAgentVersions(t *testing.T) {
