@@ -127,7 +127,7 @@ Kubernetes создаст отдельный Job и pod. Проверить хо
 
 ### Первый выпуск в ai-forge
 
-1. Подготовить `Secret/ai-forge-meili-server` с полем `master-key` в существующем namespace `ai-forge`. Запустить ручное задание `deploy_meilisearch`. Проверить готовность Deployment, привязку PVC и готовый адрес Service `ai-forge-meilisearch`. Начальные requests и объём PVC заданы в `.helm/meilisearch.yaml`. Для проверки сохранности данных на стенде записать контрольный товар, пересоздать pod и прочитать его по тому же артикулу.
+1. Подготовить `Secret/ai-forge-meili-server` с полем `MEILI_MASTER_KEY` в namespace `ai-forge`. Релиз Meilisearch и постоянный том описаны в инфраструктурном репозитории Flux, файл `selectel/k8s-limits/workloads/meilisearch/chart-ai-forge.yaml`. Дождаться состояния Ready у `HelmRelease/meilisearch` и `StatefulSet/ai-forge-meilisearch`, состояния Bound у `PersistentVolumeClaim/ai-forge-meilisearch-data` и успешного ответа `GET /health` через Service.
 2. Через API ключей Meilisearch выпустить два ключа с ограничением на индекс из YAML. Поисковому ключу нужен `search`. Индексатору нужны `indexes.get`, `indexes.create`, `indexes.delete`, `documents.add`, `settings.update`, `tasks.get`, `stats.get` и `search`. Передать значения обычным для окружения способом в Secrets из таблицы. Не публиковать ответ API управления ключами в логах CI.
 3. Выпустить приложение с `matchingWorkers: 0`. Штатный hook `ai-forge-agent-init` применяет миграции. Для ключей новых LLM-стадий указать `keyFile`. Нужны доступ агента к NeuralProxy и конвертеру, доступ конвертера к подписанному S3 GET и доступ агента к карточкам store.softline.ru.
 4. Дождаться завершения каталожного импорта и на время индексирования отложить новые ручные импорты. Запустить `catalog_search_index` из пайплайна текущей основной ветки. Job сверяет версию конфигурации агента и ожидает успешного завершения операций Meilisearch. Ключ эмбеддингов служит для REST-вызова OpenRouter от Meilisearch. Проверяются число действующих карточек и векторов, точный артикул (при наличии) и гибридный поиск. Пустой источник, таймаут или ошибка эмбеддера оставляют индекс неготовым. У повторной полной загрузки есть стоимость эмбеддингов. Перезапускать её при остановленном подборе.
@@ -135,7 +135,7 @@ Kubernetes создаст отдельный Job и pod. Проверить хо
 
 | Secret | Поля | Потребитель |
 | --- | --- | --- |
-| `ai-forge-meili-server` | `master-key` | Deployment Meilisearch |
+| `ai-forge-meili-server` | `MEILI_MASTER_KEY` | StatefulSet Meilisearch |
 | `ai-forge-matching-indexer` | `index-key`, `embedding-key` | Job индекса |
 | `ai-forge-matching-agent` | `search-key`, `llm-key` (либо отдельные файлы для стадий) | Воркеры подбора |
 
