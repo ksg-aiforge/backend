@@ -81,6 +81,8 @@ type tenderListBaseRow struct {
 	QualificationPending bool                       `db:"qualification_pending"`
 	CardChanged          bool                       `db:"card_changed"`
 	CardUnavailable      bool                       `db:"card_unavailable"`
+	TechSpecLots         []byte                     `db:"tech_spec_lots"`
+	TechSpecReady        bool                       `db:"tech_spec_ready"`
 	LastSeen             time.Time                  `db:"last_seen"`
 }
 
@@ -119,7 +121,7 @@ func (s *Storage) ReadTenderProcedure(
 
 // ReadTenderListProcedures projects only compact fields used by list summaries.
 //
-//nolint:gocognit // Compact batches are assembled without loading detail payloads.
+//nolint:gocognit,funlen // Compact batches are assembled without loading detail payloads.
 func (s *Storage) ReadTenderListProcedures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
@@ -135,11 +137,27 @@ func (s *Storage) ReadTenderListProcedures(
 			return nil, fmt.Errorf("tender list snapshot is unavailable for %s/%s", row.Source, row.ExternalID)
 		}
 	}
-	documentFacts, err := s.readTenderListDocumentFacts(ctx)
+	documentsByKey := make(map[entities.ProcurementKey]map[string]bool)
+	missingDocumentFacts := make([]entities.ProcurementKey, 0)
+	for _, row := range rows {
+		key := entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}
+		if !row.TechSpecReady {
+			missingDocumentFacts = append(missingDocumentFacts, key)
+			continue
+		}
+		var lots []string
+		if err = json.Unmarshal(row.TechSpecLots, &lots); err != nil {
+			return nil, fmt.Errorf("decoding tender list document facts %s/%s: %w", row.Source, row.ExternalID, err)
+		}
+		documentsByKey[key] = make(map[string]bool, len(lots))
+		for _, lot := range lots {
+			documentsByKey[key][lot] = true
+		}
+	}
+	documentFacts, err := s.readTenderListDocumentFacts(ctx, missingDocumentFacts)
 	if err != nil {
 		return nil, err
 	}
-	documentsByKey := make(map[entities.ProcurementKey]map[string]bool)
 	for _, fact := range documentFacts {
 		key := entities.ProcurementKey{Source: fact.Source, ExternalID: fact.ExternalID}
 		if documentsByKey[key] == nil {
@@ -401,6 +419,8 @@ func (s *Storage) readTenderListBaseRows(
 			coalesce(projected.read->>'contractFormat', 'unknown') AS contract_format,
 			coalesce((projected.read->>'separateLots')::BOOL, false) AS separate_lots,
 			(coalesce(p.card_hash, '') = '' OR projected.read IS NOT NULL) AS snapshot_ready,
+			coalesce(projected.read->'techSpecLots', '[]'::JSONB) AS tech_spec_lots,
+			coalesce(projected.read ? 'techSpecLots', false) AS tech_spec_ready,
 			coalesce(q.input_version, '') AS input_version,
 			coalesce(q.pipeline_version, '') AS qualification_version,
 			CASE WHEN p.analysis_pending = false AND q.source IS NOT NULL
@@ -426,14 +446,28 @@ func (s *Storage) readTenderListBaseRows(
 	return rows, nil
 }
 
-func (s *Storage) readTenderListDocumentFacts(ctx context.Context) ([]tenderListDocumentFact, error) {
+func (s *Storage) readTenderListDocumentFacts(
+	ctx context.Context,
+	keys []entities.ProcurementKey,
+) ([]tenderListDocumentFact, error) {
+
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	sources := make([]string, len(keys))
+	externalIDs := make([]string, len(keys))
+	for i, key := range keys {
+		sources[i], externalIDs[i] = key.Source, key.ExternalID
+	}
 	var rows []tenderListDocumentFact
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
-		WITH expected AS (
+		WITH requested AS (
+			SELECT * FROM unnest($1::STRING[], $2::STRING[]) AS k(source,external_id)
+		), expected AS (
 			SELECT p.source, p.external_id,
 				coalesce(stored.file->>'lotId', expected.document->>'lotId', '') AS lot_id,
 				coalesce(stored.file->>'name', expected.document->>'name', '') AS name
-			FROM procurement p
+			FROM requested k JOIN procurement p USING (source,external_id)
 			CROSS JOIN LATERAL jsonb_array_elements(
 				coalesce(p.qualification_summary->'read'->'documents', '[]'::JSONB)
 			) AS expected(document)
@@ -444,7 +478,7 @@ func (s *Storage) readTenderListDocumentFacts(ctx context.Context) ([]tenderList
 		), partial_active AS (
 			SELECT p.source, p.external_id, coalesce(f.file->>'lotId', '') AS lot_id,
 				coalesce(f.file->>'name', '') AS name
-			FROM procurement p
+			FROM requested k JOIN procurement p USING (source,external_id)
 			JOIN procurement_file f ON (f.source,f.external_id) = (p.source,p.external_id)
 			WHERE p.status IN ('open', 'unknown') AND f.active
 			  AND coalesce((p.qualification_summary->'read'->'card'->>'partial')::BOOL, false)
@@ -461,7 +495,7 @@ func (s *Storage) readTenderListDocumentFacts(ctx context.Context) ([]tenderList
 		FROM considered
 		GROUP BY source, external_id, lot_id
 		ORDER BY source, external_id, lot_id
-	`)
+	`, sources, externalIDs)
 	if err != nil {
 		return nil, fmt.Errorf("projecting tender list document facts: %w", err)
 	}
@@ -544,7 +578,7 @@ func qualificationDocumentsForRead(
 		id := procurementFileID(file)
 		document, present := byID[id]
 		if !present {
-			document = entities.QualificationDocument{File: file, State: "missing"}
+			document = entities.QualificationDocument{File: file, State: qualificationDocumentMissing}
 		}
 		delete(byID, id)
 		documents = append(documents, document)

@@ -240,6 +240,11 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	require.NoError(t, err)
 	require.True(t, found)
 	require.False(t, current.QualificationPending)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET qualification_summary = qualification_summary #- ARRAY['read','techSpecLots']
+		WHERE (source,external_id)=($1,$2)
+	`, source, externalID)
+	require.NoError(t, err)
 	compact, err := store.ReadTenderListProcedures(ctx, settings, now)
 	require.NoError(t, err)
 	for _, procedure := range compact {
@@ -437,6 +442,49 @@ func TestReadTenderProcedureRepairsAttachmentMetadataAcrossRetries(t *testing.T)
 	require.True(t, found)
 	require.False(t, projection.QualificationPending)
 	require.Equal(t, "Confirmed.pdf", projection.Card.Files[0].Name)
+}
+
+func TestTenderListSnapshotTracksPartialExtraTechSpec(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	source := "read-api-partial-tech-" + rand.Text()
+	externalID := "partial-tech"
+	key := entities.ProcurementKey{Source: source, ExternalID: externalID}
+	deadline := time.Now().Add(time.Hour)
+	t.Cleanup(func() { cleanupTenderReadData(t, store, source) })
+	insertTenderReadProcedure(t, store, source, externalID, deadline, "qualification-v1", false)
+
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key: key, Number: externalID, Title: "Partial documents", Status: entities.ProcurementStatusOpen,
+		Deadline: &deadline,
+	}, Partial: true}
+	version, payload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = store.saveCardVersion(ctx, key, card, version, payload)
+	require.NoError(t, err)
+	extra := entities.ProcurementFile{Name: "ТЗ extra.pdf", URL: "https://example.test/extra.pdf"}
+	fileKey := fingerprint([]byte(procurementFileID(extra)))
+	require.NoError(t, store.saveFile(ctx, key, fileKey, extra, false))
+	require.NoError(t, store.reconcileTenderAnalysis(ctx, key))
+
+	var lots []string
+	var raw []byte
+	require.NoError(t, store.db.GetContext(ctx, &raw, `
+		SELECT qualification_summary->'read'->'techSpecLots' FROM procurement
+		WHERE (source,external_id)=($1,$2)
+	`, source, externalID))
+	require.NoError(t, json.Unmarshal(raw, &lots))
+	require.Equal(t, []string{""}, lots)
+
+	extra.Name = "General terms.pdf"
+	require.NoError(t, store.saveFile(ctx, key, fileKey, extra, false))
+	require.NoError(t, store.reconcileTenderAnalysis(ctx, key))
+	require.NoError(t, store.db.GetContext(ctx, &raw, `
+		SELECT qualification_summary->'read'->'techSpecLots' FROM procurement
+		WHERE (source,external_id)=($1,$2)
+	`, source, externalID))
+	require.NoError(t, json.Unmarshal(raw, &lots))
+	require.Empty(t, lots)
 }
 
 func nowProductID() int64 {
