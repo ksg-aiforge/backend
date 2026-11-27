@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:SOAP-ENC="http://schemas.xmlsoap.org/soap/encoding/" xmlns:ns1="http://tektorg.loc/api" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <SOAP-ENV:Body>
+    <SOAP-ENV:proceduresResponse>
+      <totalProcedures>1</totalProcedures>
+      <currentPage>1</currentPage>
+      <totalPage>1</totalPage>
+      <limitProceduresInPage>1</limitProceduresInPage>
+      <sectionName>Интернет-магазин</sectionName>
+      <sectionCode>market</sectionCode>
+      <procedures>
+        <procedure id="964067">
+          <remoteId>964067</remoteId>
+          <url_to_showcase>https://www.tektorg.ru/market/procedures/20402649</url_to_showcase>
+          <registryNumber>964067</registryNumber>
+          <title>Закупка рукавов пожарных</title>
+          <datePublished>2026-11-27T10:39:30+03:00</datePublished>
+          <dateUpdated>2026-11-27T23:02:02+03:00</dateUpdated>
+          <dateEndRegistration>2026-11-27T23:00:00+03:00</dateEndRegistration>
+          <procedureType>
+            <id>4</id>
+            <title>Закупка малого объема</title>
+          </procedureType>
+          <currency>RUB</currency>
+          <organizer>
+            <id>8384</id>
+            <fullName>Публичное акционерное общество «СЛАВНЕФТЬ-ЯРОСЛАВНЕФТЕОРГСИНТЕЗ»</fullName>
+            <inn>7601001107</inn>
+            <legal>
+              <index>150023</index>
+              <region>Ярославская область</region>
+              <city>Ярославль</city>
+              <street>Московский проспект</street>
+              <house>130</house>
+              <countryIsoNr>643</countryIsoNr>
+            </legal>
+            <postal>
+              <index>150023</index>
+              <region>Ярославская область</region>
+              <city>Ярославль</city>
+              <street>Московский проспект</street>
+              <house>130</house>
+              <countryIsoNr>643</countryIsoNr>
+            </postal>
+          </organizer>
+          <documents>
+            <document>
+              <id>20991787</id>
+              <filename>Типовой_договор___15-ДП_Договор.DOCX</filename>
+              <file>https://api.tektorg.ru/open-api/documents/procedure/20991787</file>
+            </document>
+            <document>
+              <id>20991788</id>
+              <filename>Типовой_договор___15-ДП_Приложение___1.DOCX</filename>
+              <file>https://api.tektorg.ru/open-api/documents/procedure/20991788</file>
+            </document>
+            <document>
+              <id>20991789</id>
+              <filename>Типовой_договор___15-ДП_Приложение___2.DOCX</filename>
+              <file>https://api.tektorg.ru/open-api/documents/procedure/20991789</file>
+            </document>
+            <document>
+              <id>20991790</id>
+              <filename>Типовой_договор___15-ДП_Приложение___3.DOCX</filename>
+              <file>https://api.tektorg.ru/open-api/documents/procedure/20991790</file>
+            </document>
+            <document>
+              <id>20991791</id>
+              <filename>Форма_6_Об_одобрении_сделки.docx</filename>
+              <file>https://api.tektorg.ru/open-api/documents/procedure/20991791</file>
+            </document>
+            <document>
+              <id>20991794</id>
+              <filename>Форма_7_Референс-лист.docx</filename>
+              <file>https://api.tektorg.ru/open-api/documents/procedure/20991794</file>
+            </document>
+            <document>
+              <id>20991793</id>
+              <filename>Запрос_КИМ_964067.pdf</filename>
+              <file>https://api.tektorg.ru/open-api/documents/procedure/20991793</file>
+            </document>
+            <document>
+              <id>20991859</id>
+              <filename>Форма_4ТКЧ_оферты_МТР[1].xls</filename>
+              <file>https://api.tektorg.ru/open-api/documents/procedure/20991859</file>
+            </document>
+          </documents>
+          <lots>
+            <lot id="23908421">
+              <remoteId>964067</remoteId>
+              <number>1</number>
+              <subject>Закупка рукавов пожарных</subject>
+              <status>Работа комиссии</status>
+              <deliveryPlaces>
+                <deliveryPlace>
+                  <term>Оплата Товара производится Покупателем не ранее 45 календарных дней и не позднее 60 календарных дней со дня получения Покупателем Товара надлежащего качества и на условиях настоящего Договора, включая принадлежности и относящиеся к нему документы</term>
+                  <address>г Ярославль, ул Гагарина, д 77</address>
+                </deliveryPlace>
+              </deliveryPlaces>
+              <nomenclature2>
+                <item>
+                  <code>22.19.30.137</code>
+                  <name>Рукава пожарные напорные прорезиненные из синтетических нитей</name>
+                </item>
+              </nomenclature2>
+              <lotUnits>
+                <unit>
+                  <name>Рукав пожарный напорный 77мм 1,6 МПа с головками ГР-80 (скатка 20м)</name>
+                  <okeiCode>796</okeiCode>
+                  <okpd2_code>22.19.30.137</okpd2_code>
+                  <okved2_code/>
+                  <quantity>18</quantity>
+                </unit>
+                <unit>
+                  <name>Рукав пожарный напорный 150мм 1,6 МПа с головками ГР-150 (скатка 20м)</name>
+                  <okeiCode>796</okeiCode>
+                  <okpd2_code>22.19.30.137</okpd2_code>
+                  <okved2_code/>
+                  <quantity>50</quantity>
+                </unit>
+              </lotUnits>
+            </lot>
+          </lots>
+        </procedure>
+      </procedures>
+    </SOAP-ENV:proceduresResponse>
+  </SOAP-ENV:Body>
+</SOAP-ENV:Envelope>

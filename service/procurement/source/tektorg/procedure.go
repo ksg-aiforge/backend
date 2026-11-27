@@ -69,15 +69,15 @@ type lot struct {
 	Status       string     `xml:"status"`
 	Customers    []party    `xml:"customers>customer"`
 	Documents    []document `xml:"documents>document"`
-	Units        []lotUnit  `xml:"lotUnits>lotUnit"`
+	Units        []lotUnit  `xml:"lotUnits>unit"`
 }
 
 type lotUnit struct {
 	ID       string `xml:"id"`
-	Name     string `xml:"title"`
+	Name     string `xml:"name"`
 	Quantity string `xml:"quantity"`
-	Code     string `xml:"code"`
-	Unit     string `xml:"unit"`
+	Code     string `xml:"okpd2_code"`
+	Unit     string `xml:"okeiCode"`
 }
 
 type procedure struct {

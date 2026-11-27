@@ -96,3 +96,22 @@ func TestAmbiguousZeroPrice(t *testing.T) {
 	require.Nil(t, card.Price)
 	require.Nil(t, card.Lots[0].Price)
 }
+
+func TestLotUnitsBecomeItems(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/market-units.xml")
+	require.NoError(t, err)
+	decoded, err := decodeResponse(fixture)
+	require.NoError(t, err)
+
+	card, err := decoded.Procedures[0].record()
+	require.NoError(t, err)
+	require.Len(t, card.Lots, 1)
+	items := card.Lots[0].Items
+	require.Len(t, items, 2)
+	require.Equal(t, "Рукав пожарный напорный 77мм 1,6 МПа с головками ГР-80 (скатка 20м)", items[0].Name)
+	require.Equal(t, "22.19.30.137", items[0].OKPD2)
+	require.Equal(t, "796", items[0].Unit)
+	require.NotNil(t, items[0].Quantity)
+	require.Equal(t, "18", *items[0].Quantity)
+	require.Equal(t, "50", *items[1].Quantity)
+}
