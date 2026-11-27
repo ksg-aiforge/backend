@@ -357,6 +357,21 @@ func SeparateLots(card entities.ProcurementCard) bool {
 	}
 }
 
+// AdmissionLotIDs returns the public qualification units produced for the current card.
+func AdmissionLotIDs(card entities.ProcurementCard, separateLots bool) []string {
+	if len(card.Lots) == 1 {
+		return []string{card.Lots[0].ID}
+	}
+	if len(card.Lots) == 0 || !separateLots {
+		return []string{""}
+	}
+	result := make([]string, 0, len(card.Lots))
+	for _, lot := range card.Lots {
+		result = append(result, lot.ID)
+	}
+	return result
+}
+
 func LotProperties(properties map[string]string) map[string]string {
 	result := make(map[string]string, len(properties))
 	for key, value := range properties {

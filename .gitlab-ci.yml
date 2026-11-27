@@ -130,6 +130,7 @@ deploy_selectel:
         --set-string "image.tag=$DOCKER_TAG" \
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
+      bash scripts/deploy/agent_rollout.sh
 
 deploy_api:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
@@ -141,6 +142,8 @@ deploy_api:
       artifacts: true
     - job: config_api
       artifacts: true
+    - job: deploy_selectel
+      artifacts: false
   resource_group: ai-forge-api
   environment:
     name: ai-forge/api

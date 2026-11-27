@@ -203,6 +203,20 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	for _, record := range pending {
 		require.NotEqual(t, key, record.Input.Key, "CLI must not export the previous verdict after an input event")
 	}
+
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=NULL WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	_, err = store.ReadFixtures(ctx, settings, snapshotAt, 50)
+	require.ErrorContains(t, err, "tender analysis reconciliation is incomplete")
+	processed, remaining, err := store.ReconcileLegacyTenderAnalysis(ctx, settings.QualificationVersion, 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, processed)
+	require.False(t, remaining)
+	restored, err := store.ReadFixtures(ctx, settings, snapshotAt, 50)
+	require.NoError(t, err)
+	require.Equal(t, admission, findFixtureRecord(restored, key).Admission)
 }
 
 func findFixtureRecord(

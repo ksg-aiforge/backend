@@ -86,6 +86,7 @@ type tenderListBaseRow struct {
 	Currency             string                     `db:"currency"`
 	ContractFormat       string                     `db:"contract_format"`
 	Partial              bool                       `db:"partial"`
+	SeparateLots         bool                       `db:"separate_lots"`
 	InputVersion         string                     `db:"input_version"`
 	QualificationVersion string                     `db:"qualification_version"`
 	Admission            []byte                     `db:"admission"`
@@ -187,7 +188,8 @@ func (s *Storage) ReadTenderListProcedures(
 			QualificationVersion: row.QualificationVersion,
 			QualificationPending: row.QualificationPending,
 			CardChanged:          row.CardChanged, CardUnavailable: row.CardUnavailable, LastSeen: row.LastSeen,
-			Vendors: map[string][]string{}, Match: map[string]entities.ProcurementReadMatch{},
+			SeparateLots: row.SeparateLots,
+			Vendors:      map[string][]string{}, Match: map[string]entities.ProcurementReadMatch{},
 			Facts: map[string]entities.ProcurementReadFacts{},
 		}
 		if string(row.Admission) != "null" {
@@ -266,6 +268,7 @@ func (s *Storage) readTenderProcedures(
 		}
 		procedure.Card.Key = procedure.Key
 		procedure.Card.Status = row.Status
+		procedure.SeparateLots = qualification.SeparateLots(procedure.Card)
 		if string(row.Admission) != "null" {
 			if err = json.Unmarshal(row.Admission, &procedure.Admissions); err != nil {
 				return nil, fmt.Errorf("decoding tender admission %s/%s: %w", row.Source, row.ExternalID, err)
@@ -435,6 +438,20 @@ func (s *Storage) readTenderListBaseRows(
 				ELSE 'unknown'
 			END AS contract_format,
 			coalesce((coalesce(v.card, p.summary)->>'partial')::BOOL, false) AS partial,
+			coalesce((
+				SELECT lower(replace(replace(property.value, 'ё', 'е'), 'Ё', 'Е')) IN (
+					'разрешена подача по отдельным лотам', 'допускается подача по отдельным лотам',
+					'по отдельным лотам'
+				)
+				FROM jsonb_each_text(coalesce(coalesce(v.card, p.summary)->'properties', '{}'::JSONB)) AS property
+				WHERE lower(replace(replace(property.key, 'ё', 'е'), 'Ё', 'Е')) IN (
+					'порядок подачи предложений', 'подача по лотам', 'порядок подачи'
+				)
+				ORDER BY CASE lower(replace(replace(property.key, 'ё', 'е'), 'Ё', 'Е'))
+					WHEN 'порядок подачи предложений' THEN 1 WHEN 'подача по лотам' THEN 2 ELSE 3 END,
+					property.key
+				LIMIT 1
+			), false) AS separate_lots,
 			coalesce(q.input_version, '') AS input_version,
 			coalesce(q.pipeline_version, '') AS qualification_version,
 			coalesce(q.admission, 'null'::JSONB) AS admission, p.analysis_pending,
@@ -494,18 +511,46 @@ func (s *Storage) readTenderListLots(ctx context.Context) ([]tenderListLotRow, e
 func (s *Storage) readTenderListDocumentFacts(ctx context.Context) ([]tenderListDocumentFact, error) {
 	var rows []tenderListDocumentFact
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
-		SELECT f.source, f.external_id, coalesce(f.file->>'lotId', '') AS lot_id,
+		WITH expected AS (
+			SELECT p.source, p.external_id, coalesce(actual.file, expected.file) AS file
+			FROM procurement p
+			JOIN procurement_card_version v
+			  ON (v.source,v.external_id,v.hash) = (p.source,p.external_id,p.card_hash)
+			CROSS JOIN LATERAL jsonb_array_elements(coalesce(v.card->'files', '[]'::JSONB)) AS expected(file)
+			LEFT JOIN LATERAL (
+				SELECT stored.file FROM procurement_file stored
+				WHERE (stored.source,stored.external_id) = (p.source,p.external_id) AND stored.active
+				  AND coalesce(stored.file->>'lotId', '') = coalesce(expected.file->>'lotId', '')
+				  AND (
+					(coalesce(expected.file->>'id', '') <> '' AND stored.file->>'id' = expected.file->>'id')
+					OR (coalesce(expected.file->>'id', '') = '' AND coalesce(stored.file->>'id', '') = ''
+						AND split_part(split_part(coalesce(stored.file->>'url', ''), '?', 1), '#', 1) =
+							split_part(split_part(coalesce(expected.file->>'url', ''), '?', 1), '#', 1))
+				  )
+				ORDER BY stored.file_key LIMIT 1
+			) AS actual ON true
+			WHERE p.status IN ('open', 'unknown')
+		), partial_active AS (
+			SELECT p.source, p.external_id, f.file
+			FROM procurement p
+			JOIN procurement_card_version v
+			  ON (v.source,v.external_id,v.hash) = (p.source,p.external_id,p.card_hash)
+			JOIN procurement_file f ON (f.source,f.external_id) = (p.source,p.external_id)
+			WHERE p.status IN ('open', 'unknown') AND f.active
+			  AND coalesce((v.card->>'partial')::BOOL, false)
+		), considered AS (
+			SELECT * FROM expected UNION ALL SELECT * FROM partial_active
+		)
+		SELECT source, external_id, coalesce(file->>'lotId', '') AS lot_id,
 			bool_or(
-				lower(replace(replace(coalesce(f.file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) LIKE '%техническ%'
-				OR lower(replace(replace(coalesce(f.file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) LIKE '%техзадан%'
-				OR lower(replace(replace(coalesce(f.file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) ~
+				lower(replace(replace(coalesce(file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) LIKE '%техническ%'
+				OR lower(replace(replace(coalesce(file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) LIKE '%техзадан%'
+				OR lower(replace(replace(coalesce(file->>'name', ''), 'ё', 'е'), 'Ё', 'Е')) ~
 				   '(^|[^[:alnum:]])тз([^[:alnum:]]|$)'
 			) AS has_tech_spec
-		FROM procurement_file f
-		JOIN procurement p ON (p.source,p.external_id) = (f.source,f.external_id)
-		WHERE f.active AND p.status IN ('open', 'unknown')
-		GROUP BY f.source, f.external_id, coalesce(f.file->>'lotId', '')
-		ORDER BY f.source, f.external_id, lot_id
+		FROM considered
+		GROUP BY source, external_id, coalesce(file->>'lotId', '')
+		ORDER BY source, external_id, lot_id
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("projecting tender list document facts: %w", err)
@@ -907,12 +952,13 @@ func (s *Storage) readTenderVendors(
 	err := s.connection(ctx).SelectContext(ctx, &vendors, `
 		SELECT DISTINCT m.source, m.external_id, m.lot, m.version, m.scope, p.vendor_slug
 		FROM procurement_match m
+		JOIN procurement proc USING (source, external_id)
 		JOIN procurement_match_work w USING (source, external_id, lot)
 		CROSS JOIN LATERAL jsonb_array_elements(
 			coalesce(w.output->'quote'->'components', '[]'::JSONB)
 		) AS component
 		JOIN catalog_products p ON p.product_id = (component->>'productId')::INT8
-		WHERE w.done AND w.reason = '' AND p.vendor_slug <> ''
+		WHERE proc.status IN ('open', 'unknown') AND w.done AND w.reason = '' AND p.vendor_slug <> ''
 		  AND ($1 = '' OR (m.source, m.external_id) = ($1, $2))
 		ORDER BY m.source, m.external_id, m.lot, p.vendor_slug
 	`, source, externalID)

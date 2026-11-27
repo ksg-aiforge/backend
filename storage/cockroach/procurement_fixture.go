@@ -35,6 +35,18 @@ func (s *Storage) ReadFixtures(
 
 		return nil, errors.New("fixture read settings are incomplete")
 	}
+	var legacyAnalysis bool
+	if err := s.connection(ctx).GetContext(ctx, &legacyAnalysis, `
+		SELECT EXISTS (
+			SELECT 1 FROM procurement
+			WHERE status IN ('open', 'unknown') AND analysis_pending IS NULL
+		)
+	`); err != nil {
+		return nil, fmt.Errorf("checking tender analysis reconciliation: %w", err)
+	}
+	if legacyAnalysis {
+		return nil, errors.New("tender analysis reconciliation is incomplete")
+	}
 	generation, err := s.IndexGeneration(ctx, settings.Index)
 	if err != nil {
 		return nil, fmt.Errorf("reading matching index generation: %w", err)

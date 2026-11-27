@@ -122,7 +122,7 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 	require.Equal(t, "review", byNumber["stale"].Admission.State)
 	_, staleLot, err := tenderID(byNumber["stale"].ID)
 	require.NoError(t, err)
-	require.Equal(t, "lot-2", staleLot)
+	require.Empty(t, staleLot)
 	require.Len(t, byNumber["admitted"].ScoreConditions, 5)
 
 	withArchive, err := manager.List(t.Context(), now, TenderReadQuery{
@@ -176,6 +176,43 @@ func TestTenderReadManagerFiltersThenSortsThenPages(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"10", "missing", "2"}, tenderNumbers(all.Items))
+}
+
+func TestTenderReadManagerUsesCurrentQualificationUnitsWhilePending(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	procedure := readProcedure(
+		"multi",
+		now.Add(6*time.Hour),
+		admission("old-lot", entities.QualificationExcluded),
+	)
+	procedure.QualificationPending = true
+	procedure.Card.Lots = []entities.ProcurementLot{
+		{ID: "lot-a", Number: "1", Subject: "A"},
+		{ID: "lot-b", Number: "2", Subject: "B"},
+	}
+	procedure.SeparateLots = true
+	store := &tenderReadStore{procedures: []entities.ProcurementReadProcedure{procedure}}
+	manager := NewTenderReadManager(
+		store,
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	)
+
+	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, []string{"lot-a", "lot-b"}, tenderLots(t, result.Items))
+
+	procedure.Card.Lots = procedure.Card.Lots[:1]
+	store.procedures = []entities.ProcurementReadProcedure{procedure}
+	result, err = manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, []string{"lot-a"}, tenderLots(t, result.Items))
+
+	procedure.Card.Lots = append(procedure.Card.Lots, entities.ProcurementLot{ID: "lot-b", Number: "2", Subject: "B"})
+	procedure.SeparateLots = false
+	store.procedures = []entities.ProcurementReadProcedure{procedure}
+	result, err = manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, []string{""}, tenderLots(t, result.Items))
 }
 
 func TestTenderStringSortMatchesRussianIntlOrdering(t *testing.T) {
@@ -533,6 +570,17 @@ func tenderNumbers(items []TenderSummary) []string {
 		numbers[i] = items[i].Listings[0].Number
 	}
 	return numbers
+}
+
+func tenderLots(t *testing.T, items []TenderSummary) []string {
+	t.Helper()
+	lots := make([]string, 0, len(items))
+	for _, item := range items {
+		_, lot, err := tenderID(item.ID)
+		require.NoError(t, err)
+		lots = append(lots, lot)
+	}
+	return lots
 }
 
 func indexTenders(items []TenderSummary) map[string]TenderSummary {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -65,7 +66,13 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
-	reader := manager.NewTenderReadManager(storage.New(log, database), settings)
+	store := storage.New(log, database)
+	log.InfoContext(ctx, "reconciling legacy tender analysis state")
+	if err = reconcileLegacyTenderAnalysis(ctx, store, settings.QualificationVersion); err != nil {
+		return err
+	}
+	log.InfoContext(ctx, "legacy tender analysis state reconciled")
+	reader := manager.NewTenderReadManager(store, settings)
 	service := transport.NewTenderServer(reader, nil)
 	grpcServer := grpc.NewServer(
 		grpc.MaxRecvMsgSize(config.API.MaxReceiveBytes),
@@ -117,4 +124,36 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 		return fmt.Errorf("running tender API: %w", err)
 	}
 	return nil
+}
+
+type legacyTenderAnalysisReconciler interface {
+	ReconcileLegacyTenderAnalysis(context.Context, string, int) (int, bool, error)
+}
+
+func reconcileLegacyTenderAnalysis(
+	ctx context.Context,
+	store legacyTenderAnalysisReconciler,
+	qualificationVersion string,
+) error {
+
+	const batchSize = 100
+	for {
+		processed, remaining, err := store.ReconcileLegacyTenderAnalysis(ctx, qualificationVersion, batchSize)
+		if err != nil {
+			return fmt.Errorf("reconciling legacy tender analysis state: %w", err)
+		}
+		if !remaining {
+			return nil
+		}
+		if processed != 0 {
+			continue
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("reconciling legacy tender analysis state: %w", ctx.Err())
+		case <-timer.C:
+		}
+	}
 }

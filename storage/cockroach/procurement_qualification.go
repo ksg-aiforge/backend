@@ -144,6 +144,93 @@ func (s *Storage) qualificationResultCurrent(
 		stored.RetryAt == nil && string(stored.Admission) != "null" && len(stored.Admission) > 0, nil
 }
 
+func (s *Storage) reconcileTenderAnalysis(ctx context.Context, key entities.ProcurementKey) error {
+	var pipeline string
+	err := s.connection(ctx).GetContext(ctx, &pipeline, `
+		SELECT pipeline_version FROM procurement_qualification
+		WHERE (source, external_id) = ($1, $2)
+	`, key.Source, key.ExternalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading tender analysis pipeline: %w", err)
+	}
+	input, err := s.qualificationInput(ctx, key, pipeline)
+	if err != nil {
+		return err
+	}
+	current, err := s.qualificationResultCurrent(ctx, input)
+	if err != nil {
+		return err
+	}
+	if current {
+		return s.setTenderAnalysisPending(ctx, key, false)
+	}
+	return nil
+}
+
+// ReconcileLegacyTenderAnalysis classifies rows created before analysis_pending existed.
+func (s *Storage) ReconcileLegacyTenderAnalysis(
+	ctx context.Context,
+	pipeline string,
+	limit int,
+) (int, bool, error) {
+
+	if pipeline == "" {
+		return 0, false, errors.New("qualification pipeline version is required")
+	}
+	if limit <= 0 {
+		return 0, false, errors.New("legacy tender analysis page size must be positive")
+	}
+	processed := 0
+	remaining := false
+	err := s.RunInTx(ctx, func(ctx context.Context) error {
+		processed = 0
+		remaining = false
+		var keys []qualificationKey
+		if err := s.connection(ctx).SelectContext(ctx, &keys, `
+			SELECT source, external_id FROM procurement
+			WHERE status IN ('open', 'unknown') AND analysis_pending IS NULL
+			ORDER BY source, external_id LIMIT $1 FOR UPDATE SKIP LOCKED
+		`, limit); err != nil {
+			return fmt.Errorf("listing legacy tender analysis rows: %w", err)
+		}
+		for _, key := range keys {
+			input, err := s.qualificationInput(ctx, key.domain(), pipeline)
+			if err != nil {
+				return err
+			}
+			current, err := s.qualificationResultCurrent(ctx, input)
+			if err != nil {
+				return err
+			}
+			result, err := s.connection(ctx).ExecContext(ctx, `
+				UPDATE procurement SET analysis_pending=$3
+				WHERE (source,external_id)=($1,$2) AND analysis_pending IS NULL
+			`, key.Source, key.ExternalID, !current)
+			if err != nil {
+				return fmt.Errorf("classifying legacy tender analysis row: %w", err)
+			}
+			changed, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("checking legacy tender analysis update: %w", err)
+			}
+			processed += int(changed)
+		}
+		if err := s.connection(ctx).GetContext(ctx, &remaining, `
+			SELECT EXISTS (
+				SELECT 1 FROM procurement
+				WHERE status IN ('open', 'unknown') AND analysis_pending IS NULL
+			)
+		`); err != nil {
+			return fmt.Errorf("checking legacy tender analysis rows: %w", err)
+		}
+		return nil
+	})
+	return processed, remaining, err
+}
+
 func (s *Storage) ClaimQualification(ctx context.Context, version string) (*entities.QualificationInput, error) {
 	token := rand.Text()
 	var input *entities.QualificationInput

@@ -13,6 +13,7 @@ type ProcurementReadProcedure struct {
 	QualificationPending bool
 	CardChanged          bool
 	CardUnavailable      bool
+	SeparateLots         bool
 	LastSeen             time.Time
 	Vendors              map[string][]string
 	Match                map[string]ProcurementReadMatch

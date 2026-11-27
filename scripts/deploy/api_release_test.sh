@@ -151,8 +151,11 @@ assert deploy['variables']['API_CHART'].endswith('/limits-chart')
 assert deploy['needs'] == [
     {'job': 'build_selectel', 'artifacts': True},
     {'job': 'config_api', 'artifacts': True},
+    {'job': 'deploy_selectel', 'artifacts': False},
 ]
-assert 'deploy_selectel' not in {need['job'] for need in deploy['needs']}
+agent_deploy = pipeline['deploy_selectel']
+agent_script = '\n'.join(agent_deploy['script'])
+assert 'agent_rollout.sh' in agent_script
 assert 'api_release.sh' in '\n'.join(deploy['script'])
 PYTHON
 

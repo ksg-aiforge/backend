@@ -433,7 +433,9 @@ func tenderSummaries(
 		return nil
 	}
 	admissions := procedure.Admissions
-	if len(admissions) == 0 {
+	if tenderProcedurePending(procedure, qualificationVersion) {
+		admissions = tenderPendingAdmissions(procedure)
+	} else if len(admissions) == 0 {
 		admissions = []entities.QualificationAdmission{{
 			State: entities.QualificationReview, Reason: "Анализ ещё выполняется",
 			EvaluationState: entities.QualificationEvaluationPending,
@@ -589,9 +591,33 @@ func tenderQualificationPending(
 	admission entities.QualificationAdmission,
 ) bool {
 
-	return procedure.QualificationPending || procedure.CardChanged || procedure.CardUnavailable ||
-		(qualificationVersion != "" && procedure.QualificationVersion != qualificationVersion) ||
+	return tenderProcedurePending(procedure, qualificationVersion) ||
 		admission.EvaluationState == entities.QualificationEvaluationPending
+}
+
+func tenderProcedurePending(
+	procedure entities.ProcurementReadProcedure,
+	qualificationVersion string,
+) bool {
+
+	return procedure.QualificationPending || procedure.CardChanged || procedure.CardUnavailable ||
+		(qualificationVersion != "" && procedure.QualificationVersion != qualificationVersion)
+}
+
+func tenderPendingAdmissions(procedure entities.ProcurementReadProcedure) []entities.QualificationAdmission {
+	newAdmission := func(lot string) entities.QualificationAdmission {
+		return entities.QualificationAdmission{
+			LotID: lot, State: entities.QualificationReview, Reason: "Анализ ещё выполняется",
+			EvaluationState: entities.QualificationEvaluationPending,
+			Conditions:      pendingAdmissionConditions(),
+		}
+	}
+	units := qualification.AdmissionLotIDs(procedure.Card, procedure.SeparateLots)
+	result := make([]entities.QualificationAdmission, 0, len(units))
+	for _, lot := range units {
+		result = append(result, newAdmission(lot))
+	}
+	return result
 }
 
 func tenderQuotePrepForAdmission(

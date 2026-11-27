@@ -303,7 +303,8 @@ func pendingQualification(
 }
 
 func qualificationInputs(input entities.QualificationInput) []entities.QualificationInput {
-	if len(input.Card.Lots) <= 1 || !qualification.SeparateLots(input.Card) {
+	units := qualification.AdmissionLotIDs(input.Card, qualification.SeparateLots(input.Card))
+	if len(units) == 1 && (len(input.Card.Lots) <= 1 || units[0] == "") {
 		return []entities.QualificationInput{input}
 	}
 	result := make([]entities.QualificationInput, 0, len(input.Card.Lots))

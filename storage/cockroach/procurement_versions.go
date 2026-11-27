@@ -37,15 +37,29 @@ func (s *Storage) SaveProcurementCard(
 				return err
 			}
 		}
-		if card.AttachmentsComplete {
-			return s.updateFiles(ctx, claim.Key, card.Files, changed)
-		}
-
-		if card.Partial && changed {
-			return s.mergePartialFiles(ctx, claim.Key, card.Files)
-		}
-		return nil
+		return s.saveProcurementCardFiles(ctx, claim.Key, card, changed)
 	})
+}
+
+func (s *Storage) saveProcurementCardFiles(
+	ctx context.Context,
+	key entities.ProcurementKey,
+	card entities.ProcurementCard,
+	changed bool,
+) error {
+
+	if card.AttachmentsComplete {
+		if err := s.updateFiles(ctx, key, card.Files, changed); err != nil {
+			return err
+		}
+		return s.reconcileTenderAnalysis(ctx, key)
+	}
+	if card.Partial && changed {
+		if err := s.mergePartialFiles(ctx, key, card.Files); err != nil {
+			return err
+		}
+	}
+	return s.reconcileTenderAnalysis(ctx, key)
 }
 
 func (s *Storage) mergePartialFiles(

@@ -215,10 +215,12 @@ func TestQualificationInvalidatedWhileCardRefreshes(t *testing.T) {
 	tentative := observed
 	tentative.Title = "Предварительное название"
 	require.NoError(t, db.saveSummary(ctx, tentative, time.Time{}))
+	requireAnalysisPending(t, db, key, boolPointer(true))
 	tentativeSnapshot, _, err := db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
 	require.True(t, tentativeSnapshot.WaitingForImport())
 	saveRefreshedCard(card)
+	requireAnalysisPending(t, db, key, boolPointer(false))
 	confirmedUnchanged, admissions, err := db.ReadQualification(ctx, key, pipeline)
 	require.NoError(t, err)
 	require.Equal(t, snapshot.Version, confirmedUnchanged.Version)
@@ -498,6 +500,21 @@ func TestQualificationRequeuesHistoricalTruncatedVerdicts(t *testing.T) {
 		require.NoError(t, err)
 	}
 	_, err := db.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=NULL WHERE source=$1
+	`, origin)
+	require.NoError(t, err)
+	remaining := true
+	for remaining {
+		processed, more, reconcileErr := db.ReconcileLegacyTenderAnalysis(ctx, pipeline, 1)
+		require.NoError(t, reconcileErr)
+		require.Positive(t, processed)
+		remaining = more
+	}
+	for _, test := range tests {
+		requireAnalysisPending(t, db, entities.ProcurementKey{Source: origin, ExternalID: test.id},
+			boolPointer(test.pending))
+	}
+	_, err = db.db.ExecContext(ctx, `
 		UPDATE procurement_qualification_cursor SET source=$1, external_id='' WHERE singleton
 	`, origin)
 	require.NoError(t, err)
