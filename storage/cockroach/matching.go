@@ -192,7 +192,7 @@ func (s *Storage) refreshTenderListVendors(
 	lot string,
 ) error {
 
-	var productIDs []int64
+	productIDs := make([]int64, 0)
 	if err := s.connection(ctx).SelectContext(ctx, &productIDs, `
 		SELECT DISTINCT (component->>'productId')::INT8 AS product_id
 		FROM procurement_match_work w

@@ -35,3 +35,8 @@ CREATE INDEX procurement_list_unit_deadline_idx
 
 CREATE INDEX procurement_list_unit_source_idx
     ON procurement_list_unit (public_source, source, external_id, lot);
+
+CREATE INDEX procurement_open_fresh_idx
+    ON procurement (last_seen DESC, source, external_id)
+    STORING (analysis_pending, status)
+    WHERE status IN ('open', 'unknown');
