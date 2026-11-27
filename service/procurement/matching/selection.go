@@ -353,11 +353,8 @@ func (s Selector) assess(
 		},
 		Requirement{ID: "added_rights", Fact: Fact{Field: bundleField, Value: "Подтверждённые дополнительные права"}},
 		Requirement{
-			ID: rawConsistency,
-			Fact: Fact{
-				Field: otherField,
-				Value: "Исходная строка заявки (raw) не противоречит карточке по виду права (новая лицензия или продление), сроку и количеству",
-			},
+			ID:   rawConsistency,
+			Fact: Fact{Field: otherField, Value: rawConsistencyText},
 		},
 	)
 	var approved []Option
@@ -588,3 +585,7 @@ func isBaseLicenseWording(value string) bool {
 	}
 	return false
 }
+
+const rawConsistencyText = "Исходная строка заявки (raw) не противоречит карточке по объекту поставки и виду права, " +
+	"сроку и количеству. Лицензия на право использования, дистрибутив или носитель, подписка, " +
+	"техническая поддержка и услуга — разные объекты: их несовпадение — no"

@@ -309,3 +309,14 @@ func TestTermHiddenInCustomerTermStopsTheLine(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, set.Lines[0].Questions, "a term kept only as a customer term is not checked")
 }
+
+func TestDeliverableKindIsExtractedAndCrossChecked(t *testing.T) {
+	p, err := loadPrompt(ExtractStage)
+	require.NoError(t, err)
+	require.Contains(t, p.system, "лицензия на право использования, дистрибутив, подписка, техническая поддержка")
+	reqs := selectRequirements(
+		[]Requirement{{ID: rawConsistency, Fact: Fact{Field: otherField, Value: rawConsistencyText}}},
+	)
+	require.Contains(t, reqs[0].Value, "дистрибутив")
+	require.Contains(t, reqs[0].Value, "разные объекты")
+}

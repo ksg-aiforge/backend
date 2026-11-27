@@ -399,3 +399,40 @@ func TestMatchedLineWithCustomerTermsGetsManualCheckNote(t *testing.T) {
 	markManualCheck(&blocked)
 	require.False(t, blocked.ManualCheck, "only an offered line needs the manual-check note")
 }
+
+func TestWarrantyPeriodIsNotLicenseCapacity(t *testing.T) {
+	price := "100"
+	vat := false
+	p := entities.CatalogProduct{
+		ProductID:   1,
+		SKU:         "OS",
+		Name:        "OS Server",
+		Price:       &price,
+		HasVAT:      &vat,
+		MinQuantity: 1,
+	}
+	l := Line{Facts: []Fact{
+		{Field: coverageField, Value: "1 год гарантии"},
+		{Field: orderQuantityField, Value: "3"},
+		{Field: "order_unit", Value: "Штука"},
+	}}
+	q, ok := quoteOption(l, []entities.CatalogProduct{p})
+	require.True(t, ok)
+	require.Equal(t, "300.00", q.Total)
+}
+
+func TestCapacityWithTermKeepsTheCapacity(t *testing.T) {
+	price := "100"
+	vat := false
+	p := entities.CatalogProduct{
+		ProductID: 1, SKU: "S", Name: "Suite", Price: &price, HasVAT: &vat, MinQuantity: 1,
+		Params: []entities.CatalogParam{{Name: "Количество устройств", Value: "10"}},
+	}
+	l := Line{Facts: []Fact{{Field: coverageField, Value: "50 устройств на 1 год", Qualifier: minimumValue}}}
+	_, ok := quoteOption(l, []entities.CatalogProduct{p})
+	require.False(
+		t,
+		ok,
+		"10 devices per pack cannot cover 50 without stacking; the demand must survive the term wording",
+	)
+}

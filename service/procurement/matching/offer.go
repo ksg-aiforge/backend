@@ -188,8 +188,8 @@ type licenseDemand struct {
 func demandFor(l Line) (licenseDemand, bool) {
 	d := licenseDemand{metric: metric(l.Value("metric"))}
 	for _, f := range l.Facts {
-		if f.Field != coverageField {
-			continue
+		if f.Field != coverageField || (durationMarker.MatchString(f.Value) && metric(f.Value) == "") {
+			continue // a period (warranty, term) is not a licensing capacity
 		}
 		m := metric(f.Value)
 		if m != "" && d.metric != "" && m != d.metric {
