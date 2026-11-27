@@ -13,7 +13,10 @@ type requestRecord struct {
 	Deadline     string        `json:"send_kp_until_at"`
 	WithoutPrice *bool         `json:"without_start_price"`
 	Condition    needCondition `json:"need_condition"`
-	Customer     struct {
+	Categories   []struct {
+		Name string `json:"name"`
+	} `json:"categories"`
+	Customer struct {
 		Name string `json:"short_name"`
 		INN  string `json:"inn"`
 	} `json:"customer"`
