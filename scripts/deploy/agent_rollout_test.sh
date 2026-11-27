@@ -63,9 +63,10 @@ case "$1 $2" in
       *) exit 1;;
     esac
     ;;
-  'scale deployment/ai-forge-agent')
-    [[ $3 == --replicas=0 || $3 == --replicas=1 ]]
-    printf 'deployment.apps/ai-forge-agent scaled\n'
+  'patch deployment')
+    [[ $3 == ai-forge-agent && $4 == --type=merge && $5 == --patch ]]
+    [[ $6 == '{"spec":{"replicas":0}}' || $6 == '{"spec":{"replicas":1}}' ]]
+    printf 'deployment.apps/ai-forge-agent patched\n'
     ;;
   'create configmap')
     [[ $3 == ai-forge-agent-status-writer-cutover && $4 == --from-literal=state=pending ]]
@@ -102,40 +103,40 @@ reset_calls() { : >"$fixture/calls"; }
 reset_calls
 [[ $(CURRENT_IMAGE=$old_image CAPABILITY= PODS_MODE=legacy prepare) == restore-reconcile ]]
 create_line=$(grep -Fn 'create configmap ai-forge-agent-status-writer-cutover --from-literal=state=pending' "$fixture/calls" | cut -d: -f1)
-scale_line=$(grep -Fn 'scale deployment/ai-forge-agent --replicas=0' "$fixture/calls" | cut -d: -f1)
-(( create_line < scale_line ))
-grep -Fqx -- '--namespace ai-forge scale deployment/ai-forge-agent --replicas=0' "$fixture/calls"
+patch_line=$(grep -Fn 'patch deployment ai-forge-agent --type=merge --patch {"spec":{"replicas":0}}' "$fixture/calls" | cut -d: -f1)
+(( create_line < patch_line ))
+grep -Fqx -- '--namespace ai-forge patch deployment ai-forge-agent --type=merge --patch {"spec":{"replicas":0}}' "$fixture/calls"
 grep -Fqx -- '--namespace ai-forge wait --for=delete pod/legacy-writer --timeout=5m' "$fixture/calls"
 if grep -Fq 'pod/migration-hook' "$fixture/calls"; then exit 1; fi
 
 reset_calls
 [[ $(CURRENT_IMAGE=$old_image CAPABILITY=events-v1 prepare) == ready ]]
-if grep -Fq ' scale ' "$fixture/calls"; then exit 1; fi
+if grep -Fq ' patch deployment ' "$fixture/calls"; then exit 1; fi
 
 reset_calls
 [[ $(DEPLOYMENT_PRESENT=false prepare) == restore ]]
-if grep -Fq ' scale ' "$fixture/calls"; then exit 1; fi
+if grep -Fq ' patch deployment ' "$fixture/calls"; then exit 1; fi
 
 # A retry after a failed rollout remains safe: scale-to-zero is idempotent and there are no old pods left.
 reset_calls
 [[ $(CUTOVER_PENDING=true CURRENT_IMAGE=$old_image CAPABILITY= PODS_MODE=none CURRENT_REPLICAS=0 prepare) == restore-reconcile ]]
-grep -Fqx -- '--namespace ai-forge scale deployment/ai-forge-agent --replicas=0' "$fixture/calls"
+grep -Fqx -- '--namespace ai-forge patch deployment ai-forge-agent --type=merge --patch {"spec":{"replicas":0}}' "$fixture/calls"
 if grep -Fq 'create configmap' "$fixture/calls"; then exit 1; fi
 
 # Helm applied the capability but left the externally drained replica count: retry restores it without another drain.
 reset_calls
 [[ $(CUTOVER_PENDING=true CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=none CURRENT_REPLICAS=0 prepare) == restore-reconcile ]]
-if grep -Fq ' scale ' "$fixture/calls"; then exit 1; fi
+if grep -Fq ' patch deployment ' "$fixture/calls"; then exit 1; fi
 
 # A failed atomic rollback restores the legacy template, but the durable marker forces another drain and reconcile.
 reset_calls
 [[ $(CUTOVER_PENDING=true CURRENT_IMAGE=$old_image CAPABILITY= PODS_MODE=legacy prepare) == restore-reconcile ]]
-grep -Fqx -- '--namespace ai-forge scale deployment/ai-forge-agent --replicas=0' "$fixture/calls"
+grep -Fqx -- '--namespace ai-forge patch deployment ai-forge-agent --type=merge --patch {"spec":{"replicas":0}}' "$fixture/calls"
 
 # A new writer from a failed job still requires reconcile even though no second drain is needed.
 reset_calls
 [[ $(CUTOVER_PENDING=true CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=none prepare) == ready-reconcile ]]
-if grep -Fq ' scale ' "$fixture/calls"; then exit 1; fi
+if grep -Fq ' patch deployment ' "$fixture/calls"; then exit 1; fi
 
 reset_calls
 [[ $(CURRENT_IMAGE=$new_image CAPABILITY=events-v1 PODS_MODE=verify verify) == pod/current-writer ]]

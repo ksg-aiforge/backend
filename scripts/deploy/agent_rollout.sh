@@ -86,7 +86,8 @@ prepare() {
     fail 'Agent ReplicaSets are unavailable'
   replica_set_uids="$(owned_replica_sets "$uid" <<<"$replica_sets" | jq -c '[.[].metadata.uid]')" ||
     fail 'Agent ReplicaSet ownership is unavailable'
-  kube scale deployment/"$PROJECT_NAME" --replicas=0 >/dev/null || fail 'Cannot drain the legacy writers'
+  kube patch deployment "$PROJECT_NAME" --type=merge --patch '{"spec":{"replicas":0}}' >/dev/null ||
+    fail 'Cannot drain the legacy writers'
   pods="$(kube get pods -l "app.kubernetes.io/instance=$PROJECT_NAME" -o json)" ||
     fail 'Agent pods are unavailable after drain'
   owned_pods "$replica_set_uids" <<<"$pods" | wait_for_deletion
