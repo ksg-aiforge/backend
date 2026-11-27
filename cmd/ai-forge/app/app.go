@@ -16,7 +16,7 @@ func NewCommand(version string) *cobra.Command {
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 	}
-	command.AddCommand(agent.NewCommand(version), initial.NewCommand(version), catalog.NewCommand(version))
+	command.AddCommand(agent.NewCommand(version), initial.NewCommand(version), catalog.NewCommand(version), agent.NewFixtureExportCommand())
 
 	return command
 }
