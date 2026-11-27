@@ -83,6 +83,7 @@ type tenderListBaseRow struct {
 	CardUnavailable      bool                       `db:"card_unavailable"`
 	TechSpecLots         []byte                     `db:"tech_spec_lots"`
 	TechSpecReady        bool                       `db:"tech_spec_ready"`
+	ListHidden           bool                       `db:"list_hidden"`
 	LastSeen             time.Time                  `db:"last_seen"`
 }
 
@@ -140,6 +141,9 @@ func (s *Storage) ReadTenderListProcedures(
 	documentsByKey := make(map[entities.ProcurementKey]map[string]bool)
 	missingDocumentFacts := make([]entities.ProcurementKey, 0)
 	for _, row := range rows {
+		if row.ListHidden {
+			continue
+		}
 		key := entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}
 		if !row.TechSpecReady {
 			missingDocumentFacts = append(missingDocumentFacts, key)
@@ -169,6 +173,10 @@ func (s *Storage) ReadTenderListProcedures(
 	byKey := make(map[entities.ProcurementKey]*entities.ProcurementReadProcedure, len(rows))
 	for _, row := range rows {
 		key := entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}
+		if row.ListHidden {
+			procedures = append(procedures, entities.ProcurementReadProcedure{Key: key, LastSeen: row.LastSeen})
+			continue
+		}
 		card, cardErr := tenderListCard(row)
 		if cardErr != nil {
 			return nil, fmt.Errorf("projecting tender list card %s/%s: %w", row.Source, row.ExternalID, cardErr)
@@ -415,7 +423,7 @@ func (s *Storage) readTenderListBaseRows(
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
 		SELECT p.source, p.external_id, p.status, p.last_seen,
 			coalesce(p.card_hash, '') AS card_version,
-			projected.card,
+			CASE WHEN visibility.hidden THEN NULL ELSE projected.card END AS card,
 			coalesce(projected.read->>'contractFormat', 'unknown') AS contract_format,
 			coalesce((projected.read->>'separateLots')::BOOL, false) AS separate_lots,
 			(coalesce(p.card_hash, '') = '' OR projected.read IS NOT NULL) AS snapshot_ready,
@@ -423,13 +431,14 @@ func (s *Storage) readTenderListBaseRows(
 			coalesce(projected.read ? 'techSpecLots', false) AS tech_spec_ready,
 			coalesce(q.input_version, '') AS input_version,
 			coalesce(q.pipeline_version, '') AS qualification_version,
-			CASE WHEN p.analysis_pending = false AND q.source IS NOT NULL
+			CASE WHEN NOT visibility.hidden AND p.analysis_pending = false AND q.source IS NOT NULL
 				AND ($1 = '' OR q.pipeline_version = $1) AND q.admission IS NOT NULL AND q.retry_at IS NULL
 				THEN q.admission ELSE 'null'::JSONB END AS admission,
 			p.analysis_pending,
-			(p.analysis_pending IS DISTINCT FROM false OR q.source IS NULL OR ($1 <> '' AND q.pipeline_version <> $1)
-				OR q.admission IS NULL OR q.retry_at IS NOT NULL) AS qualification_pending,
-			false AS card_changed, false AS card_unavailable
+			(p.analysis_pending IS DISTINCT FROM false OR q.source IS NULL
+			 OR ($1 <> '' AND q.pipeline_version <> $1) OR q.admission IS NULL OR q.retry_at IS NOT NULL)
+			AS qualification_pending,
+			false AS card_changed, false AS card_unavailable, visibility.hidden AS list_hidden
 		FROM procurement p
 		CROSS JOIN LATERAL (
 			SELECT p.qualification_summary->'read' AS read,
@@ -437,6 +446,16 @@ func (s *Storage) readTenderListBaseRows(
 		) AS projected
 		LEFT JOIN procurement_qualification q
 		  ON (q.source, q.external_id) = (p.source, p.external_id)
+		CROSS JOIN LATERAL (
+			SELECT nullif(projected.card->>'deadline', '') IS NULL OR coalesce((
+				p.analysis_pending = false AND q.source IS NOT NULL
+				AND ($1 = '' OR q.pipeline_version = $1) AND q.retry_at IS NULL
+				AND CASE WHEN jsonb_typeof(q.admission) = 'array'
+					THEN jsonb_array_length(q.admission) = 1 ELSE false END
+				AND coalesce(q.admission->0->>'state' = 'excluded', false)
+				AND coalesce(q.admission->0->>'evaluationState', '') <> 'pending'
+			), false) AS hidden
+		) AS visibility
 		WHERE p.status IN ('open', 'unknown')
 		ORDER BY p.source, p.external_id
 	`, qualificationVersion)
@@ -503,6 +522,9 @@ func (s *Storage) readTenderListDocumentFacts(
 }
 
 func tenderListCard(row tenderListBaseRow) (entities.ProcurementCard, error) {
+	if row.ListHidden {
+		return entities.ProcurementCard{}, nil
+	}
 	key := entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}
 	var card entities.ProcurementCard
 	if err := json.Unmarshal(row.Card, &card); err != nil {

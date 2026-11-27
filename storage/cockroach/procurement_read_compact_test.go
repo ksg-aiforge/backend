@@ -70,6 +70,14 @@ func TestTenderListCardMapsSummaryFieldsWithoutHeavyDetails(t *testing.T) {
 	require.Empty(t, card.Raw)
 }
 
+func TestTenderListHiddenCardSkipsPayloadDecoding(t *testing.T) {
+	card, err := tenderListCard(tenderListBaseRow{
+		Source: "source", ExternalID: "hidden", Card: []byte("not-json"), ListHidden: true,
+	})
+	require.NoError(t, err)
+	require.Empty(t, card)
+}
+
 func TestTenderListSnapshotKeepsOnlyCompactCardAndExactDocumentIdentity(t *testing.T) {
 	separateLotsKey := "Порядок подачи предложений"
 	separateLotsKey = " " + separateLotsKey + " "

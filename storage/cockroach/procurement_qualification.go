@@ -36,9 +36,15 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 		`); err != nil {
 			return fmt.Errorf("reading qualification cursor: %w", err)
 		}
-		var keys []qualificationKey
+		var keys []struct {
+			qualificationKey
+
+			TechSpecReady bool `db:"tech_spec_ready"`
+		}
 		if err := db.SelectContext(ctx, &keys, `
-			SELECT source, external_id FROM procurement
+			SELECT source, external_id,
+				coalesce(qualification_summary->'read' ? 'techSpecLots', false) AS tech_spec_ready
+			FROM procurement
 			WHERE (source, external_id) > ($1, $2)
 			ORDER BY source, external_id LIMIT $3
 		`, cursor.Source, cursor.ExternalID, limit); err != nil {
@@ -48,6 +54,11 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 			input, err := s.qualificationInput(ctx, key.domain(), version)
 			if err != nil {
 				return err
+			}
+			if !key.TechSpecReady && input.CardVersion != "" {
+				if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card, input.Documents); err != nil {
+					return err
+				}
 			}
 			current, err := s.qualificationResultCurrent(ctx, input)
 			if err != nil {
@@ -74,7 +85,7 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 		}
 		cursor = qualificationKey{}
 		if len(keys) == limit {
-			cursor = keys[len(keys)-1]
+			cursor = keys[len(keys)-1].qualificationKey
 		}
 		if _, err := db.ExecContext(ctx, `
 			UPDATE procurement_qualification_cursor SET source = $1, external_id = $2 WHERE singleton
@@ -212,10 +223,7 @@ func (s *Storage) ReconcileLegacyTenderAnalysis(
 			SELECT source, external_id, analysis_pending FROM procurement
 			WHERE status IN ('open', 'unknown') AND (
 				analysis_pending IS NULL OR
-				(coalesce(card_hash, '') <> '' AND (
-					qualification_summary->'read' IS NULL OR
-					NOT (qualification_summary->'read' ? 'techSpecLots')
-				))
+				(coalesce(card_hash, '') <> '' AND qualification_summary->'read' IS NULL)
 			)
 			ORDER BY source, external_id LIMIT $1 FOR UPDATE SKIP LOCKED
 		`, limit); err != nil {
@@ -247,10 +255,7 @@ func (s *Storage) ReconcileLegacyTenderAnalysis(
 				SELECT 1 FROM procurement
 				WHERE status IN ('open', 'unknown') AND (
 					analysis_pending IS NULL OR
-					(coalesce(card_hash, '') <> '' AND (
-						qualification_summary->'read' IS NULL OR
-						NOT (qualification_summary->'read' ? 'techSpecLots')
-					))
+					(coalesce(card_hash, '') <> '' AND qualification_summary->'read' IS NULL)
 				)
 			)
 		`); err != nil {
