@@ -67,9 +67,9 @@ func TestNeuralProxyChat(t *testing.T) {
 	require.NotEqual(t, first.GetMessages()[1].GetContent(), second.GetMessages()[1].GetContent())
 
 	for _, variant := range []NeuralSettings{
-		{Provider: openRouterProvider, Model: "other-model", Reasoning: reasoningMedium, MaxTokens: 1200},
-		{Provider: openRouterProvider, Model: testModel, Reasoning: reasoningLow, MaxTokens: 1200},
-		{Provider: openRouterProvider, Model: testModel, Reasoning: reasoningMedium, MaxTokens: 2800},
+		{Provider: ProviderOpenRouter, Model: "other-model", Reasoning: reasoningMedium, MaxTokens: 1200},
+		{Provider: ProviderOpenRouter, Model: testModel, Reasoning: reasoningLow, MaxTokens: 1200},
+		{Provider: ProviderOpenRouter, Model: testModel, Reasoning: reasoningMedium, MaxTokens: 2800},
 	} {
 		other, buildErr := NewNeuralProxy(rpc, testKey, variant)
 		require.NoError(t, buildErr)
@@ -314,7 +314,7 @@ func validChatResponse() *proxyv1.ChatResponse {
 }
 
 func testNeuralSettings() NeuralSettings {
-	return NeuralSettings{Provider: openRouterProvider, Model: testModel, Reasoning: reasoningLow, MaxTokens: 2800}
+	return NeuralSettings{Provider: ProviderOpenRouter, Model: testModel, Reasoning: reasoningLow, MaxTokens: 2800}
 }
 
 func TestNeuralProxyNormalizesRPCDeadline(t *testing.T) {

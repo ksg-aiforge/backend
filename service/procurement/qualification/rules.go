@@ -327,3 +327,36 @@ func LotProperties(properties map[string]string) map[string]string {
 	}
 	return result
 }
+
+// MatchingCeiling recovers the confirmed lot amount from the same evidence used for admission.
+func MatchingCeiling(card entities.ProcurementCard, decision entities.QualificationAdmission) *string {
+	var candidates []string
+	for _, c := range decision.Conditions {
+		if c.Code != entities.QualificationNMC || c.Verdict != entities.QualificationYes {
+			continue
+		}
+		for _, proof := range c.Evidence {
+			v := proof.Quote
+			if fields := inlineNMC.FindStringSubmatch(normalized(v)); len(fields) > 1 {
+				v = fields[1]
+			}
+			if CheckAmount(v, "RUB") == entities.QualificationYes {
+				candidates = append(candidates, v)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		v, _ := initialPrice(card)
+		if v == nil || CheckAmount(*v, "RUB") != entities.QualificationYes {
+			return nil
+		}
+		candidates = append(candidates, *v)
+	}
+	for _, v := range candidates[1:] {
+		if !equalAmount(candidates[0], v) {
+			return nil
+		}
+	}
+	value := strings.ReplaceAll(strings.Join(strings.Fields(candidates[0]), ""), ",", ".")
+	return &value
+}

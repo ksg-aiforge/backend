@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -77,7 +76,10 @@ func qualificationModel(
 	if !ok {
 		return nil, nil, errors.New("llmStages.procurementQualification is required")
 	}
-	key := strings.TrimSpace(stage.Key)
+	key, err := stageKey(stage)
+	if err != nil {
+		return nil, nil, err
+	}
 	if key == "" {
 		return nil, nil, errors.New("llmStages.procurementQualification.key is required")
 	}

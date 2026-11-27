@@ -50,7 +50,16 @@ volumes:
               - key: ca.crt
                 path: ca.crt
 
+  - name: matching-keys
+    secret:
+      secretName: ai-forge-matching-agent
+      optional: true
+      defaultMode: 288
+
 volumeMounts:
+  - name: matching-keys
+    mountPath: /var/run/ai-forge/matching
+    readOnly: true
   - name: config
     mountPath: /opt/ai-forge
     readOnly: true

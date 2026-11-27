@@ -1,0 +1,15 @@
+{
+  "cases": [
+    {
+      "source": "clickmarket",
+      "externalId": "01981d67-eca9-71ac-b36a-b8134a3597ef",
+      "lot": "01981d67-eca9-71ac-b36a-b8134a3597ef",
+      "document": "https://click.etpgpb.ru/api/v1/public/quote-request/01981d67-eca9-71ac-b36a-b8134a3597ef/attachment/01981d6a-0660-7394-9f4b-a68f77268d6a/download",
+      "sha256": "f96ae71175def68aa88c1ba94a721e4778b0ea2588a9b9c125a385d8114c5870",
+      "number": "1",
+      "requestedSKU": "LBW-BC-12M-6-A3-FST",
+      "requirements": "Dr.Web Desktop Security Suite, 6 ПК, подписка на 12 месяцев, количество 1",
+      "forbiddenExact": [522496]
+    }
+  ]
+}

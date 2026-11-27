@@ -38,7 +38,29 @@ llmStages:
     maxTokens: 2800
     key: ""
 
+  procurementMatchExtract:
+    provider: openrouter
+    model: openai/gpt-oss-20b
+    reasoning: low
+    maxTokens: 8192
+    keyFile: /var/run/ai-forge/matching/llm-key
+
+  procurementMatchQuery:
+    provider: openrouter
+    model: openai/gpt-oss-20b
+    reasoning: low
+    maxTokens: 256
+    keyFile: /var/run/ai-forge/matching/llm-key
+
+  procurementMatchSelect:
+    provider: openrouter
+    model: openai/gpt-oss-20b
+    reasoning: low
+    maxTokens: 8192
+    keyFile: /var/run/ai-forge/matching/llm-key
+
 procurement:
+  matchingWorkers: 0
   qualificationWorkers: 0
   qualification:
     converterUrl: http://service.converter.svc.cluster.local:8080
@@ -55,3 +77,14 @@ procurement:
     - id: roseltorg
     - id: fabrikant
     - id: rts
+
+meilisearch:
+  url: http://ai-forge-meilisearch:7700
+  index: products
+  embedder: catalog
+  indexKeyFile: /var/run/ai-forge/indexer/index-key
+  embedderKey: ""
+  searchKeyFile: /var/run/ai-forge/matching/search-key
+  templateBytes: 2048
+  limit: 20
+  expandBelow: 5

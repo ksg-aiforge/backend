@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	openRouterProvider = "openrouter"
+	ProviderOpenRouter = "openrouter"
 	reasoningLow       = "low"
 	reasoningMedium    = "medium"
 	neuralCallTimeout  = 75 * time.Second
@@ -75,7 +75,7 @@ type NeuralProxy struct {
 }
 
 func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings NeuralSettings) (*NeuralProxy, error) {
-	if settings.Provider != openRouterProvider {
+	if settings.Provider != ProviderOpenRouter {
 		return nil, errors.New("qualification llm.provider must be openrouter")
 	}
 	model := strings.TrimSpace(settings.Model)
@@ -98,9 +98,7 @@ func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings Ne
 	if err != nil {
 		return nil, err
 	}
-	identity := fmt.Sprintf("rules-v5\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
-		documentSourceVersion, settings.Provider, model, effort, settings.MaxTokens, prompt, findingsSchema)
-	version := fingerprintNeuralSettings(identity)
+	version := qualificationVersion(settings, model, effort)
 
 	return &NeuralProxy{
 		client:      client,
@@ -112,6 +110,20 @@ func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings Ne
 		version:     version,
 		session:     fingerprintNeuralSettings("ai-forge-procurement-qualification\x00" + version),
 	}, nil
+}
+
+// PipelineVersion lets a result reader verify admission without opening a model connection.
+func PipelineVersion(s NeuralSettings) (string, error) {
+	effort, err := reasoningEffort(s.Reasoning)
+	if err != nil {
+		return "", err
+	}
+	return qualificationVersion(s, strings.TrimSpace(s.Model), effort), nil
+}
+func qualificationVersion(settings NeuralSettings, model string, effort proxyv1.ReasoningEffort) string {
+	identity := fmt.Sprintf("rules-v5\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
+		documentSourceVersion, settings.Provider, model, effort, settings.MaxTokens, prompt, findingsSchema)
+	return fingerprintNeuralSettings(identity)
 }
 
 func fingerprintNeuralSettings(identity string) string {

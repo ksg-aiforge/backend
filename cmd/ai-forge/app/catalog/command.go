@@ -58,7 +58,12 @@ func NewCommand(version string) *cobra.Command {
 	}
 	flags.Register(command.PersistentFlags())
 	options.register(command.Flags())
-	command.AddCommand(newImportCommand(&flags, version), newStatusCommand(&flags), newFeedCommand(&flags))
+	command.AddCommand(
+		newSearchIndexCommand(&flags),
+		newImportCommand(&flags, version),
+		newStatusCommand(&flags),
+		newFeedCommand(&flags),
+	)
 
 	return command
 }
