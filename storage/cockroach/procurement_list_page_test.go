@@ -43,9 +43,20 @@ func TestTenderListCursorBindsFilterAndContainsOnlyActiveSortKeys(t *testing.T) 
 	fingerprint, err := tenderListFilterFingerprint(request)
 	require.NoError(t, err)
 	row := tenderListPageRow{
-		Source: "tektorg", ExternalID: "42", Lot: "lot", DeadlineNano: now.Add(time.Hour).UnixNano(),
-		PublishedNano: now.UnixNano(), TitleSort: []byte{1, 2, 3}, CustomerSort: []byte{4, 5, 6},
-		SourceSort: []byte{7, 8, 9}, PaymentRisk: 3, VendorRisk: 1, Number: "N", LotNumber: "L",
+		tenderListKeyRow: tenderListKeyRow{
+			Source:     "tektorg",
+			ExternalID: "42",
+			Lot:        "lot",
+		},
+		DeadlineNano:  now.Add(time.Hour).UnixNano(),
+		PublishedNano: now.UnixNano(),
+		TitleSort:     []byte{1, 2, 3},
+		CustomerSort:  []byte{4, 5, 6},
+		SourceSort:    []byte{7, 8, 9},
+		PaymentRisk:   3,
+		VendorRisk:    1,
+		Number:        "N",
+		LotNumber:     "L",
 	}
 	token, err := encodeTenderListCursor(row, request, fingerprint)
 	require.NoError(t, err)

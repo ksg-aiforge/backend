@@ -27,12 +27,13 @@ import (
 )
 
 type tenderReader struct {
-	query    manager.TenderReadQuery
-	list     manager.TenderReadResult
-	detail   manager.TenderDetail
-	found    bool
-	err      error
-	userName string
+	query      manager.TenderReadQuery
+	list       manager.TenderReadResult
+	detail     manager.TenderDetail
+	found      bool
+	err        error
+	userName   string
+	exportRows []manager.TenderExportRow
 }
 
 func (r *tenderReader) List(
@@ -176,7 +177,6 @@ func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {
 		{http.MethodGet, "/api/v1/tenders/id/proposal"},
 		{http.MethodPost, "/api/v1/tenders/id/proposal/render"},
 		{http.MethodDelete, "/api/v1/tenders/id"},
-		{http.MethodGet, "/api/v1/tenders/export.xlsx"},
 		{http.MethodGet, "/api/v1/tenders/deadlines"},
 		{http.MethodGet, "/api/v1/vendors"},
 		{http.MethodGet, "/api/v1/me"},

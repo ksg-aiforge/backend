@@ -20,10 +20,22 @@ import (
 
 const tenderListCursorVersion = 1
 
+type tenderListKeyRow struct {
+	Source     string `db:"source"`
+	ExternalID string `db:"external_id"`
+	Lot        string `db:"lot"`
+}
+
+func (row tenderListKeyRow) key() entities.TenderListPageKey {
+	return entities.TenderListPageKey{
+		ProcurementKey: entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID},
+		Lot:            row.Lot,
+	}
+}
+
 type tenderListPageRow struct {
-	Source        string   `db:"source"`
-	ExternalID    string   `db:"external_id"`
-	Lot           string   `db:"lot"`
+	tenderListKeyRow
+
 	Score         *int     `db:"score"`
 	DeadlineNano  int64    `db:"deadline_unix_nano"`
 	NMC           *float64 `db:"nmc"`
@@ -133,11 +145,31 @@ func (s *Storage) ReadTenderListPage(
 	}
 	result.Keys = make([]entities.TenderListPageKey, len(rows))
 	for i, row := range rows {
-		result.Keys[i] = entities.TenderListPageKey{
-			ProcurementKey: entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}, Lot: row.Lot,
-		}
+		result.Keys[i] = row.key()
 	}
 	return result, nil
+}
+
+func (s *Storage) ReadTenderExportKeys(
+	ctx context.Context,
+	request entities.TenderListPageRequest,
+) ([]entities.TenderListPageKey, error) {
+
+	base, args := tenderListCandidatesSQL(request)
+	filters, filterArgs := tenderListFiltersSQL(request)
+	args = append(args, filterArgs...)
+	order := tenderListOrderSQL(tenderListOrder(request, nil))
+	query := sqlx.Rebind(sqlx.DOLLAR, base+" SELECT source,external_id,lot FROM candidates "+filters+order)
+
+	var rows []tenderListKeyRow
+	if err := s.connection(ctx).SelectContext(ctx, &rows, query, args...); err != nil {
+		return nil, fmt.Errorf("reading tender export keys: %w", err)
+	}
+	keys := make([]entities.TenderListPageKey, len(rows))
+	for i, row := range rows {
+		keys[i] = row.key()
+	}
+	return keys, nil
 }
 
 func tenderListCandidatesSQL(request entities.TenderListPageRequest) (string, []any) {
