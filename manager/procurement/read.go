@@ -435,7 +435,10 @@ func tenderSummaries(
 	}
 	items := make([]TenderSummary, 0, len(admissions))
 	for _, admission := range admissions {
-		if admission.State == entities.QualificationExcluded {
+		pending := procedure.QualificationPending || procedure.CardChanged || procedure.CardUnavailable ||
+			(qualificationVersion != "" && procedure.QualificationVersion != qualificationVersion) ||
+			admission.EvaluationState == entities.QualificationEvaluationPending
+		if admission.State == entities.QualificationExcluded && !pending {
 			continue
 		}
 		item, ok := makeTenderSummary(procedure, qualificationVersion, admission, now)
@@ -480,6 +483,9 @@ func makeTenderSummary(
 	status := "new"
 	if pending {
 		status = "processing"
+		viewAdmission = tenderAdmission(entities.QualificationAdmission{
+			State: entities.QualificationReview, Reason: "Анализ ещё выполняется", Conditions: pendingAdmissionConditions(),
+		})
 	}
 	nmc := fixtureNMC(card, admission)
 	facts := procedure.Facts[admission.LotID]

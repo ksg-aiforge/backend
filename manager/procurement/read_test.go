@@ -70,6 +70,11 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 			readProcedure("review", now.Add(5*time.Hour), admission("", entities.QualificationReview)),
 			readProcedure("excluded", now.Add(4*time.Hour), admission("", entities.QualificationExcluded)),
 			readProcedure("pending", now.Add(3*time.Hour)),
+			func() entities.ProcurementReadProcedure {
+				stale := readProcedure("stale", now.Add(2*time.Hour), admission("", entities.QualificationExcluded))
+				stale.QualificationPending = true
+				return stale
+			}(),
 			readProcedure("archived", now.Add(-30*24*time.Hour), admission("", entities.QualificationAdmitted)),
 		},
 		sources: []entities.ProcurementSourceReadState{
@@ -85,8 +90,8 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 
 	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 100})
 	require.NoError(t, err)
-	require.Equal(t, 3, result.Total)
-	require.ElementsMatch(t, []string{"admitted", "review", "pending"}, tenderNumbers(result.Items))
+	require.Equal(t, 4, result.Total)
+	require.ElementsMatch(t, []string{"admitted", "review", "pending", "stale"}, tenderNumbers(result.Items))
 	require.Equal(t, now.Add(-time.Minute), result.UpdatedAt)
 	require.Equal(t, []TenderSourceStatus{
 		{Source: "tektorg", OK: true},
@@ -100,6 +105,8 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 	require.Equal(t, "new", byNumber["admitted"].Status)
 	require.Equal(t, "new", byNumber["review"].Status)
 	require.Equal(t, "processing", byNumber["pending"].Status)
+	require.Equal(t, "processing", byNumber["stale"].Status)
+	require.Equal(t, "review", byNumber["stale"].Admission.State)
 	require.Len(t, byNumber["admitted"].ScoreConditions, 5)
 
 	withArchive, err := manager.List(t.Context(), now, TenderReadQuery{
@@ -108,7 +115,7 @@ func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T)
 		PageSize:        100,
 	})
 	require.NoError(t, err)
-	require.Equal(t, 4, withArchive.Total)
+	require.Equal(t, 5, withArchive.Total)
 	require.True(t, indexTenders(withArchive.Items)["archived"].Archived)
 }
 
