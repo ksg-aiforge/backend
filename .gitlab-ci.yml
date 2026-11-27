@@ -120,7 +120,10 @@ deploy_selectel:
         echo "This pipeline has been superseded by a newer default-branch revision" >&2
         exit 1
       fi
+      agent_image="$SCR_URL/limits-registry/$IMAGE_NAME:$DOCKER_TAG"
       printf '%s' "$SCR_PASS" | helm registry login cr.selcloud.ru --username "$SCR_USER" --password-stdin
+      writer_cutover="$(bash scripts/deploy/agent_rollout.sh prepare)"
+      case "$writer_cutover" in ready|restore) ;; *) echo "Invalid writer cutover state" >&2; exit 1;; esac
       helm upgrade --install "$PROJECT_NAME" oci://cr.selcloud.ru/helm-chart/limits-chart \
         --namespace "$NAMESPACE" \
         --version "$CHART_VERSION_SELECTEL" \
@@ -130,7 +133,10 @@ deploy_selectel:
         --set-string "image.tag=$DOCKER_TAG" \
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
-      bash scripts/deploy/agent_rollout.sh
+      if [ "$writer_cutover" = restore ]; then
+        kubectl --namespace "$NAMESPACE" scale deployment/"$PROJECT_NAME" --replicas=1
+      fi
+      bash scripts/deploy/agent_rollout.sh verify "$agent_image"
 
 deploy_api:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1

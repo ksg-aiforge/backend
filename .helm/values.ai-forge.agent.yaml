@@ -26,6 +26,9 @@ args:
 podSecurityContext:
   fsGroup: 1000
 
+podAnnotations:
+  ai-forge/status-writer: events-v1
+
 volumes:
   - name: config
     configMap:

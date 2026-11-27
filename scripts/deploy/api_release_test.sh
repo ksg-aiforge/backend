@@ -155,7 +155,11 @@ assert deploy['needs'] == [
 ]
 agent_deploy = pipeline['deploy_selectel']
 agent_script = '\n'.join(agent_deploy['script'])
-assert 'agent_rollout.sh' in agent_script
+prepare = 'agent_rollout.sh prepare'
+complete = 'agent_rollout.sh verify "$agent_image"'
+upgrade = 'helm upgrade --install "$PROJECT_NAME"'
+restore = 'kubectl --namespace "$NAMESPACE" scale deployment/"$PROJECT_NAME" --replicas=1'
+assert agent_script.index(prepare) < agent_script.index(upgrade) < agent_script.index(restore) < agent_script.index(complete)
 assert 'api_release.sh' in '\n'.join(deploy['script'])
 PYTHON
 
