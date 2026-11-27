@@ -3,6 +3,7 @@ package cockroach
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -79,4 +80,66 @@ func TestMatchingCallBudgetSurvivesReclaim(t *testing.T) {
 	require.NoError(t, e)
 	require.JSONEq(t, `{"valid":true}`, string(raw))
 	require.Equal(t, 1, n)
+}
+
+func TestScheduleMatchPreservesFactsForSameInputAndResetsChangedInput(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	key := entities.ProcurementKey{Source: "schedule-idempotent-" + rand.Text(), ExternalID: "1"}
+	deadline := time.Now().Add(24 * time.Hour)
+	summary := entities.ProcurementSummary{
+		Key: key, Number: "1", Title: "Software", Status: entities.ProcurementStatusOpen, Deadline: &deadline,
+	}
+	data, err := json.Marshal(summary)
+	require.NoError(t, err)
+	_, err = db.db.ExecContext(ctx, `
+		INSERT INTO procurement(source,external_id,number,summary,status,analysis_pending)
+		VALUES($1,$2,'1',$3::JSONB,'open',false)
+	`, key.Source, key.ExternalID, string(data))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.db.ExecContext(context.Background(),
+			"DELETE FROM procurement WHERE (source,external_id)=($1,$2)", key.Source, key.ExternalID)
+	})
+	require.NoError(t, db.saveTenderListSummaryUnit(ctx, summary))
+	_, err = db.db.ExecContext(ctx, `
+		INSERT INTO procurement_qualification(source,external_id,input_version,pipeline_version,admission)
+		VALUES($1,$2,'input-1','qualification-v1','[]'::JSONB)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	match := entities.MatchKey{ProcurementKey: key, Version: "match-1", Scope: "scope"}
+	require.NoError(t, db.ScheduleMatch(ctx, match))
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement_list_unit SET payment_kind='prepay',payment_days=5
+		WHERE (source,external_id,lot)=($1,$2,'')
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+
+	require.NoError(t, db.ScheduleMatch(ctx, match))
+	var facts struct {
+		InputVersion string `db:"match_input_version"`
+		PaymentKind  string `db:"payment_kind"`
+		PaymentDays  *int   `db:"payment_days"`
+	}
+	require.NoError(t, db.db.GetContext(ctx, &facts, `
+		SELECT match_input_version,payment_kind,payment_days FROM procurement_list_unit
+		WHERE (source,external_id,lot)=($1,$2,'')
+	`, key.Source, key.ExternalID))
+	require.Equal(t, "input-1", facts.InputVersion)
+	require.Equal(t, "prepay", facts.PaymentKind)
+	require.Equal(t, 5, *facts.PaymentDays)
+
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET input_version='input-2' WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	match.Version = "match-2"
+	require.NoError(t, db.ScheduleMatch(ctx, match))
+	require.NoError(t, db.db.GetContext(ctx, &facts, `
+		SELECT match_input_version,payment_kind,payment_days FROM procurement_list_unit
+		WHERE (source,external_id,lot)=($1,$2,'')
+	`, key.Source, key.ExternalID))
+	require.Equal(t, "input-2", facts.InputVersion)
+	require.Equal(t, "unknown", facts.PaymentKind)
+	require.Nil(t, facts.PaymentDays)
 }

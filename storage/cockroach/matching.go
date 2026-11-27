@@ -80,17 +80,19 @@ func (s *Storage) PruneMatches(ctx context.Context, k entities.ProcurementKey, k
 	if keep == nil {
 		keep = []string{}
 	}
-	_, err := s.connection(ctx).
-		ExecContext(ctx, `DELETE FROM procurement_match WHERE source=$1 AND external_id=$2 AND NOT (lot=ANY($3::STRING[]))`, k.Source, k.ExternalID, keep)
-	if err != nil {
+	return s.RunInTx(ctx, func(ctx context.Context) error {
+		_, err := s.connection(ctx).
+			ExecContext(ctx, `DELETE FROM procurement_match WHERE source=$1 AND external_id=$2 AND NOT (lot=ANY($3::STRING[]))`, k.Source, k.ExternalID, keep)
+		if err != nil {
+			return err
+		}
+		_, err = s.connection(ctx).ExecContext(ctx, `
+			UPDATE procurement_list_unit SET match_input_version=NULL,payment_kind='unknown',payment_days=NULL,
+				required_delivery_days=NULL,offer_validity_days=NULL,payment_terms=NULL
+			WHERE (source,external_id)=($1,$2) AND NOT (lot=ANY($3::STRING[]))
+		`, k.Source, k.ExternalID, keep)
 		return err
-	}
-	_, err = s.connection(ctx).ExecContext(ctx, `
-		UPDATE procurement_list_unit SET match_input_version=NULL,payment_kind='unknown',payment_days=NULL,
-			required_delivery_days=NULL,offer_validity_days=NULL,payment_terms=NULL
-		WHERE (source,external_id)=($1,$2) AND NOT (lot=ANY($3::STRING[]))
-	`, k.Source, k.ExternalID, keep)
-	return err
+	})
 }
 
 func (s *Storage) rebuildTenderListMatchingState(

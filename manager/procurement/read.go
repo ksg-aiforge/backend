@@ -14,6 +14,7 @@ import (
 	"golang.org/x/text/collate"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/listing"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 )
@@ -1177,15 +1178,7 @@ func tenderVendorLabel(value *string) *string {
 }
 
 func tenderSourceLabel(value string) string {
-	labels := map[string]string{
-		"tektorg": "ТЭК-Торг", "click": "Click", "bidzaar": "Bidzaar", "rts": "РТС",
-		"mosreg": "Мосрег", "sber": "Сбербанк", "roseltorg": "Росэлторг", "fabrikant": "Фабрикант",
-		"b2bcenter": "B2B-Center",
-	}
-	if label := labels[value]; label != "" {
-		return label
-	}
-	return value
+	return listing.SourceLabel(value)
 }
 
 func compareInt(a, b int) int {

@@ -27,3 +27,26 @@ func scriptRank(value string) int {
 	}
 	return 3
 }
+
+func SourceValue(source string) string {
+	switch source {
+	case "clickmarket":
+		return "click"
+	case "sberb2b":
+		return "sber"
+	default:
+		return source
+	}
+}
+
+func SourceLabel(source string) string {
+	labels := map[string]string{
+		"tektorg": "ТЭК-Торг", "click": "Click", "bidzaar": "Bidzaar", "rts": "РТС",
+		"mosreg": "Мосрег", "sber": "Сбербанк", "roseltorg": "Росэлторг", "fabrikant": "Фабрикант",
+		"b2bcenter": "B2B-Center",
+	}
+	if label := labels[source]; label != "" {
+		return label
+	}
+	return source
+}

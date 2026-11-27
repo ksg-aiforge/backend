@@ -82,3 +82,19 @@ func TestDecodeTenderListCursorRejectsMalformedToken(t *testing.T) {
 	_, err := decodeTenderListCursor("not-base64!", request, "fingerprint")
 	require.True(t, errors.Is(err, storage.ErrInvalidPageToken))
 }
+
+func TestTenderListCursorNullableSortValuesUseSQLNullRank(t *testing.T) {
+	t.Parallel()
+
+	cursor := &tenderListCursor{}
+	for _, key := range []string{"score", "nmc", "vendor"} {
+		require.Nil(t, tenderListCursorSortValue(cursor, key), key)
+		require.Equal(t, 1, tenderListCursorNullRank(cursor, key), key)
+	}
+	score, nmc, vendor := 0, 0.0, 0
+	cursor.Score, cursor.NMC, cursor.VendorSort = &score, &nmc, &vendor
+	for _, key := range []string{"score", "nmc", "vendor"} {
+		require.NotNil(t, tenderListCursorSortValue(cursor, key), key)
+		require.Equal(t, 0, tenderListCursorNullRank(cursor, key), key)
+	}
+}

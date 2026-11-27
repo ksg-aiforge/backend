@@ -473,11 +473,17 @@ func tenderListCursorSortValue(cursor *tenderListCursor, key string) any {
 	}
 	switch key {
 	case "score":
-		return cursor.Score
+		if cursor.Score == nil {
+			return nil
+		}
+		return *cursor.Score
 	case "deadline":
 		return cursor.DeadlineNano
 	case "nmc":
-		return cursor.NMC
+		if cursor.NMC == nil {
+			return nil
+		}
+		return *cursor.NMC
 	case "offer":
 		return 0
 	case "published":
@@ -488,7 +494,10 @@ func tenderListCursorSortValue(cursor *tenderListCursor, key string) any {
 	case "title":
 		return cursor.TitleSort
 	case "vendor":
-		return cursor.VendorSort
+		if cursor.VendorSort == nil {
+			return nil
+		}
+		return *cursor.VendorSort
 	case "customer":
 		return cursor.CustomerSort
 	case "source":

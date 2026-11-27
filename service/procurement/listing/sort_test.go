@@ -17,3 +17,12 @@ func TestTextSortKeyRussianLooseNumericAndScriptOrder(t *testing.T) {
 	}
 	require.Zero(t, bytes.Compare(TextSortKey("Ёж"), TextSortKey("еж")))
 }
+
+func TestSourcePresentation(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, "click", SourceValue("clickmarket"))
+	require.Equal(t, "sber", SourceValue("sberb2b"))
+	require.Equal(t, "b2bcenter", SourceValue("b2bcenter"))
+	require.Equal(t, "B2B-Center", SourceLabel("b2bcenter"))
+}
