@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
@@ -29,6 +30,7 @@ const (
 
 	subjectQuoteMaxMin      = 40
 	subjectQuoteFloor       = 8
+	subjectYesMinRunes      = 4
 	lotItemsSource          = "card.lots.items"
 	subjectLabelDescription = "описание"
 	subjectLabelSubject     = "предмет закупки"
@@ -239,9 +241,13 @@ func SubjectFirstVeto(finding ModelFinding, set EvidenceSet) bool {
 }
 
 var (
-	subjectQuoteLabel = regexp.MustCompile(`(?i)^\s*(?:название|позиция|лот|предмет процедуры)\s*:\s*`)
-	subjectQuoteTail  = regexp.MustCompile(`\s*\([^()]*\)\s*$`)
-	subjectQuoteSkip  = regexp.MustCompile(`[\s"'«»“”„‘’]+`)
+	// \s of RE2 has no no-break spaces: they are listed explicitly in every class.
+	subjectQuoteLabel = regexp.MustCompile(
+		`(?i)^[\s\x{00A0}\x{2007}\x{202F}]*(?:название|позиция|лот|предмет процедуры)` +
+			`[\s\x{00A0}\x{2007}\x{202F}]*:[\s\x{00A0}\x{2007}\x{202F}]*`)
+	subjectQuoteTail = regexp.MustCompile(
+		`[\s\x{00A0}\x{2007}\x{202F}]*\([^()]*\)[\s\x{00A0}\x{2007}\x{202F}]*$`)
+	subjectQuoteSkip = regexp.MustCompile(`[\s\x{00A0}\x{2007}\x{202F}"'«»“”„‘’]+`)
 )
 
 // subjectCompact lowercases text and removes every space and quote character, so that a quote
@@ -253,8 +259,19 @@ func subjectCompact(text string) string {
 // cleanSubjectQuote prepares a "no" quote: label prefix and trailing quantity brackets are
 // removed, then it is compacted and dots are trimmed from the edges.
 func cleanSubjectQuote(quote string) string {
-	quote = subjectQuoteTail.ReplaceAllString(subjectQuoteLabel.ReplaceAllString(quote, ""), "")
-	return strings.Trim(subjectCompact(quote), ".")
+	return strings.Trim(subjectCompact(stripSubjectQuote(quote)), ".")
+}
+
+func stripSubjectQuote(quote string) string {
+	return subjectQuoteTail.ReplaceAllString(subjectQuoteLabel.ReplaceAllString(quote, ""), "")
+}
+
+// subjectLoose keeps only letters and digits as words: case, quotes, punctuation and all kinds
+// of spaces no longer matter. It is used for the negation check.
+func subjectLoose(text string) string {
+	return strings.Join(strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}), " ")
 }
 
 func subjectFirstCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
@@ -305,7 +322,7 @@ func matchSubjectCitations(
 			for _, line := range fragment.intactLines() {
 				compact, usable := prepareLine(fragment, line)
 				if !usable || !subjectQuoteFits(finding.Verdict, quote, compact) ||
-					subjectNegated(line, citation.Quote) {
+					subjectNegated(line, quoteText(finding.Verdict, citation.Quote)) {
 
 					continue
 				}
@@ -321,21 +338,32 @@ func matchSubjectCitations(
 	return result
 }
 
+// quoteText is the model quote as the matching sees it: a "no" quote loses label and brackets.
+func quoteText(verdict entities.QualificationVerdict, quote string) string {
+	if verdict == entities.QualificationNo {
+		return stripSubjectQuote(quote)
+	}
+	return quote
+}
+
 func subjectQuoteFits(verdict entities.QualificationVerdict, quote, line string) bool {
 	size, lineSize := utf8.RuneCountInString(quote), utf8.RuneCountInString(line)
 	if size == 0 || !strings.Contains(line, quote) {
 		return false
 	}
-	return verdict != entities.QualificationNo ||
-		(size >= min(subjectQuoteFloor, lineSize) && size >= subjectQuoteMinRunes(lineSize))
+	if verdict != entities.QualificationNo {
+		return size >= subjectYesMinRunes
+	}
+	return size >= min(subjectQuoteFloor, lineSize) && size >= subjectQuoteMinRunes(lineSize)
 }
 
-// subjectNegated applies the usual negation check only when the quote is found in the line
-// literally; a quote matched only after dropping spaces and quotes has no wording to check.
+// subjectNegated applies the usual negation check to the loose forms of the line and the quote
+// (case, quotes, punctuation and spaces ignored), so a quote matched only after normalisation
+// is checked too. A quote not found even in loose form (matched only by dropping the spaces
+// between words) has no wording to check.
 func subjectNegated(line, quote string) bool {
-	canonicalLine, canonicalQuote := canonicalCitation(line), canonicalCitation(quote)
-	return strings.Contains(normalized(canonicalLine), normalized(canonicalQuote)) &&
-		quoteNegated(canonicalLine, canonicalQuote)
+	looseLine, looseQuote := subjectLoose(line), subjectLoose(quote)
+	return looseQuote != "" && strings.Contains(looseLine, looseQuote) && quoteNegated(looseLine, looseQuote)
 }
 
 // subjectQuoteMinRunes is ceil(lineRunes/2) capped at 40: model quotes are short, so a long

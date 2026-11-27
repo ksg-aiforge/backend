@@ -595,3 +595,38 @@ func TestSubjectFindingResolvesQuoteIDIgnoringQuotes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "e7", finding.Evidence[0].ID)
 }
+
+func TestSubjectFirstNoBreakSpacesNegationAndShortYes(t *testing.T) {
+	nbsp := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Бумага офисная А4 плотная"},
+	}}
+	for _, quote := range []string{"Бумага офисная А4 плотная", "Бумага офисная А4 плотная", "позиция: Бумага офисная А4 плотная"} {
+		facts := ApplyFindings(unknownSoftware("1"), nbsp, noFinding("e1", quote, "1"))
+		require.Equal(t, entities.QualificationNo, facts.Conditions[softwareIndex].Verdict, quote)
+	}
+	require.Equal(t, "бумагаофиснаяа4", cleanSubjectQuote("позиция: Бумага офисная А4 (60 шт)"))
+
+	negated := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: `Поставка "ПО" не требуется`},
+	}}
+	yes := noFinding("e1", "Поставка ПО", "1")
+	yes[0].Verdict = entities.QualificationYes
+	facts := ApplyFindings(unknownSoftware("1"), negated, yes)
+	require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict)
+	plain := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: `Поставка "ПО" для учреждения`},
+	}}
+	require.Equal(t, entities.QualificationYes,
+		ApplyFindings(unknownSoftware("1"), plain, yes).Conditions[softwareIndex].Verdict)
+
+	short := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: "Лицензия ПО 1"},
+	}}
+	yes[0].Evidence[0].Quote = "ПО 1"
+	require.Equal(t, entities.QualificationUnknown,
+		ApplyFindings(unknownSoftware("1"), short, yes).Conditions[softwareIndex].Verdict, "3 runes")
+	yes[0].Evidence[0].Quote = "ПО 12"
+	short.Fragments[0].Text = "Лицензия ПО 12"
+	require.Equal(t, entities.QualificationYes,
+		ApplyFindings(unknownSoftware("1"), short, yes).Conditions[softwareIndex].Verdict, "4 runes")
+}
