@@ -123,7 +123,7 @@ func PipelineVersion(s NeuralSettings) (string, error) {
 	return qualificationVersion(s, strings.TrimSpace(s.Model), effort), nil
 }
 func qualificationVersion(settings NeuralSettings, model string, effort proxyv1.ReasoningEffort) string {
-	identity := fmt.Sprintf("rules-v7\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
+	identity := fmt.Sprintf("rules-v8\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
 		documentSourceVersion, settings.Provider, model, effort, settings.MaxTokens, prompt, findingsSchema)
 	return fingerprintNeuralSettings(identity)
 }

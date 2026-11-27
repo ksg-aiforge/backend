@@ -54,6 +54,7 @@ func ApplyFindings(
 	facts.EvidenceComplete = evidence.Complete
 	checkDocumentRules(&facts, evidence, findings)
 	checkPublishedRuleConflicts(&facts, evidence)
+	checkRoseltorgProcedureSubjectConflict(&facts, evidence)
 	byCode := make(map[string][]ModelFinding, len(findings))
 	for _, finding := range findings {
 		byCode[finding.Code] = append(byCode[finding.Code], finding)
@@ -74,6 +75,11 @@ func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, inde
 	check := &facts.Conditions[index]
 	if index == nmcIndex || finding.LotID != facts.LotID || (index == softwareIndex && facts.MixedSubject) {
 		markUnverifiedFinding(check)
+		return
+	}
+	if index == softwareIndex && finding.Verdict == entities.QualificationNo &&
+		incompleteProcedureSubject(*check, evidence, facts.LotID) {
+
 		return
 	}
 	proofs := verifiedCitations(finding, evidence)
@@ -112,7 +118,7 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 			}
 			for _, line := range fragment.intactLines() {
 				if quoteNegated(canonicalCitation(line), quote) ||
-					(subjectRequired && !isSubjectCitation(fragment.Source, line, quote)) {
+					(subjectRequired && !isSubjectCitation(fragment, line, quote)) {
 
 					continue
 				}
@@ -142,9 +148,15 @@ func canonicalCitation(text string) string {
 	return strings.TrimRight(strings.Join(strings.Fields(text), " "), ".;")
 }
 
-func isSubjectCitation(source, line, quote string) bool {
+func isSubjectCitation(fragment EvidenceFragment, line, quote string) bool {
+	if fragment.procedureSubject {
+		return canonicalCitation(line) == quote
+	}
+	if fragment.Source == roseltorgProcedureSubjectSource {
+		return false
+	}
 	subject, label := labeledSubject(normalized(line))
-	if source != cardTitleSource && (subject == "" || label == "наименование") {
+	if fragment.Source != cardTitleSource && (subject == "" || label == genericNameLabel) {
 		return false
 	}
 	if subject == "" {

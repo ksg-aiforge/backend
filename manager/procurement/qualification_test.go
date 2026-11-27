@@ -320,3 +320,58 @@ func TestQualificationSkipsExternalCallsBeforeImportCompletes(t *testing.T) {
 		})
 	}
 }
+
+func TestQualificationChecksLotDocumentAgainstRoseltorgProcedureSubject(t *testing.T) {
+	const repair = "Ремонт систем пожарной сигнализации"
+	for _, tc := range []struct {
+		name, subject, document string
+		limited                 bool
+		want                    entities.QualificationReasonCode
+	}{
+		{"license to an unfamiliar product", repair, "Предмет закупки: Лицензия Киберщит 1", false,
+			entities.QualificationConflictingEvidence},
+		{"lot work contradicts common software subject", "Поставка программного обеспечения",
+			"Предмет закупки: Ремонт кровель", false, entities.QualificationConflictingEvidence},
+		{"unread lot specification", repair, "", true, entities.QualificationIncompleteSource},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := entities.QualificationInput{
+				CardVersion: "card-v1",
+				Card: entities.ProcurementCard{
+					ProcurementSummary: entities.ProcurementSummary{
+						Key:   entities.ProcurementKey{Source: "roseltorg", ExternalID: "B2011261653551/1"},
+						Title: "Юг. Сочи", Number: "B2011261653551", Status: entities.ProcurementStatusOpen,
+					},
+					Lots: []entities.ProcurementLot{{ID: "1", Subject: "Юг. Сочи"}},
+					Properties: map[string]string{
+						"Информация о процедуре": "Номер процедуры B2011261653551 Наименование процедуры " +
+							tc.subject + " Торговая секция Росэлторг.Бизнес",
+					},
+				},
+				Documents: []entities.QualificationDocument{
+					{File: entities.ProcurementFile{ID: "spec", LotID: "1", Name: "spec.pdf"},
+						Object: &entities.ProcurementObject{SHA256: "document-v1"}, State: qualificationDocumentReady},
+				},
+			}
+			extractor := qualificationDocumentExtractor(func(
+				_ context.Context, doc entities.QualificationDocument,
+			) (qualification.DocumentText, error) {
+
+				return qualification.DocumentText{File: doc, Text: tc.document, Limited: tc.limited}, nil
+			})
+			m := NewQualificationManager(nil, extractor, nil, "test", slog.New(slog.DiscardHandler))
+			decision, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
+			require.False(t, retry)
+			require.Equal(t, entities.QualificationAdmitted, decision.State)
+			require.True(t, decision.NeedsReview)
+			check := decision.Conditions[0]
+			require.Equal(t, entities.QualificationUnknown, check.Verdict)
+			require.Equal(t, tc.want, check.ReasonCode)
+			require.Equal(t, "card.procedure_subject", check.Evidence[0].Source)
+			if tc.want == entities.QualificationConflictingEvidence {
+				require.Len(t, check.Evidence, 2)
+				require.Equal(t, "spec", check.Evidence[1].FileID)
+			}
+		})
+	}
+}
