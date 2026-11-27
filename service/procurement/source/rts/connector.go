@@ -49,8 +49,6 @@ type Connector struct {
 
 	mu   sync.Mutex
 	xsrf *xsrfSession
-	// previous is the last page read, to notice a service that ignores skip.
-	previous listPosition
 }
 
 func New(client *http.Client, endpoint *url.URL) *Connector {
@@ -62,10 +60,10 @@ func (c *Connector) Capabilities() source.Capabilities {
 }
 
 // List reads small procurements open for submissions from the aggregator search that its own page uses.
-// The status comes from the search filter, and the poll cutoff by publication date is applied by the caller,
-// because the search is sorted by publication date, newest first.
+// The filter supplies a default status when the list card has no explicit status. The caller applies the
+// cutoff by publication date because the search is sorted by publication date, newest first.
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
-	page, err := source.PageNumber(query.Cursor)
+	cursor, err := parseListCursor(query.Cursor)
 	if err != nil {
 		return source.ListPage{}, err
 	}
@@ -73,7 +71,8 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	ctx, cancel := context.WithTimeout(ctx, listTimeout)
 	defer cancel()
 
-	raw, err := c.search(ctx, (page-1)*pageSize)
+	page := cursor.Skip/pageStep + 1
+	raw, err := c.search(ctx, cursor.Skip)
 	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
 	if err != nil {
 		return result, fmt.Errorf(
@@ -90,18 +89,37 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		return result, err
 	}
 
-	seen := make(map[string]bool)
-	cards, skipped := 0, 0
-	firstCard := ""
+	var cards []entities.ProcurementSummary
 	for node := range source.Elements(root, "div") {
-		if !source.HasClass(node, cardClass) {
-			continue
+		if source.HasClass(node, cardClass) {
+			cards = append(cards, c.summary(node))
 		}
-		cards++
-		record := c.summary(node)
-		if cards == 1 {
-			firstCard = record.CardURL
-		}
+	}
+	last, err := endOfResults(root, cursor.Skip, len(cards))
+	if err != nil {
+		c.resetSession()
+		return result, err
+	}
+	fresh, next, err := cursor.advance(cards, last)
+	if err != nil {
+		c.resetSession()
+		return result, err
+	}
+
+	result.Observations = c.listObservations(ctx, page, fresh, len(cards))
+	result.End, result.NextCursor = last, next
+
+	return result, nil
+}
+
+func (c *Connector) listObservations(
+	ctx context.Context, page int, fresh []entities.ProcurementSummary, cards int,
+) []entities.ProcurementSummary {
+
+	var observations []entities.ProcurementSummary
+	seen := make(map[string]bool)
+	skipped := 0
+	for _, record := range fresh {
 		if record.Key.ExternalID == "" {
 			skipped++
 			continue
@@ -110,20 +128,10 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 			continue
 		}
 		seen[record.Key.ExternalID] = true
-		if record.Status == entities.ProcurementStatusUnknown {
+		if record.OriginalStatus == "" {
 			record.Status, record.OriginalStatus = entities.ProcurementStatusOpen, openOriginalStatus
 		}
-		result.Observations = append(result.Observations, record)
-	}
-	last, err := endOfResults(root, page, cards)
-	if err == nil {
-		err = c.checkProgress(page, firstCard)
-	}
-	if err != nil {
-		// The response is not what the search returns for a valid session: ask for a new one next time.
-		c.resetSession()
-		result.Observations = nil
-		return result, err
+		observations = append(observations, record)
 	}
 	if skipped > 0 {
 		c.logger.InfoContext(
@@ -131,9 +139,7 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		)
 	}
 
-	result.SetPageBoundary(page, last)
-
-	return result, nil
+	return observations
 }
 
 // search posts the filter of the aggregator page. The service accepts it only with the XSRF cookie of the search page,
@@ -174,28 +180,10 @@ func (c *Connector) search(ctx context.Context, skip int) (source.RawResponse, e
 	}
 }
 
-// checkProgress detects a service that ignores skip: two consecutive pages must not start with the same card.
-func (c *Connector) checkProgress(page int, firstCard string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if firstCard != "" && c.previous.page == page-1 && c.previous.firstCard == firstCard {
-		c.previous = listPosition{}
-		return fmt.Errorf("RTS aggregator returned the same first card for pages %d and %d", page-1, page)
-	}
-	c.previous = listPosition{page: page, firstCard: firstCard}
-
-	return nil
-}
-
 func (c *Connector) resetSession() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.xsrf = nil
-}
-
-type listPosition struct {
-	page      int
-	firstCard string
 }
 
 type xsrfSession struct {
@@ -286,7 +274,7 @@ func searchBody(skip int) map[string]any {
 	}
 }
 
-func endOfResults(root *html.Node, page, cards int) (bool, error) {
+func endOfResults(root *html.Node, skip, cards int) (bool, error) {
 	var total int
 	var found bool
 	for node := range source.Elements(root, "input") {
@@ -302,17 +290,20 @@ func endOfResults(root *html.Node, page, cards int) (bool, error) {
 	if !found {
 		return false, errors.New("RTS aggregator result count is missing")
 	}
-	if page == 1 && (total == 0 || cards == 0) {
+	if skip == 0 && (total == 0 || cards == 0) {
 		// An empty first page is more likely a captcha or a rejected session than an empty search.
 		return false, errors.New("RTS aggregator returned no cards for the first page")
 	}
-	last := page*pageSize >= total
-	expected := min(pageSize, max(0, total-(page-1)*pageSize))
+	expected := min(pageSize, max(0, total-skip))
 	if cards < expected {
 		return false, errors.New("RTS aggregator returned fewer cards than the reported page size")
 	}
 
-	return last, nil
+	if cards > expected {
+		return false, errors.New("RTS aggregator returned more cards than the reported page size")
+	}
+
+	return skip+cards >= total, nil
 }
 
 func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Card, error) {
@@ -347,7 +338,8 @@ func (c *Connector) Card(ctx context.Context, query source.CardQuery) (source.Ca
 	result.Record.Organizer.Name = annotatedText(root, "OrganizationName")
 	result.Record.InitialPrice, result.Record.Currency = initialPrice(root)
 	if items := parsePositions(root); len(items) > 0 {
-		result.Record.Lots = []entities.ProcurementLot{{ID: summary.Number, Subject: summary.Title, Items: items}}
+		// RTS lists positions of the procurement itself, with no independent lot or lot price.
+		result.Record.Lots = []entities.ProcurementLot{{Subject: summary.Title, Items: items}}
 	}
 
 	return result, nil
@@ -374,26 +366,7 @@ func (c *Connector) summary(root *html.Node) entities.ProcurementSummary {
 		"заключение контракта":
 		summary.Status = entities.ProcurementStatusClosed
 	}
-	for anchor := range source.Elements(root, "a") {
-		ref := source.Attr(anchor, "href")
-		parsed, err := c.endpoint.Parse(ref)
-		if err != nil || ref == "" {
-			continue
-		}
-		host := strings.ToLower(parsed.Hostname())
-		if host == "market-lk.rts-tender.ru" && summary.URL == "" {
-			id := parsed.Query().Get("Id")
-			if id != "" {
-				summary.Number, summary.URL = id, parsed.String()
-				summary.Key = entities.ProcurementKey{Source: ID, ExternalID: id}
-			}
-		}
-		if parsed.Host == c.endpoint.Host && strings.HasPrefix(parsed.Path, "/search/number/") &&
-			summary.CardURL == "" {
-
-			summary.CardURL = parsed.String()
-		}
-	}
+	c.readLinks(root, &summary)
 
 	for node := range source.Elements(root, "time") {
 		parsed := source.ParseMoscowDate(source.Attr(node, "datetime"))
@@ -409,6 +382,41 @@ func (c *Connector) summary(root *html.Node) entities.ProcurementSummary {
 	}
 
 	return summary
+}
+
+func (c *Connector) readLinks(root *html.Node, summary *entities.ProcurementSummary) {
+	var cardID string
+	var ambiguousCard bool
+	for anchor := range source.Elements(root, "a") {
+		ref := source.Attr(anchor, "href")
+		parsed, err := c.endpoint.Parse(ref)
+		if err != nil || ref == "" {
+			continue
+		}
+		host := strings.ToLower(parsed.Hostname())
+		if host == "market-lk.rts-tender.ru" && summary.URL == "" {
+			id := parsed.Query().Get("Id")
+			if id != "" {
+				summary.Number, summary.URL = id, parsed.String()
+				summary.Key = entities.ProcurementKey{Source: ID, ExternalID: id}
+			}
+		}
+		if parsed.Host != c.endpoint.Host {
+			continue
+		}
+		id := listCardID(parsed.Path)
+		if id == "" {
+			continue
+		}
+		if cardID == "" {
+			cardID, summary.CardURL = id, parsed.String()
+		} else if id != cardID {
+			ambiguousCard = true
+		}
+	}
+	if ambiguousCard {
+		summary.CardURL = ""
+	}
 }
 
 func initialPrice(root *html.Node) (*string, string) {
@@ -474,13 +482,19 @@ func parsePositions(root *html.Node) []entities.ProcurementItem {
 		if !source.HasClass(table, "tru-position-table") {
 			continue
 		}
+		position := -1
 		for row := range source.Elements(table, "tr") {
-			if !source.HasClass(row, "card-table__additional-info") {
-				if name := positionName(row); name != "" {
-					positions = append(positions, entities.ProcurementItem{Name: name})
+			if source.HasClass(row, "card-table__additional-info") {
+				if position >= 0 {
+					applyOKPD2(&positions[position], row)
+					position = -1
 				}
-			} else if len(positions) > 0 {
-				applyOKPD2(&positions[len(positions)-1], row)
+				continue
+			}
+			position = -1
+			if name := positionName(row); name != "" {
+				position = len(positions)
+				positions = append(positions, entities.ProcurementItem{Name: name})
 			}
 		}
 	}
