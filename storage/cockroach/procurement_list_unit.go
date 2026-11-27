@@ -2,6 +2,9 @@ package cockroach
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -125,6 +128,40 @@ func (s *Storage) saveTenderListUnits(
 			unit.TitleSort, unit.CustomerSort, unit.ContractFormat, unit.HasTechSpec)
 		if err != nil {
 			return fmt.Errorf("saving tender list unit %q: %w", unit.Lot, err)
+		}
+	}
+	return s.rebuildTenderListAdmissionState(ctx, key)
+}
+
+func (s *Storage) rebuildTenderListAdmissionState(ctx context.Context, key entities.ProcurementKey) error {
+	db := s.connection(ctx)
+	if _, err := db.ExecContext(ctx, `
+		UPDATE procurement_list_unit SET admission_state=NULL,evaluation_state=NULL
+		WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID); err != nil {
+		return fmt.Errorf("resetting tender list admission state: %w", err)
+	}
+	var data []byte
+	err := db.GetContext(ctx, &data, `
+		SELECT coalesce(admission,'null'::JSONB) FROM procurement_qualification
+		WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID)
+	if errors.Is(err, sql.ErrNoRows) || string(data) == "null" {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading tender list admission state: %w", err)
+	}
+	var admissions []entities.QualificationAdmission
+	if err = json.Unmarshal(data, &admissions); err != nil {
+		return fmt.Errorf("decoding tender list admission state: %w", err)
+	}
+	for _, admission := range admissions {
+		if _, err = db.ExecContext(ctx, `
+			UPDATE procurement_list_unit SET admission_state=$4,evaluation_state=$5
+			WHERE (source,external_id,lot)=($1,$2,$3)
+		`, key.Source, key.ExternalID, admission.LotID, admission.State, admission.EvaluationState); err != nil {
+			return fmt.Errorf("saving tender list admission state: %w", err)
 		}
 	}
 	return nil

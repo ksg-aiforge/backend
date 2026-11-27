@@ -424,6 +424,9 @@ func (s *Storage) SaveQualification(
 		if changed != 1 {
 			return storage.ErrStaleQualification
 		}
+		if err = s.rebuildTenderListAdmissionState(ctx, input.Key); err != nil {
+			return err
+		}
 		return s.setTenderAnalysisPending(ctx, input.Key, retryAt != nil)
 	})
 }

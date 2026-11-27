@@ -107,7 +107,8 @@ func (s *Storage) ReadTenderListPage(
 	pageArgs := append(slices.Clone(args), seekArgs...)
 	query := baseSQL + ` SELECT source,external_id,lot,score,deadline_unix_nano,nmc,
 		effective_published_unix_nano AS published_unix_nano,
-		title_sort,vendor_sort,customer_sort,source_sort,status_rank,payment_risk,vendor_risk,number,
+		title_sort,effective_vendor_sort AS vendor_sort,customer_sort,source_sort,status_rank,payment_risk,
+		effective_vendor_risk AS vendor_risk,number,
 		effective_lot_number AS lot_number
 		FROM candidates ` + filters + seekSQL + tenderListOrderSQL(order) + " LIMIT ?"
 	pageArgs = append(pageArgs, request.PageSize+1)
@@ -144,15 +145,17 @@ func tenderListCandidatesSQL(request entities.TenderListPageRequest) (string, []
 	args := []any{
 		request.QualificationVersion, request.QualificationVersion,
 		request.MatchingScope, request.MatchingScope,
-		request.MatchingScope, request.MatchingScope,
 	}
 	query := `WITH state AS (
-		SELECT u.*, p.last_seen, q.input_version, q.admission,
+		SELECT u.*, p.last_seen, q.input_version,
+			(u.match_input_version=q.input_version AND current_match.source IS NOT NULL
+			 AND root.done AND root.reason='') AS match_current,
 			CASE WHEN u.match_input_version=q.input_version AND current_match.source IS NOT NULL
 				AND root.done AND root.reason='' THEN u.payment_kind ELSE 'unknown' END AS current_payment_kind,
 			CASE WHEN u.match_input_version=q.input_version AND current_match.source IS NOT NULL
 				AND root.done AND root.reason='' THEN u.payment_days END AS current_payment_days,
-			` + pending + ` OR coalesce(jsonb_array_length(q.admission),0)=0 AS procedure_pending
+			` + pending + ` OR coalesce(jsonb_array_length(q.admission),0)=0
+			 OR u.admission_state IS NULL AS procedure_pending
 		FROM procurement_list_unit u
 		JOIN procurement p USING (source,external_id)
 		LEFT JOIN procurement_qualification q USING (source,external_id)
@@ -163,54 +166,47 @@ func tenderListCandidatesSQL(request entities.TenderListPageRequest) (string, []
 			(root.source,root.external_id,root.lot,root.unit)=
 			(current_match.source,current_match.external_id,current_match.lot,'')
 		WHERE p.status IN ('open','unknown')
-	), expanded AS (
-		SELECT state.*, admitted.value AS effective_admission
-		FROM state
-		LEFT JOIN LATERAL jsonb_array_elements(
-			CASE WHEN procedure_pending THEN '[]'::JSONB ELSE state.admission END
-		) AS admitted(value) ON coalesce(admitted.value->>'lotId','')=state.lot
-		WHERE procedure_pending OR admitted.value IS NOT NULL
 	), vendor_values AS (
-		SELECT DISTINCT m.source,m.external_id,m.lot,
+		SELECT DISTINCT u.source,u.external_id,u.lot,
 			CASE WHEN product.vendor_slug IN (
 				'astra_rusbitech','contentai','cryptopro','cyberprotect','drweb','kaspersky','pro32',
 				'usergate','yandex','basalt_spo','positive_technologies','redsoft','other'
 			) THEN product.vendor_slug ELSE 'other' END AS vendor
-		FROM procurement_match m
-		JOIN procurement_list_unit u USING (source,external_id,lot)
-		JOIN procurement_qualification q USING (source,external_id)
-		JOIN procurement_match_work w USING (source,external_id,lot)
-		CROSS JOIN LATERAL jsonb_array_elements(coalesce(w.output->'quote'->'components','[]'::JSONB)) component
-		JOIN catalog_products product ON product.product_id=(component->>'productId')::INT8
-		WHERE u.match_input_version=q.input_version AND (?='' OR m.scope=?) AND w.done AND w.reason=''
+		FROM procurement_list_unit u
+		CROSS JOIN LATERAL unnest(u.vendor_product_ids) AS ids(product_id)
+		JOIN catalog_products product ON product.product_id=ids.product_id
 	), vendor_rows AS (
 		SELECT source,external_id,lot,array_agg(vendor ORDER BY vendor) AS vendors
 		FROM vendor_values GROUP BY source,external_id,lot
 	), projected AS (
-		SELECT expanded.*,
-			CASE WHEN procedure_pending THEN '{}'::STRING[] ELSE coalesce(vendors,'{}'::STRING[]) END AS vendors,
+		SELECT state.*,
+			CASE WHEN procedure_pending OR NOT match_current THEN '{}'::STRING[]
+				ELSE coalesce(vendor_rows.vendors,'{}'::STRING[]) END AS effective_vendors,
+			CASE WHEN procedure_pending OR NOT match_current OR cardinality(vendor_rows.vendors)=0 THEN NULL
+				ELSE ` + tenderVendorSortRankSQL("vendor_rows.vendors[1]") + ` END AS effective_vendor_sort,
+			CASE WHEN procedure_pending OR NOT match_current OR cardinality(vendor_rows.vendors)=0
+				OR 'other'=ANY(vendor_rows.vendors)
+				THEN 1 ELSE 0 END AS effective_vendor_risk,
 			CASE WHEN procedure_pending THEN 'unknown' ELSE current_payment_kind END AS effective_payment_kind,
-			(procedure_pending OR coalesce(effective_admission->>'evaluationState','')='pending') AS processing,
-			CASE WHEN procedure_pending OR coalesce(effective_admission->>'evaluationState','')='pending' THEN 'processing'
+			(procedure_pending OR coalesce(evaluation_state,'')='pending') AS processing,
+			CASE WHEN procedure_pending OR coalesce(evaluation_state,'')='pending' THEN 'processing'
 				ELSE 'new' END AS public_status,
-			CASE WHEN NOT procedure_pending AND coalesce(effective_admission->>'evaluationState','')<>'pending'
-				AND effective_admission->>'state'='admitted' THEN
+			CASE WHEN NOT procedure_pending AND coalesce(evaluation_state,'')<>'pending'
+				AND admission_state='admitted' THEN
 				(CASE WHEN current_payment_kind='prepay' THEN 1 ELSE 0 END +
 				 CASE WHEN contract_format='by_invoice' THEN 1 ELSE 0 END +
 				 CASE WHEN has_tech_spec=false THEN 1 ELSE 0 END)
 			END AS score
-		FROM expanded LEFT JOIN vendor_rows USING (source,external_id,lot)
-		WHERE NOT (NOT procedure_pending AND coalesce(effective_admission->>'evaluationState','')<>'pending'
-			AND effective_admission->>'state'='excluded')
+		FROM state LEFT JOIN vendor_rows USING(source,external_id,lot)
+		WHERE NOT (NOT procedure_pending AND coalesce(evaluation_state,'')<>'pending'
+			AND admission_state='excluded')
 	), candidates AS (
 		SELECT projected.*, coalesce(published_unix_nano,
 			(extract(epoch FROM last_seen)*1000000000)::INT8) AS effective_published_unix_nano,
 			CASE WHEN effective_payment_kind='prepay' THEN 0
 				WHEN effective_payment_kind='postpay' AND current_payment_days<=7 THEN 1
 				WHEN effective_payment_kind='postpay' AND current_payment_days IS NOT NULL THEN 2 ELSE 3 END AS payment_risk,
-			CASE WHEN cardinality(vendors)=0 OR 'other'=ANY(vendors) THEN 1 ELSE 0 END AS vendor_risk,
 			CASE public_status WHEN 'processing' THEN 0 WHEN 'new' THEN 1 ELSE 8 END AS status_rank,
-			CASE WHEN cardinality(vendors)=0 THEN NULL ELSE ` + tenderVendorSortRankSQL("vendors[1]") + ` END AS vendor_sort,
 			coalesce(lot_number,'') AS effective_lot_number
 		FROM projected
 	)`
@@ -246,7 +242,7 @@ func tenderListFiltersSQL(request entities.TenderListPageRequest) (string, []any
 		conditions, args = append(conditions, "nmc<=?"), append(args, *request.NMCMax)
 	}
 	if len(request.Vendors) > 0 {
-		conditions, args = append(conditions, "vendors && ?::STRING[]"), append(args, request.Vendors)
+		conditions, args = append(conditions, "effective_vendors && ?::STRING[]"), append(args, request.Vendors)
 	}
 	if len(request.Scores) > 0 {
 		conditions = append(conditions, "coalesce(score::STRING,'none')=ANY(?::STRING[])")
@@ -287,7 +283,7 @@ func tenderListOrder(request entities.TenderListPageRequest, cursor *tenderListC
 	return append(terms,
 		tenderListOrderTerm{"coalesce(score,-1)", "DESC", value(func(c *tenderListCursor) any { return scoreValue(c.Score) })},
 		tenderListOrderTerm{"payment_risk", "ASC", value(func(c *tenderListCursor) any { return c.PaymentRisk })},
-		tenderListOrderTerm{"vendor_risk", "ASC", value(func(c *tenderListCursor) any { return c.VendorRisk })},
+		tenderListOrderTerm{"effective_vendor_risk", "ASC", value(func(c *tenderListCursor) any { return c.VendorRisk })},
 		tenderListOrderTerm{"coalesce(nmc,-1)", "DESC", value(func(c *tenderListCursor) any { return nmcValue(c.NMC) })},
 		tenderListOrderTerm{"deadline_unix_nano", "ASC", value(func(c *tenderListCursor) any { return c.DeadlineNano })},
 		tenderListOrderTerm{"source", "ASC", value(func(c *tenderListCursor) any { return c.Source })},
@@ -313,7 +309,7 @@ func tenderListSortExpression(key string) (string, bool) {
 	case "title":
 		return "title_sort", false
 	case "vendor":
-		return "vendor_sort", true
+		return "effective_vendor_sort", true
 	case "customer":
 		return "customer_sort", false
 	case "source":

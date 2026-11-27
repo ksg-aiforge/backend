@@ -191,6 +191,36 @@ func TestTenderListSQLRejectsMalformedAndForeignPageTokens(t *testing.T) {
 	}
 }
 
+func TestTenderListSQLUsesCurrentCatalogVendorForStoredProductIDs(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	manager := NewTenderReadManager(
+		storecockroach.New(slog.Default(), db),
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	)
+
+	before, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Vendors: []string{"kaspersky"}, Page: 1, PageSize: 50,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, before.Total)
+
+	_, err = db.ExecContext(t.Context(), `
+		UPDATE catalog_products SET vendor_slug='changed-vendor' WHERE vendor_slug='kaspersky'
+	`)
+	require.NoError(t, err)
+	after, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Vendors: []string{"kaspersky"}, Page: 1, PageSize: 50,
+	})
+	require.NoError(t, err)
+	require.Zero(t, after.Total)
+	other, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Vendors: []string{"other"}, Page: 1, PageSize: 50,
+	})
+	require.NoError(t, err)
+	require.NotZero(t, other.Total)
+}
+
 func tenderListSQLDatabase(t *testing.T) *sqlx.DB {
 	t.Helper()
 	dsn := os.Getenv("TEST_CRDB_DSN")
@@ -510,13 +540,19 @@ func seedTenderListSQLFixture(t *testing.T, db *sqlx.DB, fixture tenderListSQLFi
 	}
 	for lot, match := range fixture.Matches {
 		facts := matching.CommercialFacts([]matching.Fact{{Target: "lot", Field: "payment", Value: match.Payment}})
+		productIDs := []int64{}
+		if match.Ready {
+			require.NoError(t, db.SelectContext(t.Context(), &productIDs, `
+				SELECT product_id FROM catalog_products WHERE sku=$1 ORDER BY product_id
+			`, "SKU-"+fixture.ExternalID))
+		}
 		_, err = db.ExecContext(t.Context(), `
 			UPDATE procurement_list_unit SET match_input_version='input-v1',
 				payment_kind=$4,payment_days=$5,required_delivery_days=$6,
-				offer_validity_days=$7,payment_terms=$8
+				offer_validity_days=$7,payment_terms=$8,vendor_product_ids=$9
 			WHERE (source,external_id,lot)=($1,$2,$3)
 		`, fixture.Source, fixture.ExternalID, lot, facts.PaymentKind, facts.PaymentDays,
-			facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms)
+			facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms, productIDs)
 		require.NoError(t, err)
 	}
 }

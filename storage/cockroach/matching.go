@@ -58,7 +58,7 @@ func (s *Storage) ScheduleMatch(ctx context.Context, k entities.MatchKey) error 
 				SELECT input_version FROM procurement_qualification
 				WHERE (source,external_id)=($1,$2)
 			), payment_kind='unknown', payment_days=NULL, required_delivery_days=NULL,
-			offer_validity_days=NULL, payment_terms=NULL
+			offer_validity_days=NULL, payment_terms=NULL, vendor_product_ids='{}'
 			WHERE (source,external_id,lot)=($1,$2,$3) AND match_input_version IS DISTINCT FROM (
 				SELECT input_version FROM procurement_qualification
 				WHERE (source,external_id)=($1,$2)
@@ -88,7 +88,7 @@ func (s *Storage) PruneMatches(ctx context.Context, k entities.ProcurementKey, k
 		}
 		_, err = s.connection(ctx).ExecContext(ctx, `
 			UPDATE procurement_list_unit SET match_input_version=NULL,payment_kind='unknown',payment_days=NULL,
-				required_delivery_days=NULL,offer_validity_days=NULL,payment_terms=NULL
+				required_delivery_days=NULL,offer_validity_days=NULL,payment_terms=NULL,vendor_product_ids='{}'
 			WHERE (source,external_id)=($1,$2) AND NOT (lot=ANY($3::STRING[]))
 		`, k.Source, k.ExternalID, keep)
 		return err
@@ -103,7 +103,7 @@ func (s *Storage) rebuildTenderListMatchingState(
 	db := s.connection(ctx)
 	if _, err := db.ExecContext(ctx, `
 		UPDATE procurement_list_unit SET match_input_version=NULL,payment_kind='unknown',payment_days=NULL,
-			required_delivery_days=NULL,offer_validity_days=NULL,payment_terms=NULL
+			required_delivery_days=NULL,offer_validity_days=NULL,payment_terms=NULL,vendor_product_ids='{}'
 		WHERE (source,external_id)=($1,$2)
 	`, key.Source, key.ExternalID); err != nil {
 		return fmt.Errorf("resetting tender list matching state: %w", err)
@@ -164,6 +164,37 @@ func (s *Storage) rebuildTenderListMatchingState(
 			facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms); err != nil {
 			return fmt.Errorf("rebuilding tender list matching facts: %w", err)
 		}
+		if err := s.refreshTenderListVendors(ctx, key, row.Lot); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Storage) refreshTenderListVendors(
+	ctx context.Context,
+	key entities.ProcurementKey,
+	lot string,
+) error {
+
+	var productIDs []int64
+	if err := s.connection(ctx).SelectContext(ctx, &productIDs, `
+		SELECT DISTINCT (component->>'productId')::INT8 AS product_id
+		FROM procurement_match_work w
+		CROSS JOIN LATERAL jsonb_array_elements(
+			coalesce(w.output->'quote'->'components','[]'::JSONB)
+		) component
+		WHERE (w.source,w.external_id,w.lot)=($1,$2,$3)
+		  AND w.done AND w.reason=''
+	`, key.Source, key.ExternalID, lot); err != nil {
+		return fmt.Errorf("reading tender list vendor products: %w", err)
+	}
+	_, err := s.connection(ctx).ExecContext(ctx, `
+		UPDATE procurement_list_unit SET vendor_product_ids=$4
+		WHERE (source,external_id,lot)=($1,$2,$3)
+	`, key.Source, key.ExternalID, lot, productIDs)
+	if err != nil {
+		return fmt.Errorf("saving tender list vendor products: %w", err)
 	}
 	return nil
 }
@@ -241,24 +272,29 @@ func (s *Storage) CompleteMatch(
 		}
 		_, err := s.connection(ctx).
 			ExecContext(ctx, `UPDATE procurement_match_work SET output=$5::JSONB,done=true,reason='',token='',lease_until=now() WHERE source=$1 AND external_id=$2 AND lot=$3 AND unit=$4`, c.Source, c.ExternalID, c.Lot, c.Unit, string(out))
-		if err != nil || c.Unit != "" {
+		if err != nil {
 			return err
 		}
-		var requirements procurementmatching.RequirementSet
-		if err = json.Unmarshal(out, &requirements); err != nil {
-			return fmt.Errorf("decoding matching commercial facts: %w", err)
+		if c.Unit == "" {
+			var requirements procurementmatching.RequirementSet
+			if err = json.Unmarshal(out, &requirements); err != nil {
+				return fmt.Errorf("decoding matching commercial facts: %w", err)
+			}
+			facts := procurementmatching.CommercialFacts(requirements.LotFacts)
+			_, err = s.connection(ctx).ExecContext(ctx, `
+				UPDATE procurement_list_unit SET payment_kind=$4, payment_days=$5,
+					required_delivery_days=$6, offer_validity_days=$7, payment_terms=$8
+				WHERE (source,external_id,lot)=($1,$2,$3) AND match_input_version=(
+					SELECT input_version FROM procurement_qualification
+					WHERE (source,external_id)=($1,$2)
+				)
+			`, c.Source, c.ExternalID, c.Lot, facts.PaymentKind, facts.PaymentDays,
+				facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms)
+			if err != nil {
+				return err
+			}
 		}
-		facts := procurementmatching.CommercialFacts(requirements.LotFacts)
-		_, err = s.connection(ctx).ExecContext(ctx, `
-			UPDATE procurement_list_unit SET payment_kind=$4, payment_days=$5,
-				required_delivery_days=$6, offer_validity_days=$7, payment_terms=$8
-			WHERE (source,external_id,lot)=($1,$2,$3) AND match_input_version=(
-				SELECT input_version FROM procurement_qualification
-				WHERE (source,external_id)=($1,$2)
-			)
-		`, c.Source, c.ExternalID, c.Lot, facts.PaymentKind, facts.PaymentDays,
-			facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms)
-		return err
+		return s.refreshTenderListVendors(ctx, c.ProcurementKey, c.Lot)
 	})
 }
 
@@ -276,7 +312,10 @@ func (s *Storage) FailMatch(
 		}
 		_, err := s.connection(ctx).
 			ExecContext(ctx, `UPDATE procurement_match_work SET reason=$5,done=$6,retry_at=now()+$7::INTERVAL,token='',lease_until=now() WHERE source=$1 AND external_id=$2 AND lot=$3 AND unit=$4`, c.Source, c.ExternalID, c.Lot, c.Unit, reason, !retry, delay.String())
-		return err
+		if err != nil {
+			return err
+		}
+		return s.refreshTenderListVendors(ctx, c.ProcurementKey, c.Lot)
 	})
 }
 

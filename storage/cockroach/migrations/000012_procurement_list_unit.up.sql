@@ -16,12 +16,15 @@ CREATE TABLE procurement_list_unit (
     customer_sort BYTES NOT NULL,
     contract_format STRING NOT NULL,
     has_tech_spec BOOL,
+    admission_state STRING,
+    evaluation_state STRING,
     match_input_version STRING,
     payment_kind STRING NOT NULL DEFAULT 'unknown',
     payment_days INT,
     required_delivery_days INT,
     offer_validity_days INT,
     payment_terms STRING,
+    vendor_product_ids INT8[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (source, external_id, lot),
     CONSTRAINT procurement_list_unit_procurement_fk
         FOREIGN KEY (source, external_id) REFERENCES procurement (source, external_id) ON DELETE CASCADE

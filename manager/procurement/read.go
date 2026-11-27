@@ -41,11 +41,6 @@ type TenderReadStore interface {
 		entities.ProcurementFixtureSettings,
 		time.Time,
 	) (entities.ProcurementReadProcedure, bool, error)
-	ReadTenderListProcedures(
-		context.Context,
-		entities.ProcurementFixtureSettings,
-		time.Time,
-	) ([]entities.ProcurementReadProcedure, error)
 	ReadTenderListPage(context.Context, entities.TenderListPageRequest) (entities.TenderListPage, error)
 	ReadTenderListPageProcedures(
 		context.Context,
