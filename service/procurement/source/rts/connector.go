@@ -1,7 +1,6 @@
 package rts
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -221,38 +220,6 @@ func searchBody(skip int) map[string]any {
 		"top":                pageSize,
 		"type":               1,
 	}
-}
-
-func (c *Connector) confirmStatuses(
-	ctx context.Context, records []entities.ProcurementSummary, publishedSince time.Time,
-) ([]entities.ProcurementSummary, error) {
-
-	confirmed := make([]entities.ProcurementSummary, 0, len(records))
-	for _, record := range records {
-		if !publishedSince.IsZero() && record.PublishedAt != nil && record.PublishedAt.Before(publishedSince) {
-			confirmed = append(confirmed, record)
-			continue
-		}
-		if record.Status == entities.ProcurementStatusUnknown && record.CardURL != "" {
-			card, err := c.Card(ctx, source.CardQuery{Key: record.Key, CardURL: record.CardURL, Summary: record})
-			if err != nil {
-				var response *source.HTTPError
-				if errors.As(err, &response) &&
-					(response.Status == http.StatusNotFound || response.Status == http.StatusGone) {
-
-					continue
-				}
-				return nil, fmt.Errorf("confirming RTS procurement %s status: %w", record.Number, err)
-			}
-			record.Status = card.Record.Status
-			record.OriginalStatus = card.Record.OriginalStatus
-			record.PublishedAt = cmp.Or(record.PublishedAt, card.Record.PublishedAt)
-		}
-		if record.Status != entities.ProcurementStatusUnknown {
-			confirmed = append(confirmed, record)
-		}
-	}
-	return confirmed, nil
 }
 
 func endOfResults(root *html.Node, page, cards int) (bool, error) {
