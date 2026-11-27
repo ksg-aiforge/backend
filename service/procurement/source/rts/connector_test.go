@@ -1,6 +1,8 @@
 package rts
 
 import (
+	"compress/gzip"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -116,7 +118,7 @@ func TestOversizedListIdentifiesPage(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, strings.Repeat(" ", (8<<20)+1))
+		_, _ = io.WriteString(w, strings.Repeat(" ", (32<<20)+1))
 	}))
 	t.Cleanup(server.Close)
 	endpoint, err := url.Parse(server.URL)
@@ -125,7 +127,7 @@ func TestOversizedListIdentifiesPage(t *testing.T) {
 	page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{Cursor: "193"})
 	require.ErrorIs(t, err, source.ErrBodyTooLarge)
 	require.ErrorContains(t, err, "reading RTS list page 193")
-	require.ErrorContains(t, err, "8388608")
+	require.ErrorContains(t, err, "33554432")
 	require.ErrorContains(t, err, "text/html")
 	require.Empty(t, page.NextCursor)
 	require.Empty(t, page.Observations)
@@ -194,4 +196,64 @@ func TestListPublishesOnlyConfirmedStatuses(t *testing.T) {
 			require.Equal(t, "2", page.NextCursor)
 		})
 	}
+}
+
+func TestRTSListReadsLargePageBetweenNormalResponses(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		page := request.URL.Query().Get("page")
+		body := fmt.Sprintf(`<input name="Page" value="%s"><input name="PageSize" value="1">
+			<input name="AllCount" value="200"><div class="card-item">
+			<a href="https://market-lk.rts-tender.ru/Handler.ashx?Id=%s">Original</a>
+			<div data-annotation="PurchaseName">Procurement</div>
+			<div class="card-item__properties-cell">
+				<div class="card-item__properties-name">Статус</div>
+				<div class="card-item__properties-desc">Прием заявок</div>
+			</div></div>`, page, page)
+		w.Header().Set("Content-Type", "text/html")
+		if page != "199" {
+			_, _ = io.WriteString(w, body)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		compressed := gzip.NewWriter(w)
+		_, _ = io.WriteString(compressed, body)
+		_, _ = io.WriteString(compressed, strings.Repeat(" ", (32<<20)-len(body)))
+		_ = compressed.Close()
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	connector := New(server.Client(), endpoint)
+
+	page, err := connector.List(t.Context(), source.ListQuery{Cursor: "198"})
+	require.NoError(t, err)
+	require.Equal(t, "199", page.NextCursor)
+	page, err = connector.List(t.Context(), source.ListQuery{Cursor: page.NextCursor})
+	require.NoError(t, err)
+	require.Len(t, page.Raw, 32<<20)
+	require.Len(t, page.Observations, 1)
+	require.Equal(t, "199", page.Observations[0].Key.ExternalID)
+	require.Equal(t, "200", page.NextCursor)
+	page, err = connector.List(t.Context(), source.ListQuery{Cursor: page.NextCursor})
+	require.NoError(t, err)
+	require.Len(t, page.Observations, 1)
+	require.Less(t, len(page.Raw), 1024)
+	require.True(t, page.End)
+}
+
+func TestRTSListKeepsDefaultLimitForHTTPError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, strings.Repeat(" ", (8<<20)+1))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{Cursor: "199"})
+	var upstream *source.HTTPError
+	require.ErrorAs(t, err, &upstream)
+	require.Equal(t, http.StatusServiceUnavailable, upstream.Status)
+	require.Len(t, page.Raw, 8<<20)
+	require.Empty(t, page.NextCursor)
 }

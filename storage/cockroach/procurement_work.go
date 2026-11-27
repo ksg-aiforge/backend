@@ -23,7 +23,10 @@ func (s *Storage) enqueueWork(
 		ON CONFLICT (source, external_id, stage, file_key) DO UPDATE SET
 			retry_at = now(), lease_token = NULL, lease_until = NULL, attempts = 0, last_error = NULL
 		WHERE $5 OR (procurement_work.retry_at IS NULL
-			AND procurement_work.last_error IN ('http_403', 'http_404', 'http_410'))
+			AND (procurement_work.lease_until IS NULL OR procurement_work.lease_until <= now())
+			AND (procurement_work.last_error IN ('http_403', 'http_404', 'http_410')
+				OR ($3 = 'card' AND EXISTS (SELECT 1 FROM procurement
+					WHERE (source, external_id) = ($1, $2) AND status = 'awaiting_open'))))
 	`, key.Source, key.ExternalID, string(stage), file, reset)
 	if err != nil {
 		return fmt.Errorf("enqueuing procurement %s: %w", stage, err)
@@ -126,7 +129,9 @@ func (s *Storage) leaseProcurementWork(
 			AND (w.lease_until IS NULL OR w.lease_until <= now())
 			AND (w.stage = 'card' OR EXISTS (
 				SELECT 1 FROM procurement_file f
-				WHERE (f.source, f.external_id, f.file_key) = (w.source, w.external_id, w.file_key) AND f.active
+				JOIN procurement p ON (p.source, p.external_id) = (f.source, f.external_id)
+				WHERE (f.source, f.external_id, f.file_key) = (w.source, w.external_id, w.file_key)
+				AND f.active AND p.status <> 'awaiting_open'
 			))
 			ORDER BY w.retry_at, w.source, w.external_id, w.file_key
 			LIMIT $2
@@ -146,19 +151,24 @@ func (s *Storage) leaseProcurementWork(
 func (s *Storage) loadClaim(ctx context.Context, claim *entities.ProcurementClaim) error {
 	db := s.connection(ctx)
 	if claim.Stage == entities.ProcurementStageCard {
-		var data []byte
-		err := db.GetContext(ctx, &data, "SELECT summary FROM procurement WHERE source = $1 AND external_id = $2",
-			claim.Key.Source, claim.Key.ExternalID)
+		var row struct {
+			Summary []byte
+			Status  entities.ProcurementStatus
+		}
+		err := db.GetContext(
+			ctx, &row, "SELECT summary, status FROM procurement WHERE source = $1 AND external_id = $2",
+			claim.Key.Source, claim.Key.ExternalID,
+		)
 		if err != nil {
 			return fmt.Errorf("loading procurement summary: %w", err)
 		}
 
 		var summary entities.ProcurementSummary
-		if err = json.Unmarshal(data, &summary); err != nil {
+		if err = json.Unmarshal(row.Summary, &summary); err != nil {
 			return fmt.Errorf("decoding stored procurement summary: %w", err)
 		}
 		claim.URL, claim.CardURL = summary.URL, summary.CardURL
-		claim.Summary = summary
+		claim.Summary, claim.CurrentStatus = summary, row.Status
 
 		return nil
 	}
@@ -193,6 +203,10 @@ func (s *Storage) finishWork(ctx context.Context, claim entities.ProcurementClai
 		DELETE FROM procurement_work
 		WHERE (source, external_id, stage, file_key) = ($1, $2, $3, $4)
 		AND lease_token = $5 AND lease_until > now()
+		AND ($3 = 'card' OR EXISTS (
+			SELECT 1 FROM procurement p
+			WHERE (p.source,p.external_id) = ($1,$2) AND p.status <> 'awaiting_open'
+		))
 	`, claim.Key.Source, claim.Key.ExternalID, string(claim.Stage), claim.FileKey, claim.Token)
 
 	return requireLease(result, err, "finishing procurement work")
@@ -207,6 +221,10 @@ func (s *Storage) FailProcurementWork(
 			UPDATE procurement_work SET lease_token = NULL, lease_until = NULL, retry_at = $6, last_error = $7
 			WHERE (source, external_id, stage, file_key) = ($1, $2, $3, $4)
 			AND lease_token = $5 AND lease_until > now()
+			AND ($3 = 'card' OR EXISTS (
+			SELECT 1 FROM procurement p
+			WHERE (p.source,p.external_id) = ($1,$2) AND p.status <> 'awaiting_open'
+		))
 		`, claim.Key.Source, claim.Key.ExternalID, string(claim.Stage), claim.FileKey, claim.Token,
 			failure.RetryAt, failure.Reason)
 		if err = requireLease(result, err, "recording procurement failure"); err != nil {
@@ -279,4 +297,23 @@ func (s *Storage) ProcurementBacklog(ctx context.Context) ([]entities.Procuremen
 	}
 
 	return rows, nil
+}
+
+func (s *Storage) pauseProcurementWork(ctx context.Context, key entities.ProcurementKey) error {
+	for _, query := range []string{
+		`UPDATE procurement_work SET lease_token=NULL, lease_until=NULL,
+			attempts=CASE WHEN lease_until>now() THEN greatest(0,attempts-1) ELSE attempts END
+			WHERE (source, external_id)=($1,$2) AND stage='attachment' AND lease_token IS NOT NULL`,
+		`UPDATE procurement_qualification SET lease_token=NULL, lease_until=NULL,
+			attempts=CASE WHEN lease_until>now() THEN greatest(0,attempts-1) ELSE attempts END
+			WHERE (source, external_id)=($1,$2) AND lease_token IS NOT NULL`,
+		`UPDATE procurement_match_work SET token='', lease_until=now(),
+			attempts=CASE WHEN lease_until>now() THEN greatest(0,attempts-1) ELSE attempts END
+			WHERE (source, external_id)=($1,$2) AND token<>''`,
+	} {
+		if _, err := s.connection(ctx).ExecContext(ctx, query, key.Source, key.ExternalID); err != nil {
+			return fmt.Errorf("pausing procurement work: %w", err)
+		}
+	}
+	return nil
 }

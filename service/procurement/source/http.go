@@ -18,6 +18,8 @@ var (
 	ErrInvalidAttachmentContent = errors.New("response is not a procurement attachment")
 )
 
+const defaultBodyLimit = 8 << 20
+
 type HTTPError struct {
 	Status     int
 	RetryAfter time.Duration
@@ -106,10 +108,11 @@ func Download(
 }
 
 type HTTPRequest struct {
-	Method  string
-	URL     *url.URL
-	Body    []byte
-	Headers http.Header
+	Method           string
+	URL              *url.URL
+	Body             []byte
+	Headers          http.Header
+	SuccessBodyLimit int64
 }
 
 func Fetch(ctx context.Context, client *http.Client, input HTTPRequest) (RawResponse, http.Header, error) {
@@ -137,7 +140,11 @@ func Fetch(ctx context.Context, client *http.Client, input HTTPRequest) (RawResp
 	}
 	defer func() { _ = response.Body.Close() }()
 
-	data, err := ReadBody(response.Body, 8<<20)
+	limit := int64(defaultBodyLimit)
+	if response.StatusCode == http.StatusOK && input.SuccessBodyLimit > 0 {
+		limit = input.SuccessBodyLimit
+	}
+	data, err := ReadBody(response.Body, limit)
 	result := RawResponse{Data: data, MediaType: response.Header.Get("Content-Type")}
 	if response.StatusCode != http.StatusOK {
 		return result, response.Header, ResponseError(response)

@@ -12,9 +12,9 @@ fail() {
 : "${HELM_TIMEOUT:?Missing rollout timeout}"
 
 readonly capability_key=ai-forge/status-writer capability_value=events-v1
-readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000012
+readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000013
 readonly cutover_marker=ai-forge-agent-status-writer-cutover
-readonly tender_state_marker=ai-forge-agent-tender-state-000012
+readonly tender_state_marker=ai-forge-agent-tender-state-000013
 
 kube() {
   kubectl --namespace "$NAMESPACE" "$@"

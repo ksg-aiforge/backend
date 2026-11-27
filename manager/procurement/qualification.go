@@ -240,6 +240,9 @@ func (m *QualificationManager) GetQualification(
 	if err != nil {
 		return nil, err
 	}
+	if input.Card.Status == entities.ProcurementStatusAwaitingOpen {
+		return nil, nil
+	}
 	if len(saved) != 0 && !input.Card.SubmissionClosed(time.Now()) {
 		results := make([]entities.QualificationAdmission, len(saved))
 		for i, result := range saved {
