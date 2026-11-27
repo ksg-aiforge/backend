@@ -3,12 +3,14 @@ package rts
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/html"
@@ -23,11 +25,20 @@ const (
 	channel     = "b2b-center"
 	cardClass   = "card-item"
 	listTimeout = 90 * time.Second
+	// The search returns at most ten cards per request; a larger page is rejected.
+	pageSize = 10
+	// notificationStatusOpen is the "accepting applications" value of the aggregator filter.
+	notificationStatusOpen = 1
+	openOriginalStatus     = "Прием заявок"
+	xsrfCookie             = "XSRF-TOKEN"
 )
 
 type Connector struct {
 	client   *http.Client
 	endpoint *url.URL
+
+	mu   sync.Mutex
+	xsrf *xsrfSession
 }
 
 func New(client *http.Client, endpoint *url.URL) *Connector {
@@ -38,6 +49,9 @@ func (c *Connector) Capabilities() source.Capabilities {
 	return source.Capabilities{PublishedNewestFirst: true}
 }
 
+// List reads small procurements open for submissions from the aggregator search that its own page uses.
+// The status comes from the search filter, and the poll cutoff by publication date is applied by the caller,
+// because the search is sorted by publication date, newest first.
 func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
 	page, err := source.PageNumber(query.Cursor)
 	if err != nil {
@@ -47,10 +61,7 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	ctx, cancel := context.WithTimeout(ctx, listTimeout)
 	defer cancel()
 
-	address := c.endpoint.JoinPath("search/etps/rts-tender")
-	address.Path += "/"
-	address.RawQuery = url.Values{"page": {strconv.Itoa(page)}}.Encode()
-	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: address})
+	raw, err := c.search(ctx, (page-1)*pageSize)
 	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
 	if err != nil {
 		return result, fmt.Errorf(
@@ -78,22 +89,138 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 			continue
 		}
 		seen[record.Key.ExternalID] = true
+		if record.Status == entities.ProcurementStatusUnknown {
+			record.Status, record.OriginalStatus = entities.ProcurementStatusOpen, openOriginalStatus
+		}
 		result.Observations = append(result.Observations, record)
 	}
 	last, err := endOfResults(root, page, cards)
-	if err != nil {
-		return result, err
-	}
-	confirmed, err := c.confirmStatuses(ctx, result.Observations, query.PublishedSince)
 	if err != nil {
 		result.Observations = nil
 		return result, err
 	}
 
 	result.SetPageBoundary(page, last)
-	result.Observations = confirmed
 
 	return result, nil
+}
+
+// search posts the filter of the aggregator page. The service accepts it only with the XSRF cookie of the home page,
+// echoed in a header. The session is kept between pages and refreshed once when the service rejects it.
+func (c *Connector) search(ctx context.Context, skip int) (source.RawResponse, error) {
+	body, err := json.Marshal(searchBody(skip))
+	if err != nil {
+		return source.RawResponse{}, errors.New("building RTS search request")
+	}
+	address := c.endpoint.JoinPath("search/ajax/search")
+	for attempt := 0; ; attempt++ {
+		session, cached, err := c.session(ctx, attempt > 0)
+		if err != nil {
+			return source.RawResponse{}, err
+		}
+		raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{
+			Method: http.MethodPost,
+			URL:    address,
+			Body:   body,
+			Headers: http.Header{
+				"Cookie":           {session.cookie},
+				"X-Xsrf-Token":     {session.token},
+				"X-Requested-With": {"XMLHttpRequest"},
+				"Referer":          {c.endpoint.JoinPath("search/etps/rts-tender").String() + "/"},
+			},
+		})
+		var response *source.HTTPError
+		if attempt == 0 && cached && errors.As(err, &response) &&
+			(response.Status == http.StatusBadRequest ||
+				response.Status == http.StatusForbidden ||
+				response.Status == http.StatusNotFound) {
+
+			continue
+		}
+
+		return raw, err
+	}
+}
+
+type xsrfSession struct {
+	cookie string
+	token  string
+}
+
+// session returns the cached XSRF session, or reads a new one from the home page.
+// cached tells whether the returned session was not fetched by this call.
+func (c *Connector) session(ctx context.Context, refresh bool) (xsrfSession, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.xsrf != nil && !refresh {
+		return *c.xsrf, true, nil
+	}
+	c.xsrf = nil
+	_, headers, err := source.Fetch(
+		ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: c.endpoint.JoinPath("/")},
+	)
+	if err != nil {
+		return xsrfSession{}, false, fmt.Errorf("reading RTS aggregator session: %w", err)
+	}
+	var session xsrfSession
+	var cookies []string
+	for _, cookie := range (&http.Response{Header: headers}).Cookies() {
+		cookies = append(cookies, cookie.Name+"="+cookie.Value)
+		if cookie.Name == xsrfCookie {
+			session.token = cookie.Value
+		}
+	}
+	if session.token == "" {
+		return xsrfSession{}, false, errors.New("RTS aggregator did not set the XSRF cookie")
+	}
+	session.cookie = strings.Join(cookies, "; ")
+	c.xsrf = &session
+
+	return session, false, nil
+}
+
+// searchBody is the filter of the aggregator page: small procurements (ZMO) open for submissions.
+func searchBody(skip int) map[string]any {
+	empty := []any{}
+	return map[string]any{
+		"filter": map[string]any{
+			"contractStatuses":     empty,
+			"notificationStatuses": []int{notificationStatusOpen},
+			"isSearch223":          false,
+			"isSearch44":           false,
+			"isSearch615":          false,
+			"isSearchCOM":          false,
+			"isSearchZMO":          true,
+			"isSearchSP":           false,
+			"isSearchRFP":          false,
+			"customerIds":          empty,
+			"deliveryRegionIds":    empty,
+			"etpCodes":             empty,
+			"inn":                  nil,
+			"innConcurents":        nil,
+			"innOrganizers":        nil,
+			"nmcIds":               empty,
+			"number":               nil,
+			"okeiCodes":            empty,
+			"okpd2Codes":           empty,
+			"ktruCodes":            empty,
+			"preferenseIds":        empty,
+			"pwsIds":               empty,
+			"regionIds":            empty,
+			"restrict":             empty,
+			"stateAtMarketPlace":   empty,
+			"truName":              nil,
+			"isExactMatch":         false,
+			"isSearchAttachment":   false,
+			"isSmp":                nil,
+		},
+		"isAscendingSorting": false,
+		"searchQuery":        "",
+		"skip":               skip,
+		"sort":               "PublishDate",
+		"top":                pageSize,
+		"type":               1,
+	}
 }
 
 func (c *Connector) confirmStatuses(
@@ -129,24 +256,23 @@ func (c *Connector) confirmStatuses(
 }
 
 func endOfResults(root *html.Node, page, cards int) (bool, error) {
-	fields := make(map[string]string)
+	var total int
+	var found bool
 	for node := range source.Elements(root, "input") {
-		fields[source.Attr(node, "name")] = source.Attr(node, "value")
+		if source.Attr(node, "name") == "AllCount" {
+			count, err := strconv.Atoi(source.Attr(node, "value"))
+			if err != nil || count < 0 {
+				break
+			}
+			total, found = count, true
+			break
+		}
 	}
-
-	if reported, err := strconv.Atoi(fields["Page"]); err != nil || reported != page {
-		return false, errors.New("RTS aggregator returned a different page")
-	}
-	total, err := strconv.Atoi(fields["AllCount"])
-	if err != nil || total < 0 {
+	if !found {
 		return false, errors.New("RTS aggregator result count is missing")
 	}
-	size, err := strconv.Atoi(fields["PageSize"])
-	if err != nil || size < 1 {
-		return false, errors.New("RTS aggregator page size is missing")
-	}
-	last := page*size >= total
-	expected := min(size, max(0, total-(page-1)*size))
+	last := page*pageSize >= total
+	expected := min(pageSize, max(0, total-(page-1)*pageSize))
 	if cards < expected {
 		return false, errors.New("RTS aggregator returned fewer cards than the reported page size")
 	}
@@ -341,7 +467,8 @@ func parsePositions(root *html.Node) []entities.ProcurementItem {
 func applyOKPD2(item *entities.ProcurementItem, row *html.Node) {
 	item.OKPD2 = source.Text(source.FirstClass(row, "okpd2-code"))
 	var description []string
-	if name := strings.TrimSpace(strings.TrimLeft(source.Text(source.FirstClass(row, "okpd2-name")), "-–— ")); name != "" {
+	name := source.Text(source.FirstClass(row, "okpd2-name"))
+	if name = strings.TrimSpace(strings.TrimLeft(name, "-–— ")); name != "" {
 		description = append(description, name)
 	}
 	if source.FirstClass(row, "okpd2-state__prohibition") != nil {

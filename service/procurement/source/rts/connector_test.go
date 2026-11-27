@@ -1,12 +1,14 @@
 package rts
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -14,48 +16,6 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
 )
-
-func TestRTSOriginalIdentity(t *testing.T) {
-	handler := http.NewServeMux()
-	handler.HandleFunc("GET /search/etps/rts-tender/", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(
-			[]byte(`<input name="Page" value="1"><input name="PageSize" value="20"><input name="AllCount" value="1">
-			<div class="card-item">
-			<a href="https://market-lk.rts-tender.ru/Handler.ashx?Id=10914444">Original</a>
-			<div class="card-item__title" data-annotation="PurchaseName">Test procurement</div>
-			<div class="card-item__info-main"><time datetime="26.11.2026 10:29:26 +03:00">Date</time></div>
-			<div class="card-item__info-end-date"><time datetime="02.12.2026 10:30:00 +03:00">Deadline</time></div>
-			<a class="card-item__button" href="/search/number/l15463332-3-9-1/">Details</a>
-		</div>`),
-		)
-	})
-	handler.HandleFunc("GET /search/number/l15463332-3-9-1/", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`<div class="card-item">
-			<a href="https://market-lk.rts-tender.ru/Handler.ashx?Id=10914444">Original</a>
-			<div data-annotation="PurchaseName">Test procurement</div>
-			<div class="card-item__properties-cell">
-				<div class="card-item__properties-name">Статус</div>
-				<div class="card-item__properties-desc">Прием заявок</div>
-			</div></div>`))
-	})
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-	endpoint, err := url.Parse(server.URL)
-	require.NoError(t, err)
-
-	page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
-	require.NoError(t, err)
-	require.Len(t, page.Observations, 1)
-	got := page.Observations[0]
-	require.Equal(t, "10914444", got.Key.ExternalID)
-	require.Equal(t, "10914444", got.Number)
-	require.Equal(t, "b2b-center", got.Channel)
-	require.Equal(t, "https://market-lk.rts-tender.ru/Handler.ashx?Id=10914444", got.URL)
-	require.Equal(t, server.URL+"/search/number/l15463332-3-9-1/", got.CardURL)
-	require.NotNil(t, got.Deadline)
-	require.Equal(t, entities.ProcurementStatusOpen, got.Status)
-	require.Equal(t, "Прием заявок", got.OriginalStatus)
-}
 
 func TestCardRecognizesOpenForSubmissions(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -110,20 +70,173 @@ func TestRTSRecognizesClosedProcedurePhases(t *testing.T) {
 	}
 }
 
-func TestOversizedListIdentifiesPage(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("page") != "193" {
-			http.NotFound(w, r)
+const searchPageSize = 10
+
+// searchServer imitates the aggregator: the home page hands out the XSRF cookie and the ajax search requires it.
+type searchServer struct {
+	*httptest.Server
+	token     atomic.Value
+	homeHits  atomic.Int32
+	skips     []int
+	bodies    []map[string]any
+	respond   func(w http.ResponseWriter, skip int)
+	cardsHits atomic.Int32
+}
+
+func newSearchServer(t *testing.T, respond func(w http.ResponseWriter, skip int)) *searchServer {
+	t.Helper()
+	srv := &searchServer{respond: respond}
+	srv.token.Store("token-1")
+	handler := http.NewServeMux()
+	handler.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		srv.homeHits.Add(1)
+		http.SetCookie(w, &http.Cookie{Name: "XSRF-TOKEN", Value: srv.token.Load().(string), Path: "/"})
+		http.SetCookie(w, &http.Cookie{Name: "session", Value: "abc", Path: "/"})
+		_, _ = w.Write([]byte("<html></html>"))
+	})
+	handler.HandleFunc("POST /search/ajax/search", func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie("session")
+		if r.Header.Get("X-XSRF-TOKEN") != srv.token.Load().(string) || err != nil || cookie.Value != "abc" {
+			http.Error(w, "bad xsrf", http.StatusBadRequest)
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, strings.Repeat(" ", (8<<20)+1))
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		srv.bodies = append(srv.bodies, body)
+		skip := int(body["skip"].(float64))
+		srv.skips = append(srv.skips, skip)
+		srv.respond(w, skip)
+	})
+	handler.HandleFunc("GET /search/number/", func(w http.ResponseWriter, _ *http.Request) {
+		srv.cardsHits.Add(1)
+		http.NotFound(w, nil)
+	})
+	srv.Server = httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	return srv
+}
+
+func (s *searchServer) connector(t *testing.T) *Connector {
+	t.Helper()
+	endpoint, err := url.Parse(s.URL)
+	require.NoError(t, err)
+
+	return New(s.Client(), endpoint)
+}
+
+func fixturePage(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile("testdata/search-ajax.html")
+	require.NoError(t, err)
+
+	return data
+}
+
+func TestListSearchesSmallProcurementsOpenForSubmissions(t *testing.T) {
+	page := fixturePage(t)
+	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) { _, _ = w.Write(page) })
+
+	result, err := srv.connector(t).List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	require.False(t, result.End)
+	require.Equal(t, "2", result.NextCursor)
+	require.NotEmpty(t, result.Raw)
+	require.Equal(t, []int{0}, srv.skips)
+	filter := srv.bodies[0]["filter"].(map[string]any)
+	require.Equal(t, true, filter["isSearchZMO"])
+	require.Equal(t, false, filter["isSearch44"])
+	require.Equal(t, false, filter["isSearch223"])
+	require.Equal(t, false, filter["isSearchCOM"])
+	require.Equal(t, []any{float64(1)}, filter["notificationStatuses"])
+	require.Equal(t, "PublishDate", srv.bodies[0]["sort"])
+	require.Equal(t, float64(searchPageSize), srv.bodies[0]["top"])
+	require.Equal(t, int32(0), srv.cardsHits.Load(), "status comes from the filter, not from cards")
+
+	require.Len(t, result.Observations, 7, "ten cards, three of them are not RTS procurements")
+	first := result.Observations[0]
+	require.Equal(t, entities.ProcurementKey{Source: ID, ExternalID: "10923661"}, first.Key)
+	require.Equal(t, "10923661", first.Number)
+	require.Equal(t, "b2b-center", first.Channel)
+	require.Equal(t, srv.URL+"/search/number/l15472748-3-9-1/", first.CardURL)
+	require.Contains(t, first.URL, "market-lk.rts-tender.ru")
+	require.NotEmpty(t, first.Title)
+	require.NotNil(t, first.PublishedAt)
+	require.NotNil(t, first.Deadline)
+	require.Equal(t, entities.ProcurementStatusOpen, first.Status)
+	require.Equal(t, "Прием заявок", first.OriginalStatus)
+	for _, record := range result.Observations {
+		require.Equal(t, entities.ProcurementStatusOpen, record.Status)
+	}
+}
+
+func TestListPagesBySkipAndStopsAtLastPage(t *testing.T) {
+	page := fixturePage(t) // reports 89 results in total
+	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) { _, _ = w.Write(page) })
+	connector := srv.connector(t)
+
+	result, err := connector.List(t.Context(), source.ListQuery{Cursor: "3"})
+	require.NoError(t, err)
+	require.Equal(t, "4", result.NextCursor)
+	require.False(t, result.End)
+
+	result, err = connector.List(t.Context(), source.ListQuery{Cursor: "9"})
+	require.NoError(t, err)
+	require.True(t, result.End)
+	require.Empty(t, result.NextCursor)
+	require.Equal(t, []int{20, 80}, srv.skips)
+
+	_, err = connector.List(t.Context(), source.ListQuery{Cursor: "x"})
+	require.Error(t, err)
+}
+
+func TestListReusesSessionAndRefreshesRejectedToken(t *testing.T) {
+	page := fixturePage(t)
+	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) { _, _ = w.Write(page) })
+	connector := srv.connector(t)
+
+	_, err := connector.List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	_, err = connector.List(t.Context(), source.ListQuery{Cursor: "2"})
+	require.NoError(t, err)
+	require.Equal(t, int32(1), srv.homeHits.Load(), "the XSRF session is reused between pages")
+
+	srv.token.Store("token-2")
+	_, err = connector.List(t.Context(), source.ListQuery{Cursor: "3"})
+	require.NoError(t, err)
+	require.Equal(t, int32(2), srv.homeHits.Load(), "a rejected token is refreshed once")
+	require.Equal(t, []int{0, 10, 20}, srv.skips)
+}
+
+func TestListRequiresXSRFCookie(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("<html></html>"))
 	}))
 	t.Cleanup(server.Close)
 	endpoint, err := url.Parse(server.URL)
 	require.NoError(t, err)
 
-	page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{Cursor: "193"})
+	result, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
+	require.ErrorContains(t, err, "XSRF")
+	require.Empty(t, result.Observations)
+	require.False(t, result.End)
+	require.Empty(t, result.NextCursor)
+}
+
+func TestOversizedListIdentifiesPage(t *testing.T) {
+	srv := newSearchServer(t, func(w http.ResponseWriter, skip int) {
+		if skip != 1920 {
+			http.NotFound(w, nil)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, strings.Repeat(" ", (8<<20)+1))
+	})
+
+	page, err := srv.connector(t).List(t.Context(), source.ListQuery{Cursor: "193"})
 	require.ErrorIs(t, err, source.ErrBodyTooLarge)
 	require.ErrorContains(t, err, "reading RTS list page 193")
 	require.ErrorContains(t, err, "8388608")
@@ -134,67 +247,42 @@ func TestOversizedListIdentifiesPage(t *testing.T) {
 }
 
 func TestTruncatedListCannotCompletePoll(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(
-			[]byte(`<div class="card-item"><a href="https://market-lk.rts-tender.ru/path?Id=123">Test</a></div>`),
-		)
-	}))
-	t.Cleanup(server.Close)
-	endpoint, err := url.Parse(server.URL)
-	require.NoError(t, err)
-	result, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
-	require.Error(t, err)
+	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) {
+		_, _ = w.Write([]byte(`<input id="AllCount" name="AllCount" value="89">
+			<div class="card-item"><a href="https://market-lk.rts-tender.ru/path?Id=123">Test</a></div>`))
+	})
+
+	result, err := srv.connector(t).List(t.Context(), source.ListQuery{})
+	require.ErrorContains(t, err, "fewer cards")
 	require.False(t, result.End)
+	require.Empty(t, result.NextCursor)
+	require.Empty(t, result.Observations)
 }
 
-func TestListPublishesOnlyConfirmedStatuses(t *testing.T) {
-	tests := []struct {
-		name       string
-		httpStatus int
-		wantError  bool
-	}{
-		{name: "missing_status", httpStatus: http.StatusOK},
-		{name: "removed_card", httpStatus: http.StatusGone},
-		{name: "temporary_failure", httpStatus: http.StatusServiceUnavailable, wantError: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			handler := http.NewServeMux()
-			handler.HandleFunc("GET /search/etps/rts-tender/", func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(`
-					<input name="Page" value="1"><input name="PageSize" value="1"><input name="AllCount" value="2">
-					<div class="card-item">
-					<a href="https://market-lk.rts-tender.ru/Handler.ashx?Id=10917953">Original</a>
-					<div data-annotation="PurchaseName">Test procurement</div>
-					<a href="/search/number/l15466928-3-9-1/">Details</a>
-					</div>`))
-			})
-			handler.HandleFunc("GET /search/number/l15466928-3-9-1/", func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(tt.httpStatus)
-				_, _ = w.Write([]byte(`<div class="card-item">
-					<a href="https://market-lk.rts-tender.ru/Handler.ashx?Id=10917953">Original</a>
-					<div data-annotation="PurchaseName">Test procurement</div></div>`))
-			})
-			server := httptest.NewServer(handler)
-			t.Cleanup(server.Close)
-			endpoint, err := url.Parse(server.URL)
-			require.NoError(t, err)
+func TestListWithoutResultCountFails(t *testing.T) {
+	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) {
+		_, _ = w.Write([]byte(`<div class="card-item"></div>`))
+	})
 
-			page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
-			require.NotEmpty(t, page.Raw)
-			require.Empty(t, page.Observations)
-			require.False(t, page.End)
-			if tt.wantError {
-				var statusErr *source.HTTPError
-				require.ErrorAs(t, err, &statusErr)
-				require.Equal(t, tt.httpStatus, statusErr.Status)
-				require.Empty(t, page.NextCursor)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, "2", page.NextCursor)
-		})
-	}
+	result, err := srv.connector(t).List(t.Context(), source.ListQuery{})
+	require.ErrorContains(t, err, "result count")
+	require.False(t, result.End)
+	require.Empty(t, result.NextCursor)
+}
+
+func TestListTemporaryFailureKeepsCursor(t *testing.T) {
+	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("busy"))
+	})
+
+	result, err := srv.connector(t).List(t.Context(), source.ListQuery{Cursor: "5"})
+	var statusErr *source.HTTPError
+	require.ErrorAs(t, err, &statusErr)
+	require.Equal(t, http.StatusServiceUnavailable, statusErr.Status)
+	require.Empty(t, result.NextCursor)
+	require.Empty(t, result.Observations)
+	require.False(t, result.End)
 }
 
 func TestCardParsesPositionsFromNameCell(t *testing.T) {
