@@ -9,9 +9,6 @@ import (
 	"math/big"
 	"strings"
 	"time"
-	"unicode"
-
-	"golang.org/x/text/collate"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
@@ -40,10 +37,12 @@ type TenderReadStore interface {
 		entities.ProcurementFixtureSettings,
 		time.Time,
 	) (entities.ProcurementReadProcedure, bool, error)
-	ReadTenderListProcedures(
+	ReadTenderListPage(context.Context, entities.TenderListPageRequest) (entities.TenderListPage, error)
+	ReadTenderListPageProcedures(
 		context.Context,
 		entities.ProcurementFixtureSettings,
 		time.Time,
+		[]entities.ProcurementKey,
 	) ([]entities.ProcurementReadProcedure, error)
 	ReadTenderSourceStates(context.Context) ([]entities.ProcurementSourceReadState, error)
 	IndexGeneration(context.Context, string) (string, error)
@@ -70,14 +69,16 @@ type TenderReadQuery struct {
 	Sort            TenderSort
 	Page            int
 	PageSize        int
+	PageToken       string
 }
 
 type TenderReadResult struct {
-	Items     []TenderSummary
-	Total     int
-	UpdatedAt time.Time
-	Sources   []TenderSourceStatus
-	Now       time.Time
+	Items         []TenderSummary
+	Total         int
+	UpdatedAt     time.Time
+	Sources       []TenderSourceStatus
+	Now           time.Time
+	NextPageToken string
 }
 
 type TenderSourceStatus struct {
@@ -249,6 +250,7 @@ func NewTenderReadManager(
 	return &TenderReadManager{store: store, settings: settings}
 }
 
+//nolint:gocognit,funlen // List keeps count, page hydration, source freshness and one read snapshot together.
 func (m *TenderReadManager) List(
 	ctx context.Context,
 	now time.Time,
@@ -261,12 +263,47 @@ func (m *TenderReadManager) List(
 	if err != nil {
 		return TenderReadResult{}, err
 	}
+	var page entities.TenderListPage
 	var procedures []entities.ProcurementReadProcedure
 	var states []entities.ProcurementSourceReadState
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
-		procedures, err = m.store.ReadTenderListProcedures(txCtx, m.settings, now)
+		matchingScope := ""
+		if m.settings.Index != "" && m.settings.MatchingPipeline != "" && m.settings.QualificationVersion != "" {
+			generation, generationErr := m.store.IndexGeneration(txCtx, m.settings.Index)
+			if generationErr != nil {
+				return fmt.Errorf("reading tender list matching generation: %w", generationErr)
+			}
+			if generation != "" {
+				matchingScope = matching.Digest(
+					m.settings.MatchingPipeline, m.settings.QualificationVersion, generation,
+				)
+			}
+		}
+		page, err = m.store.ReadTenderListPage(txCtx, entities.TenderListPageRequest{
+			Text: query.Text, Sources: query.Sources, Statuses: query.Statuses, Scores: query.Scores,
+			Vendors: query.Vendors, DeadlineFrom: from, DeadlineTo: to, NMCMin: query.NMCMin,
+			NMCMax: query.NMCMax, IncludeArchived: query.IncludeArchived,
+			Sort: entities.TenderListSort{Key: query.Sort.Key, Direction: query.Sort.Direction},
+			Page: query.Page, PageSize: query.PageSize, PageToken: query.PageToken, Now: now,
+			QualificationVersion: m.settings.QualificationVersion, MatchingScope: matchingScope,
+		})
 		if err != nil {
-			return fmt.Errorf("reading tender procedures: %w", err)
+			return fmt.Errorf("reading tender list page: %w", err)
+		}
+		keys := make([]entities.ProcurementKey, 0, len(page.Keys))
+		seen := make(map[entities.ProcurementKey]struct{}, len(page.Keys))
+		for _, item := range page.Keys {
+			if _, ok := seen[item.ProcurementKey]; ok {
+				continue
+			}
+			seen[item.ProcurementKey] = struct{}{}
+			keys = append(keys, item.ProcurementKey)
+		}
+		if len(keys) > 0 {
+			procedures, err = m.store.ReadTenderListPageProcedures(txCtx, m.settings, now, keys)
+			if err != nil {
+				return fmt.Errorf("reading tender page procedures: %w", err)
+			}
 		}
 		states, err = m.store.ReadTenderSourceStates(txCtx)
 		if err != nil {
@@ -278,44 +315,30 @@ func (m *TenderReadManager) List(
 		return TenderReadResult{}, err
 	}
 
-	candidates := make([]tenderListCandidate, 0, len(procedures))
-	updatedAt := time.Time{}
+	byKey := make(map[entities.ProcurementKey]entities.ProcurementReadProcedure, len(procedures))
 	for i := range procedures {
-		procedure := &procedures[i]
-		if procedure.LastSeen.After(updatedAt) {
-			updatedAt = procedure.LastSeen
+		byKey[procedures[i].Key] = procedures[i]
+	}
+	items := make([]TenderSummary, 0, len(page.Keys))
+	for _, key := range page.Keys {
+		procedure, present := byKey[key.ProcurementKey]
+		if !present {
+			return TenderReadResult{}, fmt.Errorf(
+				"tender list projection is unavailable for %s/%s", key.Source, key.ExternalID,
+			)
 		}
-		candidates = appendTenderListCandidates(
-			candidates,
-			procedure,
-			m.settings.QualificationVersion,
-			now,
-			query,
-			from,
-			to,
-		)
-	}
-	tenderListSort(candidates, query.Sort, now)
-	total := len(candidates)
-	start := (query.Page - 1) * query.PageSize
-	var page []tenderListCandidate
-	if start >= total {
-		page = []tenderListCandidate{}
-	} else {
-		page = candidates[start:min(start+query.PageSize, total)]
-	}
-	items := make([]TenderSummary, 0, len(page))
-	for _, candidate := range page {
-		item, ok := makeTenderSummary(
-			*candidate.procedure,
-			m.settings.QualificationVersion,
-			candidate.admission,
-			now,
-		)
-		if ok {
-			items = append(items, item)
+		item, ok := tenderSummaryForLot(procedure, m.settings.QualificationVersion, key.Lot, now)
+		if !ok {
+			return TenderReadResult{}, fmt.Errorf(
+				"selected tender list unit is not materializable for %s/%s/%s",
+				key.Source,
+				key.ExternalID,
+				key.Lot,
+			)
 		}
+		items = append(items, item)
 	}
+	updatedAt := page.UpdatedAt
 	sources := make([]TenderSourceStatus, 0, len(states))
 	for _, state := range states {
 		status := TenderSourceStatus{Source: fixtureSource(state.Source), OK: state.Error == ""}
@@ -328,7 +351,8 @@ func (m *TenderReadManager) List(
 		}
 	}
 	return TenderReadResult{
-		Items: items, Total: total, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
+		Items: items, Total: page.Total, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
+		NextPageToken: page.NextPageToken,
 	}, nil
 }
 
@@ -1099,115 +1123,4 @@ func containsString(values []string, value string) bool {
 		}
 	}
 	return false
-}
-
-func compareNullableFloat(a, b *float64) (int, int) {
-	if a == nil && b == nil {
-		return 0, 0
-	}
-	if a == nil {
-		return 0, 1
-	}
-	if b == nil {
-		return 0, -1
-	}
-	return compareFloat(*a, *b), 0
-}
-
-func compareRussian(collator *collate.Collator, left, right string) int {
-	leftRank, rightRank := russianScriptRank(left), russianScriptRank(right)
-	if leftRank != rightRank {
-		return compareInt(leftRank, rightRank)
-	}
-	return collator.CompareString(left, right)
-}
-
-func russianScriptRank(value string) int {
-	for _, symbol := range value {
-		switch {
-		case unicode.IsDigit(symbol):
-			return 0
-		case unicode.Is(unicode.Cyrillic, symbol):
-			return 1
-		case unicode.Is(unicode.Latin, symbol):
-			return 2
-		}
-	}
-	return 3
-}
-
-func tenderVendorLabel(value *string) *string {
-	if value == nil {
-		return nil
-	}
-	labels := map[string]string{
-		"astra_rusbitech": "Astra / РусБИТех", "contentai": "ContentAI", "cryptopro": "КриптоПро",
-		"cyberprotect": "Киберпротект", "drweb": "Dr.Web", "kaspersky": "Kaspersky", "pro32": "Pro32",
-		"usergate": "UserGate", "yandex": "Яндекс", "basalt_spo": "Базальт СПО",
-		"positive_technologies": "Positive Technologies", "redsoft": "Ред Софт", "other": "Другой",
-	}
-	label := labels[*value]
-	if label == "" {
-		label = labels["other"]
-	}
-	return &label
-}
-
-func tenderSourceLabel(value string) string {
-	labels := map[string]string{
-		"tektorg": "ТЭК-Торг", "click": "Click", "bidzaar": "Bidzaar", "rts": "РТС",
-		"mosreg": "Мосрег", "sber": "Сбербанк", "roseltorg": "Росэлторг", "fabrikant": "Фабрикант",
-		"b2bcenter": "B2B-Center",
-	}
-	if label := labels[value]; label != "" {
-		return label
-	}
-	return value
-}
-
-func compareInt(a, b int) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func compareFloat(a, b float64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func compareTime(a, b time.Time) int {
-	if a.Before(b) {
-		return -1
-	}
-	if a.After(b) {
-		return 1
-	}
-	return 0
-}
-
-func nmcValue(value *float64) float64 {
-	if value == nil {
-		return -1
-	}
-	return *value
-}
-
-func statusRank(status string) int {
-	statuses := []string{"processing", "new", "excluded", "quote_ready", "submitted", "won", "lost", "declined"}
-	for i, candidate := range statuses {
-		if status == candidate {
-			return i
-		}
-	}
-	return len(statuses)
 }

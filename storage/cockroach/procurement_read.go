@@ -121,15 +121,34 @@ func (s *Storage) ReadTenderProcedure(
 }
 
 // ReadTenderListProcedures projects only compact fields used by list summaries.
-//
-//nolint:gocognit,funlen // Compact batches are assembled without loading detail payloads.
 func (s *Storage) ReadTenderListProcedures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
-	_ time.Time,
+	now time.Time,
 ) ([]entities.ProcurementReadProcedure, error) {
 
-	rows, err := s.readTenderListBaseRows(ctx, settings.QualificationVersion)
+	return s.readTenderListProcedures(ctx, settings, now, nil)
+}
+
+func (s *Storage) ReadTenderListPageProcedures(
+	ctx context.Context,
+	settings entities.ProcurementFixtureSettings,
+	now time.Time,
+	keys []entities.ProcurementKey,
+) ([]entities.ProcurementReadProcedure, error) {
+
+	return s.readTenderListProcedures(ctx, settings, now, keys)
+}
+
+//nolint:gocognit,funlen // Compact batches are assembled without loading detail payloads.
+func (s *Storage) readTenderListProcedures(
+	ctx context.Context,
+	settings entities.ProcurementFixtureSettings,
+	_ time.Time,
+	keys []entities.ProcurementKey,
+) ([]entities.ProcurementReadProcedure, error) {
+
+	rows, err := s.readTenderListBaseRowsForKeys(ctx, settings.QualificationVersion, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -221,10 +240,10 @@ func (s *Storage) ReadTenderListProcedures(
 			return nil, fmt.Errorf("reading tender list matching generation: %w", err)
 		}
 	}
-	if err = s.projectTenderListMatches(ctx, byKey, settings, generation); err != nil {
+	if err = s.projectTenderListMatchesForKeys(ctx, byKey, settings, generation, keys); err != nil {
 		return nil, err
 	}
-	if err = s.projectTenderVendors(ctx, byKey, settings, generation, "", ""); err != nil {
+	if err = s.projectTenderVendorsForKeys(ctx, byKey, settings, generation, keys); err != nil {
 		return nil, err
 	}
 	return procedures, nil
@@ -419,8 +438,22 @@ func (s *Storage) readTenderListBaseRows(
 	qualificationVersion string,
 ) ([]tenderListBaseRow, error) {
 
+	return s.readTenderListBaseRowsForKeys(ctx, qualificationVersion, nil)
+}
+
+func (s *Storage) readTenderListBaseRowsForKeys(
+	ctx context.Context,
+	qualificationVersion string,
+	keys []entities.ProcurementKey,
+) ([]tenderListBaseRow, error) {
+
+	sources, externalIDs := tenderListKeyArrays(keys)
+
 	var rows []tenderListBaseRow
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		WITH requested AS (
+			SELECT * FROM unnest($2::STRING[], $3::STRING[]) AS k(source,external_id)
+		)
 		SELECT p.source, p.external_id, p.status, p.last_seen,
 			coalesce(p.card_hash, '') AS card_version,
 			CASE WHEN visibility.hidden THEN NULL ELSE projected.card END AS card,
@@ -457,12 +490,24 @@ func (s *Storage) readTenderListBaseRows(
 			), false) AS hidden
 		) AS visibility
 		WHERE p.status IN ('open', 'unknown')
+		  AND (cardinality($2::STRING[]) = 0 OR EXISTS (
+			SELECT 1 FROM requested k WHERE (k.source,k.external_id)=(p.source,p.external_id)
+		  ))
 		ORDER BY p.source, p.external_id
-	`, qualificationVersion)
+	`, qualificationVersion, sources, externalIDs)
 	if err != nil {
 		return nil, fmt.Errorf("projecting tender list procedures: %w", err)
 	}
 	return rows, nil
+}
+
+func tenderListKeyArrays(keys []entities.ProcurementKey) ([]string, []string) {
+	sources := make([]string, len(keys))
+	externalIDs := make([]string, len(keys))
+	for i, key := range keys {
+		sources[i], externalIDs[i] = key.Source, key.ExternalID
+	}
+	return sources, externalIDs
 }
 
 func (s *Storage) readTenderListDocumentFacts(
@@ -731,15 +776,21 @@ func projectTenderMatchRows(
 	return nil
 }
 
-func (s *Storage) projectTenderListMatches(
+func (s *Storage) projectTenderListMatchesForKeys(
 	ctx context.Context,
 	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
 	settings entities.ProcurementFixtureSettings,
 	generation string,
+	keys []entities.ProcurementKey,
 ) error {
+
+	sources, externalIDs := tenderListKeyArrays(keys)
 
 	var rows []tenderReadMatchRow
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		WITH requested AS (
+			SELECT * FROM unnest($1::STRING[], $2::STRING[]) AS k(source,external_id)
+		)
 		SELECT m.source, m.external_id, m.lot, m.version, m.scope,
 			w.unit, w.done, w.reason,
 			coalesce(CASE WHEN w.unit = '' THEN
@@ -762,8 +813,11 @@ func (s *Storage) projectTenderListMatches(
 		JOIN procurement p USING (source, external_id)
 		JOIN procurement_match_work w USING (source, external_id, lot)
 		WHERE p.status IN ('open', 'unknown')
+		  AND (cardinality($1::STRING[]) = 0 OR EXISTS (
+			SELECT 1 FROM requested k WHERE (k.source,k.external_id)=(m.source,m.external_id)
+		  ))
 		ORDER BY m.source, m.external_id, m.lot, w.unit
-	`)
+	`, sources, externalIDs)
 	if err != nil {
 		return fmt.Errorf("projecting compact tender matching state: %w", err)
 	}
@@ -854,6 +908,35 @@ func (s *Storage) projectTenderVendors(
 ) error {
 
 	vendors, err := s.readTenderVendors(ctx, source, externalID)
+	return projectTenderVendorRows(procedures, settings, generation, vendors, err)
+}
+
+func (s *Storage) projectTenderVendorsForKeys(
+	ctx context.Context,
+	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
+	settings entities.ProcurementFixtureSettings,
+	generation string,
+	keys []entities.ProcurementKey,
+) error {
+
+	var vendors []tenderVendorRow
+	var err error
+	if len(keys) == 0 {
+		vendors, err = s.readTenderVendors(ctx, "", "")
+	} else {
+		vendors, err = s.readTenderVendorsForKeys(ctx, keys)
+	}
+	return projectTenderVendorRows(procedures, settings, generation, vendors, err)
+}
+
+func projectTenderVendorRows(
+	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
+	settings entities.ProcurementFixtureSettings,
+	generation string,
+	vendors []tenderVendorRow,
+	err error,
+) error {
+
 	if err != nil {
 		return err
 	}
@@ -900,6 +983,35 @@ func (s *Storage) readTenderVendors(
 	`, source, externalID)
 	if err != nil {
 		return nil, fmt.Errorf("projecting tender vendors: %w", err)
+	}
+	return vendors, nil
+}
+
+func (s *Storage) readTenderVendorsForKeys(
+	ctx context.Context,
+	keys []entities.ProcurementKey,
+) ([]tenderVendorRow, error) {
+
+	sources, externalIDs := tenderListKeyArrays(keys)
+	var vendors []tenderVendorRow
+	err := s.connection(ctx).SelectContext(ctx, &vendors, `
+		WITH requested AS (
+			SELECT * FROM unnest($1::STRING[], $2::STRING[]) AS k(source,external_id)
+		)
+		SELECT DISTINCT m.source, m.external_id, m.lot, m.version, m.scope, p.vendor_slug
+		FROM requested k
+		JOIN procurement_match m USING (source,external_id)
+		JOIN procurement proc USING (source, external_id)
+		JOIN procurement_match_work w USING (source, external_id, lot)
+		CROSS JOIN LATERAL jsonb_array_elements(
+			coalesce(w.output->'quote'->'components', '[]'::JSONB)
+		) AS component
+		JOIN catalog_products p ON p.product_id = (component->>'productId')::INT8
+		WHERE proc.status IN ('open', 'unknown') AND w.done AND w.reason = '' AND p.vendor_slug <> ''
+		ORDER BY m.source, m.external_id, m.lot, p.vendor_slug
+	`, sources, externalIDs)
+	if err != nil {
+		return nil, fmt.Errorf("projecting tender page vendors: %w", err)
 	}
 	return vendors, nil
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,9 +19,11 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	procurementv1 "git.limits.run/ksg/ai_forge/backend/gen/procurement/v1"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
+	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
 type tenderReader struct {
@@ -53,7 +56,7 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	reader := &tenderReader{
 		list: manager.TenderReadResult{
 			Items: []manager.TenderSummary{summary}, Total: 1, UpdatedAt: now.Add(-time.Minute),
-			Sources: []manager.TenderSourceStatus{}, Now: now,
+			Sources: []manager.TenderSourceStatus{}, Now: now, NextPageToken: "next-cursor",
 		},
 		detail: manager.TenderDetail{
 			TenderSummary: summary,
@@ -82,7 +85,7 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	request, err := http.NewRequestWithContext(
 		t.Context(),
 		http.MethodGet,
-		httpServer.URL+"/api/v1/tenders?source=tektorg&source=click&score=5&score=none&sort=offer:desc&page=2&pageSize=50",
+		httpServer.URL+"/api/v1/tenders?source=tektorg&source=click&score=5&score=none&sort=offer:desc&page=2&pageSize=50&pageToken=current-cursor",
 		nil,
 	)
 	require.NoError(t, err)
@@ -100,11 +103,13 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	require.Nil(t, row["score"])
 	require.Nil(t, row["offerRub"])
 	require.Equal(t, []any{}, body["sources"])
+	require.Equal(t, "next-cursor", body["nextPageToken"])
 	require.Equal(t, []string{"tektorg", "click"}, reader.query.Sources)
 	require.Equal(t, []string{"5", "none"}, reader.query.Scores)
 	require.Equal(t, manager.TenderSort{Key: "offer", Direction: "desc"}, reader.query.Sort)
 	require.Equal(t, 2, reader.query.Page)
 	require.Equal(t, 50, reader.query.PageSize)
+	require.Equal(t, "current-cursor", reader.query.PageToken)
 	require.Equal(t, "Иван Иванов", reader.userName)
 
 	detailResponse, err := http.Get(httpServer.URL + "/api/v1/tenders/id-1")
@@ -126,6 +131,25 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	require.Nil(t, system["payment"])
 	require.Nil(t, system["deliveryDate"])
 	require.Nil(t, system["validUntil"])
+}
+
+func TestTenderServerMapsOnlyInvalidPageTokenToInvalidArgument(t *testing.T) {
+	service := NewTenderServer(&tenderReader{err: fmt.Errorf("decoding cursor: %w", storage.ErrInvalidPageToken)}, nil)
+	_, err := service.ListTenders(t.Context(), &procurementv1.ListTendersRequest{})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	service = NewTenderServer(&tenderReader{err: errors.New("database unavailable")}, nil)
+	_, err = service.ListTenders(t.Context(), &procurementv1.ListTendersRequest{})
+	require.Equal(t, codes.Internal, status.Code(err))
+}
+
+func TestTenderServerOmitsEmptyNextPageToken(t *testing.T) {
+	response, err := NewTenderServer(&tenderReader{}, nil).ListTenders(
+		t.Context(),
+		&procurementv1.ListTendersRequest{},
+	)
+	require.NoError(t, err)
+	require.Nil(t, response.NextPageToken)
 }
 
 func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {

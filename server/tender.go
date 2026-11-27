@@ -15,6 +15,7 @@ import (
 
 	procurementv1 "git.limits.run/ksg/ai_forge/backend/gen/procurement/v1"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
+	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
 type TenderReader interface {
@@ -55,6 +56,9 @@ func (s *TenderServer) ListTenders(
 	}
 	result, err := s.reader.List(ctx, s.now().UTC(), query)
 	if err != nil {
+		if errors.Is(err, storage.ErrInvalidPageToken) {
+			return nil, status.Error(codes.InvalidArgument, storage.ErrInvalidPageToken.Error())
+		}
 		return nil, status.Error(codes.Internal, "reading tenders")
 	}
 	if result.Total > math.MaxInt32 {
@@ -70,9 +74,13 @@ func (s *TenderServer) ListTenders(
 			Source: source.Source, Ok: source.OK, Error: source.Error,
 		})
 	}
+	var nextPageToken *string
+	if result.NextPageToken != "" {
+		nextPageToken = &result.NextPageToken
+	}
 	return &procurementv1.ListTendersResponse{
 		Items: items, Total: boundedInt32(result.Total), UpdatedAt: timestamppb.New(result.UpdatedAt.UTC()),
-		Sources: sources, Now: timestamppb.New(result.Now.UTC()),
+		Sources: sources, Now: timestamppb.New(result.Now.UTC()), NextPageToken: nextPageToken,
 	}, nil
 }
 
@@ -112,6 +120,7 @@ func tenderReadQuery(request *procurementv1.ListTendersRequest) (manager.TenderR
 		Text: strings.TrimSpace(request.GetQ()), Sources: request.GetSource(), Statuses: request.GetStatus(),
 		Scores: request.GetScore(), Vendors: request.GetVendor(), NMCMin: request.NmcMin, NMCMax: request.NmcMax,
 		IncludeArchived: request.GetIncludeArchived(), Page: page, PageSize: pageSize,
+		PageToken: request.GetPageToken(),
 	}
 	if request.GetDeadlineFrom() != "" {
 		query.DeadlineFrom = &request.DeadlineFrom

@@ -3,13 +3,10 @@ package procurement
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/text/collate"
-	"golang.org/x/text/language"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
@@ -20,6 +17,8 @@ type tenderReadStore struct {
 	sources    []entities.ProcurementSourceReadState
 	matches    map[entities.MatchKey][]entities.MatchState
 	generation string
+	page       *entities.TenderListPage
+	request    entities.TenderListPageRequest
 }
 
 func (s *tenderReadStore) RunInReadTx(ctx context.Context, fn func(context.Context) error) error {
@@ -50,13 +49,50 @@ func (s *tenderReadStore) ReadTenderProcedure(
 	return entities.ProcurementReadProcedure{}, false, nil
 }
 
-func (s *tenderReadStore) ReadTenderListProcedures(
-	context.Context,
-	entities.ProcurementFixtureSettings,
-	time.Time,
+func (s *tenderReadStore) ReadTenderListPage(
+	_ context.Context,
+	request entities.TenderListPageRequest,
+) (entities.TenderListPage, error) {
+
+	s.request = request
+	if s.page != nil {
+		return *s.page, nil
+	}
+	result := entities.TenderListPage{Total: len(s.procedures)}
+	for i := range s.procedures {
+		procedure := &s.procedures[i]
+		lot := ""
+		if len(procedure.Admissions) > 0 {
+			lot = procedure.Admissions[0].LotID
+		}
+		result.Keys = append(result.Keys, entities.TenderListPageKey{
+			ProcurementKey: procedure.Key, Lot: lot,
+		})
+		if procedure.LastSeen.After(result.UpdatedAt) {
+			result.UpdatedAt = procedure.LastSeen
+		}
+	}
+	return result, nil
+}
+
+func (s *tenderReadStore) ReadTenderListPageProcedures(
+	_ context.Context,
+	_ entities.ProcurementFixtureSettings,
+	_ time.Time,
+	keys []entities.ProcurementKey,
 ) ([]entities.ProcurementReadProcedure, error) {
 
-	return s.procedures, nil
+	requested := make(map[entities.ProcurementKey]struct{}, len(keys))
+	for _, key := range keys {
+		requested[key] = struct{}{}
+	}
+	result := make([]entities.ProcurementReadProcedure, 0, len(keys))
+	for _, procedure := range s.procedures {
+		if _, ok := requested[procedure.Key]; ok {
+			result = append(result, procedure)
+		}
+	}
+	return result, nil
 }
 
 func (s *tenderReadStore) ReadTenderSourceStates(context.Context) ([]entities.ProcurementSourceReadState, error) {
@@ -69,113 +105,6 @@ func (s *tenderReadStore) IndexGeneration(context.Context, string) (string, erro
 
 func (s *tenderReadStore) MatchRows(_ context.Context, key entities.MatchKey) ([]entities.MatchState, error) {
 	return s.matches[key], nil
-}
-
-func TestTenderReadManagerAppliesVisibilityArchiveAndSavedVerdicts(t *testing.T) {
-	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	store := &tenderReadStore{
-		procedures: []entities.ProcurementReadProcedure{
-			readProcedure("admitted", now.Add(6*time.Hour), admission("", entities.QualificationAdmitted)),
-			readProcedure("review", now.Add(5*time.Hour), admission("", entities.QualificationReview)),
-			readProcedure("excluded", now.Add(4*time.Hour), admission("", entities.QualificationExcluded)),
-			readProcedure("pending", now.Add(3*time.Hour)),
-			func() entities.ProcurementReadProcedure {
-				stale := readProcedure(
-					"stale",
-					now.Add(2*time.Hour),
-					admission("lot-2", entities.QualificationExcluded),
-				)
-				stale.QualificationPending = true
-				return stale
-			}(),
-			readProcedure("archived", now.Add(-30*24*time.Hour), admission("", entities.QualificationAdmitted)),
-		},
-		sources: []entities.ProcurementSourceReadState{
-			{Source: "tektorg", UpdatedAt: now.Add(-time.Minute)},
-			{Source: "clickmarket", UpdatedAt: now.Add(-2 * time.Minute), Error: "http_503"},
-		},
-	}
-	manager := NewTenderReadManager(store, entities.ProcurementFixtureSettings{
-		QualificationVersion: "qualification-v1",
-		Index:                "catalog",
-		MatchingPipeline:     "matching-v1",
-	})
-
-	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 100})
-	require.NoError(t, err)
-	require.Equal(t, 4, result.Total)
-	require.ElementsMatch(t, []string{"admitted", "review", "pending", "stale"}, tenderNumbers(result.Items))
-	require.Equal(t, now.Add(-time.Minute), result.UpdatedAt)
-	require.Equal(t, []TenderSourceStatus{
-		{Source: "tektorg", OK: true},
-		{Source: "click", OK: false, Error: stringPtr("http_503")},
-	}, result.Sources)
-
-	byNumber := indexTenders(result.Items)
-	require.Equal(t, intPtr(0), byNumber["admitted"].Score)
-	require.Nil(t, byNumber["review"].Score)
-	require.Nil(t, byNumber["pending"].Score)
-	require.Equal(t, "new", byNumber["admitted"].Status)
-	require.Equal(t, "new", byNumber["review"].Status)
-	require.Equal(t, "processing", byNumber["pending"].Status)
-	require.Equal(t, "processing", byNumber["stale"].Status)
-	require.Equal(t, "review", byNumber["stale"].Admission.State)
-	_, staleLot, err := tenderID(byNumber["stale"].ID)
-	require.NoError(t, err)
-	require.Empty(t, staleLot)
-	require.Len(t, byNumber["admitted"].ScoreConditions, 5)
-
-	withArchive, err := manager.List(t.Context(), now, TenderReadQuery{
-		IncludeArchived: true,
-		Page:            1,
-		PageSize:        100,
-	})
-	require.NoError(t, err)
-	require.Equal(t, 5, withArchive.Total)
-	require.True(t, indexTenders(withArchive.Items)["archived"].Archived)
-}
-
-func TestTenderReadManagerFiltersThenSortsThenPages(t *testing.T) {
-	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	first := readProcedure("2", now.Add(3*time.Hour), admission("", entities.QualificationAdmitted))
-	first.Card.Title = "Бета 2"
-	first.Vendors = map[string][]string{"": {"kaspersky"}}
-	first.Card.InitialPrice = stringPtr("200")
-	first.Card.Currency = "RUB"
-	second := readProcedure("10", now.Add(2*time.Hour), admission("", entities.QualificationAdmitted))
-	second.Card.Title = "Альфа 10"
-	second.Vendors = map[string][]string{"": {"drweb"}}
-	second.Card.InitialPrice = stringPtr("100")
-	second.Card.Currency = "RUB"
-	missing := readProcedure("missing", now.Add(time.Hour), admission("", entities.QualificationReview))
-	missing.Card.Title = "Альфа без цены"
-	store := &tenderReadStore{procedures: []entities.ProcurementReadProcedure{first, second, missing}}
-	manager := NewTenderReadManager(store, entities.ProcurementFixtureSettings{})
-
-	filtered, err := manager.List(t.Context(), now, TenderReadQuery{
-		Text:     "альфа",
-		Vendors:  []string{"drweb", "kaspersky"},
-		Sort:     TenderSort{Key: "nmc", Direction: "desc"},
-		Page:     1,
-		PageSize: 1,
-	})
-	require.NoError(t, err)
-	require.Equal(t, 1, filtered.Total)
-	require.Equal(t, "10", filtered.Items[0].Listings[0].Number)
-
-	for _, direction := range []string{"asc", "desc"} {
-		sorted, sortErr := manager.List(t.Context(), now, TenderReadQuery{
-			Sort: TenderSort{Key: "nmc", Direction: direction}, Page: 1, PageSize: 100,
-		})
-		require.NoError(t, sortErr)
-		require.Equal(t, "missing", sorted.Items[len(sorted.Items)-1].Listings[0].Number)
-	}
-
-	all, err := manager.List(t.Context(), now, TenderReadQuery{
-		Sort: TenderSort{Key: "title", Direction: "asc"}, Page: 1, PageSize: 10_000,
-	})
-	require.NoError(t, err)
-	require.Equal(t, []string{"10", "missing", "2"}, tenderNumbers(all.Items))
 }
 
 func TestTenderReadManagerUsesCurrentQualificationUnitsWhilePending(t *testing.T) {
@@ -191,7 +120,10 @@ func TestTenderReadManagerUsesCurrentQualificationUnitsWhilePending(t *testing.T
 		{ID: "lot-b", Number: "2", Subject: "B"},
 	}
 	procedure.SeparateLots = true
-	store := &tenderReadStore{procedures: []entities.ProcurementReadProcedure{procedure}}
+	store := &tenderReadStore{
+		procedures: []entities.ProcurementReadProcedure{procedure},
+		page:       tenderReadPage(procedure.Key, "lot-a", "lot-b"),
+	}
 	manager := NewTenderReadManager(
 		store,
 		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
@@ -203,6 +135,7 @@ func TestTenderReadManagerUsesCurrentQualificationUnitsWhilePending(t *testing.T
 
 	procedure.Card.Lots = procedure.Card.Lots[:1]
 	store.procedures = []entities.ProcurementReadProcedure{procedure}
+	store.page = tenderReadPage(procedure.Key, "lot-a")
 	result, err = manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
 	require.NoError(t, err)
 	require.Equal(t, []string{"lot-a"}, tenderLots(t, result.Items))
@@ -210,68 +143,23 @@ func TestTenderReadManagerUsesCurrentQualificationUnitsWhilePending(t *testing.T
 	procedure.Card.Lots = append(procedure.Card.Lots, entities.ProcurementLot{ID: "lot-b", Number: "2", Subject: "B"})
 	procedure.SeparateLots = false
 	store.procedures = []entities.ProcurementReadProcedure{procedure}
+	store.page = tenderReadPage(procedure.Key, "")
 	result, err = manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
 	require.NoError(t, err)
 	require.Equal(t, []string{""}, tenderLots(t, result.Items))
 }
 
-func TestTenderStringSortMatchesRussianIntlOrdering(t *testing.T) {
-	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	cyrillic := readProcedure("cyrillic", now.Add(time.Hour), admission("", entities.QualificationAdmitted))
-	cyrillic.Card.Title = "Общий софт"
-	latin := readProcedure("latin", now.Add(time.Hour), admission("", entities.QualificationAdmitted))
-	latin.Card.Title = "Shared software"
-	manager := NewTenderReadManager(&tenderReadStore{procedures: []entities.ProcurementReadProcedure{latin, cyrillic}},
-		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"})
-
-	ascending, err := manager.List(t.Context(), now, TenderReadQuery{
-		Sort: TenderSort{Key: "title", Direction: "asc"}, Page: 1, PageSize: 10,
-	})
-	require.NoError(t, err)
-	require.Equal(t, []string{"cyrillic", "latin"}, tenderNumbers(ascending.Items))
-	descending, err := manager.List(t.Context(), now, TenderReadQuery{
-		Sort: TenderSort{Key: "title", Direction: "desc"}, Page: 1, PageSize: 10,
-	})
-	require.NoError(t, err)
-	require.Equal(t, []string{"latin", "cyrillic"}, tenderNumbers(descending.Items))
-
-	collator := collate.New(language.Russian, collate.Loose, collate.Numeric)
-	require.Negative(t, compareRussian(collator, "2 Альфа", "10 Альфа"))
-	require.Zero(t, compareRussian(collator, "Елка 2", "Ёлка 2"))
-	require.Negative(t, compareRussian(collator, "Ёлка 2", "Елка 10"))
-}
-
 func TestTenderReadManagerUsesMoscowDateBounds(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	store := &tenderReadStore{procedures: []entities.ProcurementReadProcedure{
-		readProcedure(
-			"before",
-			time.Date(2026, 11, 30, 20, 59, 59, 0, time.UTC),
-			admission("", entities.QualificationAdmitted),
-		),
-		readProcedure(
-			"start",
-			time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC),
-			admission("", entities.QualificationAdmitted),
-		),
-		readProcedure(
-			"end",
-			time.Date(2026, 12, 1, 20, 59, 59, 999_000_000, time.UTC),
-			admission("", entities.QualificationAdmitted),
-		),
-		readProcedure(
-			"after",
-			time.Date(2026, 12, 1, 21, 0, 0, 0, time.UTC),
-			admission("", entities.QualificationAdmitted),
-		),
-	}}
+	store := &tenderReadStore{page: &entities.TenderListPage{}}
 	manager := NewTenderReadManager(store, entities.ProcurementFixtureSettings{})
 
-	result, err := manager.List(t.Context(), now, TenderReadQuery{
+	_, err := manager.List(t.Context(), now, TenderReadQuery{
 		DeadlineFrom: stringPtr("2026-12-01"), DeadlineTo: stringPtr("2026-12-01"), Page: 1, PageSize: 100,
 	})
 	require.NoError(t, err)
-	require.Equal(t, []string{"start", "end"}, tenderNumbers(result.Items))
+	require.Equal(t, time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC), *store.request.DeadlineFrom)
+	require.Equal(t, time.Date(2026, 12, 1, 20, 59, 59, 999_999_999, time.UTC), *store.request.DeadlineTo)
 }
 
 func TestTenderReadManagerDerivesScoreAndListQuotePrepFromCurrentFacts(t *testing.T) {
@@ -504,29 +392,6 @@ func TestTenderContractFormatUsesDeterministicPriority(t *testing.T) {
 	}
 }
 
-func TestTenderReadManagerPagesTenThousandAfterFullSort(t *testing.T) {
-	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	procedures := make([]entities.ProcurementReadProcedure, 10_001)
-	for i := range procedures {
-		procedures[i] = readProcedure(
-			fmt.Sprintf("%05d", 10_000-i),
-			now.Add(24*time.Hour),
-			admission("", entities.QualificationAdmitted),
-		)
-	}
-	manager := NewTenderReadManager(&tenderReadStore{procedures: procedures},
-		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"})
-
-	result, err := manager.List(t.Context(), now, TenderReadQuery{
-		Sort: managerSort("title", "asc"), Page: 1, PageSize: 10_000,
-	})
-	require.NoError(t, err)
-	require.Equal(t, 10_001, result.Total)
-	require.Len(t, result.Items, 10_000)
-	require.Equal(t, "00000", result.Items[0].Listings[0].Number)
-	require.Equal(t, "09999", result.Items[len(result.Items)-1].Listings[0].Number)
-}
-
 func readProcedure(
 	number string,
 	deadline time.Time,
@@ -551,6 +416,14 @@ func readProcedure(
 	}
 }
 
+func tenderReadPage(key entities.ProcurementKey, lots ...string) *entities.TenderListPage {
+	page := &entities.TenderListPage{Total: len(lots)}
+	for _, lot := range lots {
+		page.Keys = append(page.Keys, entities.TenderListPageKey{ProcurementKey: key, Lot: lot})
+	}
+	return page
+}
+
 func admission(lot string, state entities.QualificationState) entities.QualificationAdmission {
 	return entities.QualificationAdmission{
 		LotID: lot, State: state, Reason: "saved " + string(state),
@@ -564,14 +437,6 @@ func admission(lot string, state entities.QualificationState) entities.Qualifica
 	}
 }
 
-func tenderNumbers(items []TenderSummary) []string {
-	numbers := make([]string, len(items))
-	for i := range items {
-		numbers[i] = items[i].Listings[0].Number
-	}
-	return numbers
-}
-
 func tenderLots(t *testing.T, items []TenderSummary) []string {
 	t.Helper()
 	lots := make([]string, 0, len(items))
@@ -583,14 +448,6 @@ func tenderLots(t *testing.T, items []TenderSummary) []string {
 	return lots
 }
 
-func indexTenders(items []TenderSummary) map[string]TenderSummary {
-	result := make(map[string]TenderSummary, len(items))
-	for _, item := range items {
-		result[item.Listings[0].Number] = item
-	}
-	return result
-}
-
 func marshalRead(t *testing.T, value any) json.RawMessage {
 	t.Helper()
 	data, err := json.Marshal(value)
@@ -599,10 +456,6 @@ func marshalRead(t *testing.T, value any) json.RawMessage {
 }
 
 func intPtr(value int) *int { return &value }
-
-func managerSort(key, direction string) TenderSort {
-	return TenderSort{Key: key, Direction: direction}
-}
 
 func boolPtr(value bool) *bool { return &value }
 

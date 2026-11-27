@@ -12,6 +12,7 @@ var (
 	ErrPollActive                          = errors.New("procurement source already has an active poll")
 	ErrStaleLease                          = errors.New("procurement lease expired or changed owner")
 	ErrAttachmentNotModifiedWithoutVersion = errors.New("attachment returned 304 without a current version")
+	ErrInvalidPageToken                    = errors.New("invalid page token")
 )
 
 type Procurement interface {

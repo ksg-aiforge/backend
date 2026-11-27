@@ -12,7 +12,9 @@ fail() {
 : "${HELM_TIMEOUT:?Missing rollout timeout}"
 
 readonly capability_key=ai-forge/status-writer capability_value=events-v1
+readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000013
 readonly cutover_marker=ai-forge-agent-status-writer-cutover
+readonly tender_state_marker=ai-forge-agent-tender-state-000013
 
 kube() {
   kubectl --namespace "$NAMESPACE" "$@"
@@ -49,30 +51,54 @@ wait_for_deletion() {
 }
 
 prepare() {
-  local marker_json pending=false deployment uid marker replicas replica_sets replica_set_uids pods state
+  local marker_json pending=false reconcile_needed=false tender_state_json tender_state_complete=false
+  local deployment uid marker tender_state_capability replicas replica_sets replica_set_uids pods state
   marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
     fail 'Status-writer cutover marker is unavailable'
   if [[ -n $marker_json ]]; then
     [[ $(jq -r '.data.state // ""' <<<"$marker_json") == pending ]] ||
       fail 'Status-writer cutover marker is invalid'
     pending=true
+    reconcile_needed=true
+  fi
+
+  tender_state_json="$(kube get configmap "$tender_state_marker" --ignore-not-found -o json)" ||
+    fail 'Tender-state migration marker is unavailable'
+  if [[ -n $tender_state_json ]]; then
+    [[ $(jq -r '.data.state // ""' <<<"$tender_state_json") == complete ]] ||
+      fail 'Tender-state migration marker is invalid'
+    tender_state_complete=true
+  else
+    reconcile_needed=true
   fi
 
   deployment="$(kube get deployment "$PROJECT_NAME" --ignore-not-found -o json)" ||
     fail 'Agent Deployment is unavailable'
   if [[ -z $deployment ]]; then
-    if $pending; then printf 'restore-reconcile\n'; else printf 'restore\n'; fi
+    if $tender_state_complete; then
+      kube delete configmap "$tender_state_marker" >/dev/null ||
+        fail 'Cannot invalidate the stale tender-state migration marker'
+      reconcile_needed=true
+    fi
+    if $reconcile_needed; then printf 'restore-reconcile\n'; else printf 'restore\n'; fi
     return 0
   fi
 
   uid="$(deployment_uid <<<"$deployment")" || fail 'Agent Deployment identity is invalid'
   marker="$(jq -r --arg key "$capability_key" '.spec.template.metadata.annotations[$key] // ""' \
     <<<"$deployment")"
+  tender_state_capability="$(jq -r --arg key "$tender_state_capability_key" \
+    '.spec.template.metadata.annotations[$key] // ""' <<<"$deployment")"
+  if $tender_state_complete && [[ $tender_state_capability != "$tender_state_capability_value" ]]; then
+    kube delete configmap "$tender_state_marker" >/dev/null ||
+      fail 'Cannot invalidate the stale tender-state migration marker'
+    reconcile_needed=true
+  fi
   replicas="$(jq -er '.spec.replicas | numbers | select(. >= 0)' <<<"$deployment")" ||
     fail 'Agent replica count is unavailable'
   if [[ $marker == "$capability_value" ]]; then
     if (( replicas > 0 )); then state=ready; else state=restore; fi
-    if $pending; then printf '%s-reconcile\n' "$state"; else printf '%s\n' "$state"; fi
+    if $reconcile_needed; then printf '%s-reconcile\n' "$state"; else printf '%s\n' "$state"; fi
     return 0
   fi
 
@@ -80,6 +106,7 @@ prepare() {
     kube create configmap "$cutover_marker" --from-literal=state=pending >/dev/null ||
       fail 'Cannot record the pending status-writer cutover'
     pending=true
+    reconcile_needed=true
   fi
 
   replica_sets="$(kube get replicasets -l "app.kubernetes.io/instance=$PROJECT_NAME" -o json)" ||
@@ -95,7 +122,8 @@ prepare() {
 }
 
 verify() {
-  local expected_image=$1 deployment uid image marker revision replica_sets owned current_uid old_uids pods old_pods current_pod
+  local expected_image=$1 deployment uid image marker tender_state_capability
+  local revision replica_sets owned current_uid old_uids pods old_pods current_pod
 
   kube rollout status deployment/"$PROJECT_NAME" --timeout="$HELM_TIMEOUT" >/dev/null ||
     fail 'Deployment rollout did not complete'
@@ -109,6 +137,10 @@ verify() {
   marker="$(jq -r --arg key "$capability_key" '.spec.template.metadata.annotations[$key] // ""' \
     <<<"$deployment")"
   [[ $marker == "$capability_value" ]] || fail 'Agent Deployment lacks the event-writer capability'
+  tender_state_capability="$(jq -r --arg key "$tender_state_capability_key" \
+    '.spec.template.metadata.annotations[$key] // ""' <<<"$deployment")"
+  [[ $tender_state_capability == "$tender_state_capability_value" ]] ||
+    fail 'Agent Deployment lacks the list-unit writer capability'
   revision="$(jq -er '.metadata.annotations["deployment.kubernetes.io/revision"] | strings | select(length > 0)' \
     <<<"$deployment")" || fail 'Agent Deployment revision is unavailable'
 
@@ -136,17 +168,37 @@ verify() {
 }
 
 reconcile() {
-  local pod=$1 marker_json
+  local pod=$1 marker_json tender_state_json writer_pending=false tender_state_pending=false
   [[ $pod == pod/* ]] || fail 'Current writer pod identity is invalid'
   marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
     fail 'Status-writer cutover marker is unavailable'
-  [[ -n $marker_json && $(jq -r '.data.state // ""' <<<"$marker_json") == pending ]] ||
-    fail 'Pending status-writer cutover is not recorded'
+  if [[ -n $marker_json ]]; then
+    [[ $(jq -r '.data.state // ""' <<<"$marker_json") == pending ]] ||
+      fail 'Status-writer cutover marker is invalid'
+    writer_pending=true
+  fi
+  tender_state_json="$(kube get configmap "$tender_state_marker" --ignore-not-found -o json)" ||
+    fail 'Tender-state migration marker is unavailable'
+  if [[ -n $tender_state_json ]]; then
+    [[ $(jq -r '.data.state // ""' <<<"$tender_state_json") == complete ]] ||
+      fail 'Tender-state migration marker is invalid'
+  else
+    tender_state_pending=true
+  fi
+  if ! $writer_pending && ! $tender_state_pending; then
+    fail 'No pending tender-state reconciliation is recorded'
+  fi
   kube exec "$pod" -c "$PROJECT_NAME" -- \
     ai-forge reconcile-tender-state --config /opt/ai-forge/agent.yaml ||
-    fail 'Tender state reconciliation failed; the cutover remains pending'
-  kube delete configmap "$cutover_marker" >/dev/null ||
-    fail 'Cannot clear the completed status-writer cutover marker; rerun the deploy'
+    fail 'Tender state reconciliation failed; the transition remains pending'
+  if $tender_state_pending; then
+    kube create configmap "$tender_state_marker" --from-literal=state=complete >/dev/null ||
+      fail 'Cannot record the completed tender-state migration; rerun the deploy'
+  fi
+  if $writer_pending; then
+    kube delete configmap "$cutover_marker" >/dev/null ||
+      fail 'Cannot clear the completed status-writer cutover marker; rerun the deploy'
+  fi
 }
 
 case ${1:-} in

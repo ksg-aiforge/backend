@@ -113,5 +113,8 @@ func (s *Storage) saveTenderListSnapshot(
 	if err != nil {
 		return fmt.Errorf("saving tender list snapshot: %w", err)
 	}
+	if err = s.saveTenderListUnits(ctx, key, card, documents); err != nil {
+		return err
+	}
 	return nil
 }
