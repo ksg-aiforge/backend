@@ -66,7 +66,7 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 			},
 			want: tenderListProjection{
 				Visible: true, PublicStatus: "processing", QueueScore: -1, QueueNMC: -1,
-				PaymentRisk: 3, VendorRisk: 1, StatusRank: 0,
+				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 0,
 			},
 		},
 		{
@@ -93,7 +93,7 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 			},
 			want: tenderListProjection{
 				PublicStatus: "new", QueueScore: -1, QueueNMC: -1,
-				PaymentRisk: 3, VendorRisk: 1, StatusRank: 1,
+				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 1,
 			},
 		},
 		{
@@ -103,7 +103,37 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 			},
 			want: tenderListProjection{
 				PublicStatus: "processing", QueueScore: -1, QueueNMC: 10,
-				PaymentRisk: 3, VendorRisk: 1, StatusRank: 0,
+				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 0,
+			},
+		},
+		{
+			name: "review retains current matching filters without a score",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "open", QualificationPresent: true, QualificationCurrent: true,
+				AdmissionState:  string(entities.QualificationReview),
+				EvaluationState: string(entities.QualificationEvaluationCurrent),
+				PaymentKind:     "postpay", PaymentDays: intPtr(5), MatchCurrent: true,
+				Vendors: []string{"kaspersky"},
+			},
+			want: tenderListProjection{
+				Visible: true, PublicStatus: "new", QueueScore: -1, QueueNMC: -1,
+				PaymentRisk: 1, VendorRisk: 0, VendorSort: intPtr(9),
+				Vendors: []string{"kaspersky"}, StatusRank: 1,
+			},
+		},
+		{
+			name: "evaluation pending retains matching filters but not score",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "open", QualificationPresent: true, QualificationCurrent: true,
+				AdmissionState:  string(entities.QualificationAdmitted),
+				EvaluationState: string(entities.QualificationEvaluationPending),
+				PaymentKind:     "postpay", PaymentDays: intPtr(30), MatchCurrent: true,
+				Vendors: []string{"other"},
+			},
+			want: tenderListProjection{
+				Visible: true, PublicStatus: "processing", QueueScore: -1, QueueNMC: -1,
+				PaymentRisk: 2, VendorRisk: 1, VendorSort: intPtr(1),
+				Vendors: []string{"other"}, StatusRank: 0,
 			},
 		},
 	}

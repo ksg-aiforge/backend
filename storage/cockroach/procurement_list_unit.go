@@ -76,13 +76,15 @@ func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection
 		QueueNMC:    -1,
 		PaymentRisk: 3,
 		VendorRisk:  1,
+		Vendors:     []string{},
 	}
 	if input.NMC != nil {
 		result.QueueNMC = *input.NMC
 	}
-	pending := input.AnalysisPending || !input.QualificationPresent || !input.QualificationCurrent ||
-		input.AdmissionState == "" || input.EvaluationState == string(entities.QualificationEvaluationPending)
-	if pending {
+	procedurePending := input.AnalysisPending || !input.QualificationPresent || !input.QualificationCurrent ||
+		input.AdmissionState == ""
+	processing := procedurePending || input.EvaluationState == string(entities.QualificationEvaluationPending)
+	if processing {
 		result.PublicStatus = "processing"
 		result.StatusRank = 0
 	} else {
@@ -91,20 +93,12 @@ func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection
 	}
 	result.Visible = (input.ProcurementStatus == string(entities.ProcurementStatusOpen) ||
 		input.ProcurementStatus == string(entities.ProcurementStatusUnknown)) &&
-		(pending || input.AdmissionState != string(entities.QualificationExcluded))
-	if pending || input.AdmissionState != string(entities.QualificationAdmitted) {
+		(processing || input.AdmissionState != string(entities.QualificationExcluded))
+	if procedurePending {
 		return result
-	}
-	score := 0
-	if input.ContractFormat == "by_invoice" {
-		score++
-	}
-	if input.HasTechSpec != nil && !*input.HasTechSpec {
-		score++
 	}
 	if input.MatchCurrent {
 		if input.PaymentKind == "prepay" {
-			score++
 			result.PaymentRisk = 0
 		} else if input.PaymentKind == "postpay" && input.PaymentDays != nil && *input.PaymentDays <= 7 {
 			result.PaymentRisk = 1
@@ -119,6 +113,19 @@ func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection
 				result.VendorRisk = 0
 			}
 		}
+	}
+	if processing || input.AdmissionState != string(entities.QualificationAdmitted) {
+		return result
+	}
+	score := 0
+	if input.ContractFormat == "by_invoice" {
+		score++
+	}
+	if input.HasTechSpec != nil && !*input.HasTechSpec {
+		score++
+	}
+	if input.MatchCurrent && input.PaymentKind == "prepay" {
+		score++
 	}
 	result.Score = &score
 	result.QueueScore = score
@@ -388,7 +395,10 @@ func (s *Storage) saveTenderListUnits(
 			return fmt.Errorf("saving tender list unit %q: %w", unit.Lot, err)
 		}
 	}
-	return s.rebuildTenderListAdmissionState(ctx, key)
+	if err := s.rebuildTenderListAdmissionState(ctx, key); err != nil {
+		return err
+	}
+	return s.refreshTenderListProjection(ctx, key)
 }
 
 func (s *Storage) rebuildTenderListAdmissionState(ctx context.Context, key entities.ProcurementKey) error {
@@ -438,7 +448,10 @@ func (s *Storage) saveTenderListSummaryUnit(
 			WHERE (u.source,u.external_id)=(p.source,p.external_id)
 			  AND (p.source,p.external_id)=($1,$2) AND coalesce(p.card_hash,'')=''
 		`, summary.Key.Source, summary.Key.ExternalID)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.refreshTenderListProjection(ctx, summary.Key)
 	}
 	unit := units[0]
 	_, err := s.connection(ctx).ExecContext(ctx, `
@@ -462,7 +475,7 @@ func (s *Storage) saveTenderListSummaryUnit(
 	if err != nil {
 		return fmt.Errorf("saving tender list summary unit: %w", err)
 	}
-	return nil
+	return s.refreshTenderListProjection(ctx, summary.Key)
 }
 
 func tenderListCardCustomer(card entities.ProcurementCard) string {

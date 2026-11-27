@@ -96,8 +96,7 @@ func (s *Storage) markRemoved(ctx context.Context, product entities.CatalogProdu
 	if err != nil {
 		return fmt.Errorf("marking catalog product %d removed: %w", product.ProductID, err)
 	}
-
-	return nil
+	return s.refreshTenderListProjectionsForProduct(ctx, product.ProductID)
 }
 
 func (s *Storage) upsertProduct(ctx context.Context, product entities.CatalogProduct) error {
@@ -133,7 +132,22 @@ func (s *Storage) upsertProduct(ctx context.Context, product entities.CatalogPro
 	if err != nil {
 		return fmt.Errorf("storing catalog product %d: %w", product.ProductID, err)
 	}
+	return s.refreshTenderListProjectionsForProduct(ctx, product.ProductID)
+}
 
+func (s *Storage) refreshTenderListProjectionsForProduct(ctx context.Context, productID int64) error {
+	var keys []qualificationKey
+	if err := s.connection(ctx).SelectContext(ctx, &keys, `
+		SELECT DISTINCT source,external_id FROM procurement_list_unit
+		WHERE $1=ANY(vendor_product_ids)
+	`, productID); err != nil {
+		return fmt.Errorf("listing tender projections for catalog product %d: %w", productID, err)
+	}
+	for _, key := range keys {
+		if err := s.refreshTenderListProjection(ctx, key.domain()); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

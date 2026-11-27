@@ -164,6 +164,9 @@ func (s *Storage) saveCardVersion(
 		if err != nil {
 			return false, fmt.Errorf("scheduling refresh of partial procurement card: %w", err)
 		}
+		if err = s.refreshTenderListProjection(ctx, key); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 	listSnapshot, err := encodeTenderListSnapshot(card)
@@ -198,6 +201,9 @@ func (s *Storage) saveCardVersion(
 		if err = s.pauseProcurementWork(ctx, key); err != nil {
 			return false, err
 		}
+	}
+	if err = s.refreshTenderListProjection(ctx, key); err != nil {
+		return false, err
 	}
 	return previous.Hash == nil || *previous.Hash != hash, nil
 }

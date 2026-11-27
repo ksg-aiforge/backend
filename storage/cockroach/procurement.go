@@ -189,13 +189,13 @@ func (s *Storage) saveSummary(
 		}
 		return s.enqueueWork(ctx, dbKey, entities.ProcurementStageCard, "", true)
 	}
-	if err = s.saveTenderListSummaryUnit(ctx, summary); err != nil {
-		return err
-	}
 	_, err = db.ExecContext(ctx, "UPDATE procurement SET last_seen = now() WHERE source = $1 AND external_id = $2",
 		dbKey.Source, dbKey.ExternalID)
 	if err != nil {
 		return fmt.Errorf("recording procurement observation time: %w", err)
+	}
+	if err = s.saveTenderListSummaryUnit(ctx, summary); err != nil {
+		return err
 	}
 
 	_, err = db.ExecContext(ctx, `
@@ -248,7 +248,7 @@ func (s *Storage) setTenderAnalysisPending(
 	if err != nil {
 		return fmt.Errorf("setting tender analysis state: %w", err)
 	}
-	return nil
+	return s.refreshTenderListProjection(ctx, key)
 }
 
 func (s *Storage) ProcurementReconciliationDue(ctx context.Context, source string, cutoff time.Time) (bool, error) {
