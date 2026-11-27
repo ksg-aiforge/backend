@@ -24,7 +24,8 @@ read_image() {
 }
 
 verify_release() {
-  local image=$1 deployment service ingress
+  local image=$1 digest=$2 deployment deployment_uid revision replica_sets current_rs
+  local current_rs_name current_rs_uid pods service ingress
   kubectl --namespace "$NAMESPACE" rollout status deployment/ai-forge-api --timeout="$HELM_TIMEOUT"
   deployment=$(kubectl --namespace "$NAMESPACE" get deployment ai-forge-api -o json) ||
     fail 'API Deployment is unavailable'
@@ -35,6 +36,38 @@ verify_release() {
       .name == "ai-forge-api" and .image == $image) and
     any(.spec.template.spec.volumes[]; .name == "config" and .configMap.name == $config)
   ' <<<"$deployment" >/dev/null || fail 'API Deployment identity or availability mismatch'
+
+  deployment_uid=$(jq -er '.metadata.uid | strings | select(length > 0)' <<<"$deployment") ||
+    fail 'API Deployment UID is unavailable'
+  revision=$(jq -er '.metadata.annotations["deployment.kubernetes.io/revision"] | strings | select(length > 0)' \
+    <<<"$deployment") || fail 'API Deployment revision is unavailable'
+  replica_sets=$(kubectl --namespace "$NAMESPACE" get replicasets \
+    -l app.kubernetes.io/instance=ai-forge-api -o json) || fail 'API ReplicaSets are unavailable'
+  current_rs=$(jq -cer --arg deployment_uid "$deployment_uid" --arg revision "$revision" --arg image "$image" '
+    [.items[] | select(
+      any(.metadata.ownerReferences[]?;
+        .kind == "Deployment" and .name == "ai-forge-api" and .uid == $deployment_uid and .controller == true)) |
+      select(.metadata.annotations["deployment.kubernetes.io/revision"] == $revision) |
+      select(.spec.replicas >= 1 and .status.readyReplicas == .spec.replicas) |
+      select(any(.spec.template.spec.containers[]?; .name == "ai-forge-api" and .image == $image))] |
+    if length == 1 then .[0] else empty end
+  ' <<<"$replica_sets") || fail 'current API ReplicaSet identity or readiness mismatch'
+  current_rs_name=$(jq -er '.metadata.name | strings | select(length > 0)' <<<"$current_rs") ||
+    fail 'current API ReplicaSet name is unavailable'
+  current_rs_uid=$(jq -er '.metadata.uid | strings | select(length > 0)' <<<"$current_rs") ||
+    fail 'current API ReplicaSet UID is unavailable'
+  pods=$(kubectl --namespace "$NAMESPACE" get pods \
+    -l app.kubernetes.io/instance=ai-forge-api -o json) || fail 'API pods are unavailable'
+  jq -e --arg rs_name "$current_rs_name" --arg rs_uid "$current_rs_uid" --arg digest "$digest" '
+    [.items[] | select(
+      any(.metadata.ownerReferences[]?;
+        .kind == "ReplicaSet" and .name == $rs_name and .uid == $rs_uid and .controller == true)) |
+      select(.status.phase == "Running") |
+      select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) |
+      .status.containerStatuses[]? | select(.name == "ai-forge-api")] as $ready |
+    ($ready | length) > 0 and
+    all($ready[]; .ready == true and (.imageID | strings | endswith($digest)))
+  ' <<<"$pods" >/dev/null || fail 'Ready API pod image digest mismatch'
 
   service=$(kubectl --namespace "$NAMESPACE" get service ai-forge-api -o json) ||
     fail 'API Service is unavailable'
@@ -69,7 +102,7 @@ verify_release() {
 repository=
 digest=
 read_image
-image="$repository:$DOCKER_TAG@$digest"
+image="$repository:$DOCKER_TAG"
 
 check_revision
 helm upgrade --install ai-forge-api "$API_CHART" \
@@ -78,7 +111,7 @@ helm upgrade --install ai-forge-api "$API_CHART" \
   --values "$API_VALUES_FILE" \
   --atomic --timeout "$HELM_TIMEOUT" --history-max 3 \
   --set-string "image.repository=$repository" \
-  --set-string "image.tag=$DOCKER_TAG@$digest" \
+  --set-string "image.tag=$DOCKER_TAG" \
   --set-string "volumes[0].configMap.name=$API_CONFIG_NAME"
 
-verify_release "$image"
+verify_release "$image" "$digest"

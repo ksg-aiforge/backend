@@ -43,11 +43,37 @@ case "$1 $2" in
     ;;
   'get deployment')
     jq -n \
-      --arg image "${LIVE_IMAGE:-registry.example.invalid/limits-registry/ai-forge-backend:01234567@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}" \
+      --arg image "${LIVE_IMAGE:-registry.example.invalid/limits-registry/ai-forge-backend:01234567}" \
       --arg config "${LIVE_CONFIG:-$API_CONFIG_NAME}" \
       --argjson available "${AVAILABLE_REPLICAS:-1}" \
-      '{spec:{replicas:1,template:{spec:{containers:[{name:"ai-forge-api",image:$image}],
+      '{metadata:{uid:"deployment-uid",annotations:{"deployment.kubernetes.io/revision":"7"}},
+        spec:{replicas:1,template:{spec:{containers:[{name:"ai-forge-api",image:$image}],
         volumes:[{name:"config",configMap:{name:$config}}]}}},status:{availableReplicas:$available}}'
+    ;;
+  'get replicasets')
+    jq -n \
+      --arg image "${LIVE_IMAGE:-registry.example.invalid/limits-registry/ai-forge-backend:01234567}" \
+      '{items:[
+        {metadata:{name:"ai-forge-api-current",uid:"current-rs",annotations:{"deployment.kubernetes.io/revision":"7"},
+          ownerReferences:[{kind:"Deployment",name:"ai-forge-api",uid:"deployment-uid",controller:true}]},
+          spec:{replicas:1,template:{spec:{containers:[{name:"ai-forge-api",image:$image}]} }},status:{readyReplicas:1}},
+        {metadata:{name:"ai-forge-api-old",uid:"old-rs",annotations:{"deployment.kubernetes.io/revision":"6"},
+          ownerReferences:[{kind:"Deployment",name:"ai-forge-api",uid:"deployment-uid",controller:true}]},
+          spec:{replicas:0,template:{spec:{containers:[{name:"ai-forge-api",image:"old"}]}}},status:{readyReplicas:0}}
+      ]}'
+    ;;
+  'get pods')
+    jq -n \
+      --arg image "${LIVE_IMAGE:-registry.example.invalid/limits-registry/ai-forge-backend:01234567}" \
+      --arg imageID "${CURRENT_IMAGE_ID:-registry.example.invalid/limits-registry/ai-forge-backend@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}" \
+      '{items:[
+        {metadata:{name:"current-pod",ownerReferences:[{kind:"ReplicaSet",name:"ai-forge-api-current",uid:"current-rs",controller:true}]},
+          status:{phase:"Running",conditions:[{type:"Ready",status:"True"}],
+            containerStatuses:[{name:"ai-forge-api",image:$image,imageID:$imageID,ready:true}]}},
+        {metadata:{name:"old-pod",ownerReferences:[{kind:"ReplicaSet",name:"ai-forge-api-old",uid:"old-rs",controller:true}]},
+          status:{phase:"Running",conditions:[{type:"Ready",status:"True"}],
+            containerStatuses:[{name:"ai-forge-api",image:"old",imageID:"old@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",ready:true}]}}
+      ]}'
     ;;
   'get service')
     if [[ ${SERVICE_AVAILABLE:-true} == true ]]; then
@@ -80,7 +106,8 @@ reset_calls
 run
 grep -Fq "upgrade --install ai-forge-api $API_CHART" "$fixture/helm.calls"
 grep -Fq -- "--set-string image.repository=$repo" "$fixture/helm.calls"
-grep -Fq -- "--set-string image.tag=$DOCKER_TAG@$digest" "$fixture/helm.calls"
+grep -Fq -- "--set-string image.tag=$DOCKER_TAG" "$fixture/helm.calls"
+if grep -Fq -- "--set-string image.tag=$DOCKER_TAG@" "$fixture/helm.calls"; then exit 1; fi
 grep -Fq -- "--set-string volumes[0].configMap.name=$API_CONFIG_NAME" "$fixture/helm.calls"
 grep -Fqx 'rollout status deployment/ai-forge-api --timeout=5m' "$fixture/kubectl.calls"
 
@@ -95,10 +122,11 @@ no_helm_call
 printf '{"containerimage.digest":"%s"}\n' "$digest" >"$fixture/catalog-image.json"
 
 reset_calls
-if LIVE_IMAGE="$repo:old@$digest" run; then exit 1; fi
+if LIVE_IMAGE="$repo:old" run; then exit 1; fi
 if LIVE_CONFIG=ai-forge-api-config-0123456789ab-ffffffffffffffffffffffff run; then exit 1; fi
 if WORKLOAD_AVAILABLE=false run; then exit 1; fi
 if AVAILABLE_REPLICAS=0 run; then exit 1; fi
+if CURRENT_IMAGE_ID="$repo@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" run; then exit 1; fi
 if SERVICE_AVAILABLE=false run; then exit 1; fi
 if LIVE_HOST=wrong.example.invalid run; then exit 1; fi
 if LIVE_ISSUER=wrong-issuer run; then exit 1; fi
