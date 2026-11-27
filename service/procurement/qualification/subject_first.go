@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -27,6 +28,7 @@ const (
 	subjectSchemaName    = "software_subject"
 
 	subjectQuoteMaxMin      = 40
+	subjectQuoteFloor       = 8
 	lotItemsSource          = "card.lots.items"
 	subjectLabelDescription = "описание"
 	subjectLabelSubject     = "предмет закупки"
@@ -236,18 +238,67 @@ func SubjectFirstVeto(finding ModelFinding, set EvidenceSet) bool {
 		contradictingEvidence(softwareIndex, finding, set)
 }
 
-// subjectNameCitation accepts a "no" quote only from a name line of the lot (title, Roseltorg
-// procedure subject of this lot, or a position name), as a substring of that line, and only
-// when it is long enough: see subjectQuoteMinRunes. A service phrase or a short fragment fails.
-func subjectNameCitation(finding ModelFinding, set EvidenceSet, fragment EvidenceFragment, line, quote string) bool {
-	if !isSubjectNameLine(finding.LotID, fragment, line) || ambiguousLots(set, finding.LotID) {
-		return false
+var (
+	subjectQuoteLabel = regexp.MustCompile(`(?i)^\s*(?:название|позиция|лот|предмет процедуры)\s*:\s*`)
+	subjectQuoteTail  = regexp.MustCompile(`\s*\([^()]*\)\s*$`)
+)
+
+const subjectQuoteEdges = " \t\"'«»“”„."
+
+func subjectNorm(text string) string {
+	return strings.Join(strings.Fields(strings.ToLower(text)), " ")
+}
+
+// cleanSubjectQuote prepares a model quote: label prefix and trailing quantity brackets are
+// removed, then it is lowercased, spaces are collapsed and quotes, dots and spaces are trimmed
+// from the edges.
+func cleanSubjectQuote(quote string) string {
+	quote = subjectQuoteTail.ReplaceAllString(subjectQuoteLabel.ReplaceAllString(quote, ""), "")
+	return strings.Trim(subjectNorm(quote), subjectQuoteEdges)
+}
+
+// subjectNameCitations accepts a "no" quote only from a name line of the lot (title, Roseltorg
+// procedure subject of this lot, or a position name; normalised like the quote, without trailing
+// quantity brackets), as a substring of that line, with a length of at least min(8, len(line)) and
+// min(ceil(len(line)/2), 40) runes. A service phrase, a description or a short fragment fails.
+func subjectNameCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
+	if ambiguousLots(set, finding.LotID) {
+		return nil
 	}
-	return utf8.RuneCountInString(quote) >= subjectQuoteMinRunes(utf8.RuneCountInString(canonicalCitation(line)))
+	var result []entities.QualificationEvidence
+	for _, citation := range finding.Evidence {
+		quote := cleanSubjectQuote(citation.Quote)
+		for _, fragment := range set.Fragments {
+			if !citableFragment(fragment, citation.ID, finding) {
+				continue
+			}
+			for _, line := range fragment.intactLines() {
+				if isSubjectNameLine(finding.LotID, fragment, line) && subjectQuoteFits(quote, line) &&
+					!quoteNegated(canonicalCitation(line), canonicalCitation(quote)) {
+
+					result = append(result, entities.QualificationEvidence{
+						Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID,
+						FileID: fragment.FileID, Quote: strings.TrimSpace(line),
+					})
+					break
+				}
+			}
+			break
+		}
+	}
+	return result
+}
+
+func subjectQuoteFits(quote, line string) bool {
+	line = subjectNorm(subjectQuoteTail.ReplaceAllString(line, ""))
+	size := utf8.RuneCountInString(quote)
+	lineSize := utf8.RuneCountInString(line)
+	return size > 0 && strings.Contains(line, quote) && size >= min(subjectQuoteFloor, lineSize) &&
+		size >= subjectQuoteMinRunes(lineSize)
 }
 
 // subjectQuoteMinRunes is ceil(lineRunes/2) capped at 40: model quotes are short, so a long
-// title can still be cited by its first 40 runes. The 8-rune floor is checked by verifiedCitations.
+// title can still be cited by 40 runes.
 func subjectQuoteMinRunes(lineRunes int) int {
 	return min((lineRunes+1)/2, subjectQuoteMaxMin)
 }

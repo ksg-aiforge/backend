@@ -521,3 +521,37 @@ func TestSubjectFirstNoQuoteLengthBoundaries(t *testing.T) {
 	require.Equal(t, entities.QualificationNo, check("e2", string([]rune(short)[:15])), "15 of 30 is enough")
 	require.Equal(t, entities.QualificationUnknown, check("e3", string(runes[:40])), "description never")
 }
+
+func TestSubjectFirstNoQuoteNormalisation(t *testing.T) {
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: cardTitleSource, Text: "Поставка товара для нужд учреждения"},
+		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Бумага офисная А4 (60 шт)\nописание: плотная"},
+		{ID: "e3", Source: "card.lots.items", LotID: "1", Text: "Насос"},
+		{ID: "e4", Source: "card.Описание", Text: "Поставка товара для нужд учреждения"},
+		{ID: "e5", Source: "card.lots.items", LotID: "1", Text: "Бумага офисная"},
+	}}
+	for name, tc := range map[string]struct {
+		id, quote string
+		want      entities.QualificationVerdict
+	}{
+		"label prefix":            {"e1", "название: Поставка товара для нужд", entities.QualificationNo},
+		"label prefix uppercase":  {"e1", "Название:  ПОСТАВКА ТОВАРА ДЛЯ НУЖД", entities.QualificationNo},
+		"position label":          {"e2", "позиция: Бумага офисная А4", entities.QualificationNo},
+		"quantity brackets":       {"e2", "Бумага офисная А4 (60 шт)", entities.QualificationNo},
+		"label and brackets":      {"e2", "позиция: Бумага офисная А4 (60 шт)", entities.QualificationNo},
+		"quotes and dot":          {"e1", "«Поставка товара для нужд учреждения».", entities.QualificationNo},
+		"ascii quotes and spaces": {"e1", ` "Поставка товара для нужд учреждения" `, entities.QualificationNo},
+		"five rune line":          {"e3", "Насос", entities.QualificationNo},
+		"too short for the floor": {"e5", "Бумага", entities.QualificationUnknown},
+		"description of position": {"e2", "описание: плотная", entities.QualificationUnknown},
+		"general description":     {"e4", "Поставка товара для нужд учреждения", entities.QualificationUnknown},
+		"label alone":             {"e1", "название:", entities.QualificationUnknown},
+		"not in the line":         {"e1", "Поставка оборудования для нужд", entities.QualificationUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			facts := ApplyFindings(unknownSoftware("1"), set, noFinding(tc.id, tc.quote, "1"))
+			require.Equal(t, tc.want, facts.Conditions[softwareIndex].Verdict)
+		})
+	}
+	require.Equal(t, "бумага офисная а4", cleanSubjectQuote("Позиция: «Бумага  офисная А4» (60 шт)"))
+}

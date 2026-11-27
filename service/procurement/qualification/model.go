@@ -136,7 +136,15 @@ func markUnverifiedFinding(check *entities.QualificationCheck) {
 }
 
 func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
+	if finding.subjectFirst() && finding.Verdict == entities.QualificationNo {
+		return subjectNameCitations(finding, set)
+	}
+	return quotedCitations(finding, set)
+}
+
+func quotedCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
 	var result []entities.QualificationEvidence
+	subjectRequired := finding.Code == entities.QualificationSoftware && finding.Verdict == entities.QualificationNo
 	for _, citation := range finding.Evidence {
 		quote := canonicalCitation(citation.Quote)
 		if size := utf8.RuneCountInString(quote); size < 8 || size > 700 {
@@ -148,7 +156,7 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 			}
 			for _, line := range fragment.intactLines() {
 				if quoteNegated(canonicalCitation(line), quote) ||
-					!acceptableSubjectLine(finding, set, fragment, line, quote) {
+					(subjectRequired && !isSubjectCitation(fragment, line, quote)) {
 
 					continue
 				}
@@ -162,16 +170,6 @@ func verifiedCitations(finding ModelFinding, set EvidenceSet) []entities.Qualifi
 		}
 	}
 	return result
-}
-
-func acceptableSubjectLine(finding ModelFinding, set EvidenceSet, fragment EvidenceFragment, line, quote string) bool {
-	if finding.Code != entities.QualificationSoftware || finding.Verdict != entities.QualificationNo {
-		return true
-	}
-	if finding.subjectFirst() {
-		return subjectNameCitation(finding, set, fragment, line, quote)
-	}
-	return isSubjectCitation(fragment, line, quote)
 }
 
 func citableFragment(fragment EvidenceFragment, id string, finding ModelFinding) bool {
