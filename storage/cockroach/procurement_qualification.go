@@ -175,6 +175,8 @@ func (s *Storage) reconcileTenderAnalysis(ctx context.Context, key entities.Proc
 }
 
 // ReconcileLegacyTenderAnalysis classifies rows created before analysis_pending existed.
+//
+//nolint:gocognit // Exact snapshot backfill and state classification must share the locked transaction.
 func (s *Storage) ReconcileLegacyTenderAnalysis(
 	ctx context.Context,
 	pipeline string,

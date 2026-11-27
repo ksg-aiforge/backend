@@ -9,6 +9,8 @@ import (
 )
 
 func TestAdmissionLotIDsMatchQualificationUnits(t *testing.T) {
+	separateLotsKey := "Порядок подачи предложений"
+	separateLotsKey = " " + separateLotsKey + " "
 	tests := []struct {
 		name       string
 		lots       []entities.ProcurementLot
@@ -32,7 +34,7 @@ func TestAdmissionLotIDsMatchQualificationUnits(t *testing.T) {
 		{
 			name:       "separate submission trims whitespace",
 			lots:       []entities.ProcurementLot{{ID: "lot-1"}, {ID: "lot-2"}},
-			properties: map[string]string{" Порядок подачи предложений ": " По отдельным лотам "},
+			properties: map[string]string{separateLotsKey: " По отдельным лотам "},
 			want:       []string{"lot-1", "lot-2"},
 		},
 	}

@@ -65,6 +65,8 @@ func TestTenderListCardMapsSummaryFieldsWithoutHeavyDetails(t *testing.T) {
 }
 
 func TestTenderListSnapshotKeepsOnlyCompactCardAndExactDocumentIdentity(t *testing.T) {
+	separateLotsKey := "Порядок подачи предложений"
+	separateLotsKey = " " + separateLotsKey + " "
 	card := entities.ProcurementCard{
 		ProcurementSummary: entities.ProcurementSummary{Title: "Software"},
 		Lots: []entities.ProcurementLot{{
@@ -76,9 +78,9 @@ func TestTenderListSnapshotKeepsOnlyCompactCardAndExactDocumentIdentity(t *testi
 			{LotID: "lot-1", Name: "Extra", URL: "https://example.test/file?document=extra"},
 		},
 		Properties: map[string]string{
-			" Порядок подачи предложений ": " По отдельным лотам ",
-			"Договор": "Шаблон заказчика",
-			"Heavy":   "unrelated long property",
+			separateLotsKey: " По отдельным лотам ",
+			"Договор":       "Шаблон заказчика",
+			"Heavy":         "unrelated long property",
 		},
 	}
 
