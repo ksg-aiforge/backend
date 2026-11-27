@@ -22,6 +22,7 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	pkgcockroach "git.limits.run/ksg/ai_forge/backend/pkg/cockroach"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
+	"git.limits.run/ksg/ai_forge/backend/storage"
 	storecockroach "git.limits.run/ksg/ai_forge/backend/storage/cockroach"
 )
 
@@ -64,6 +65,11 @@ type tenderListSQLMatch struct {
 	Ready   bool
 }
 
+type tenderListSQLSortCase struct {
+	name string
+	sort TenderSort
+}
+
 // TestTenderListSQLAcceptance compares the public manager contract with a golden
 // captured from the pre-SQL list algorithm. It deliberately exercises the real
 // Cockroach storage boundary used by the candidate implementation.
@@ -103,6 +109,83 @@ func TestTenderListSQLAcceptance(t *testing.T) {
 	var expected []tenderListSQLExpected
 	require.NoError(t, json.Unmarshal(expectedRaw, &expected))
 	require.Equal(t, expected, actual)
+}
+
+func TestTenderListSQLCursorWalkMatchesOneShot(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	manager := NewTenderReadManager(
+		storecockroach.New(slog.Default(), db),
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	)
+
+	for _, test := range tenderListSQLSortCases() {
+		t.Run(test.name, func(t *testing.T) {
+			oneShot, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+				Sort: test.sort, Page: 1, PageSize: 10_000,
+			})
+			require.NoError(t, err)
+
+			items := make([]TenderSummary, 0, len(oneShot.Items))
+			seenIDs := make(map[string]struct{}, len(oneShot.Items))
+			seenTokens := make(map[string]struct{})
+			token := ""
+			for len(items) < oneShot.Total {
+				page, pageErr := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+					Sort: test.sort, Page: 1, PageSize: 2, PageToken: token,
+				})
+				require.NoError(t, pageErr)
+				require.Equal(t, oneShot.Total, page.Total)
+				require.NotEmpty(t, page.Items)
+				for _, item := range page.Items {
+					_, duplicate := seenIDs[item.ID]
+					require.False(t, duplicate, "duplicate tender %s", item.ID)
+					seenIDs[item.ID] = struct{}{}
+					items = append(items, item)
+				}
+
+				if len(items) < oneShot.Total {
+					require.NotEmpty(
+						t, page.NextPageToken, "cursor ended after %d of %d rows", len(items), oneShot.Total,
+					)
+					_, repeated := seenTokens[page.NextPageToken]
+					require.False(t, repeated, "cursor repeated before the end")
+					seenTokens[page.NextPageToken] = struct{}{}
+				} else {
+					require.Empty(t, page.NextPageToken, "last page must not advertise another page")
+				}
+				token = page.NextPageToken
+			}
+
+			require.Equal(t, oneShot.Items, items)
+		})
+	}
+}
+
+func TestTenderListSQLRejectsMalformedAndForeignPageTokens(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	manager := NewTenderReadManager(
+		storecockroach.New(slog.Default(), db),
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	)
+
+	_, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{
+		Page: 1, PageSize: 2, PageToken: "not-a-page-token",
+	})
+	require.ErrorIs(t, err, storage.ErrInvalidPageToken)
+
+	first, err := manager.List(t.Context(), tenderListSQLFixedNow(), TenderReadQuery{Page: 1, PageSize: 2})
+	require.NoError(t, err)
+	require.NotEmpty(t, first.NextPageToken)
+	for _, query := range []TenderReadQuery{
+		{Sort: TenderSort{Key: "title", Direction: "asc"}, Page: 1, PageSize: 2},
+		{Sources: []string{"click"}, Page: 1, PageSize: 2},
+	} {
+		query.PageToken = first.NextPageToken
+		_, err = manager.List(t.Context(), tenderListSQLFixedNow(), query)
+		require.ErrorIs(t, err, storage.ErrInvalidPageToken)
+	}
 }
 
 func tenderListSQLDatabase(t *testing.T) *sqlx.DB {
@@ -183,19 +266,28 @@ func tenderListSQLQueries() []struct {
 		{"archive-default", TenderReadQuery{Page: 1, PageSize: 50}},
 		{"archive-included", TenderReadQuery{IncludeArchived: true, Page: 1, PageSize: 50}},
 	}
+	for _, test := range tenderListSQLSortCases()[1:] {
+		queries = append(queries, struct {
+			name  string
+			query TenderReadQuery
+		}{test.name, TenderReadQuery{Sort: test.sort, Page: 1, PageSize: 10_000}})
+	}
+	return queries
+}
+
+func tenderListSQLSortCases() []tenderListSQLSortCase {
+	result := []tenderListSQLSortCase{{name: "default"}}
 	for _, key := range []string{
 		"score", "deadline", "nmc", "offer", "published", "title", "vendor", "customer", "source", "status",
 	} {
 		for _, direction := range []string{"asc", "desc"} {
-			queries = append(queries, struct {
-				name  string
-				query TenderReadQuery
-			}{key + ":" + direction, TenderReadQuery{
-				Sort: TenderSort{Key: key, Direction: direction}, Page: 1, PageSize: 10_000,
-			}})
+			result = append(result, tenderListSQLSortCase{
+				name: key + ":" + direction,
+				sort: TenderSort{Key: key, Direction: direction},
+			})
 		}
 	}
-	return queries
+	return result
 }
 
 func seedTenderListSQLFixtures(t *testing.T, db *sqlx.DB) {
