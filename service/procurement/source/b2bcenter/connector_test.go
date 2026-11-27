@@ -149,6 +149,25 @@ func TestListDeduplicatesAndSkipsBrokenRecords(t *testing.T) {
 	require.Equal(t, "2", page.NextCursor)
 }
 
+func TestListLeavesFutureDeadlineUnconfirmedUntilCard(t *testing.T) {
+	now := time.Now()
+	body := fmt.Sprintf(`{"trades":[{
+		"trade_id":7,"url":"/market/a/tender-7/",
+		"date_published":%q,"date_actual":%q}]}`,
+		now.Add(-24*time.Hour).Format("02.01.2006 15:04"),
+		now.Add(24*time.Hour).Format("02.01.2006 15:04"),
+	)
+	connector := listServer(t, map[string]string{"": body}, nil)
+
+	page, err := connector.List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	require.Len(t, page.Observations, 1)
+	record := page.Observations[0]
+	require.NotNil(t, record.Deadline)
+	require.Equal(t, entities.ProcurementStatusUnknown, record.Status)
+	require.Equal(t, entities.ProcurementStatusAwaitingOpen, record.StatusForImport(now))
+}
+
 func TestListRecognizesMarketResearchAndRublePrice(t *testing.T) {
 	connector := listServer(t, map[string]string{"": `{"trades":[
 		{"trade_id":57979,"description":"Исследование рынка","url":"/market/it/tenders-57979/",

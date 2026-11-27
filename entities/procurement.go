@@ -13,10 +13,11 @@ type ProcurementKey struct {
 type ProcurementStatus string
 
 const (
-	ProcurementStatusUnknown     ProcurementStatus = "unknown"
-	ProcurementStatusOpen        ProcurementStatus = "open"
-	ProcurementStatusClosed      ProcurementStatus = "closed"
-	ProcurementStatusUnconfirmed ProcurementStatus = "unconfirmed"
+	ProcurementStatusUnknown      ProcurementStatus = "unknown"
+	ProcurementStatusAwaitingOpen ProcurementStatus = "awaiting_open"
+	ProcurementStatusOpen         ProcurementStatus = "open"
+	ProcurementStatusClosed       ProcurementStatus = "closed"
+	ProcurementStatusUnconfirmed  ProcurementStatus = "unconfirmed"
 )
 
 type ProcurementParty struct {
@@ -67,6 +68,13 @@ type ProcurementSummary struct {
 	SmallBusinessesOnly *bool             `json:"smallBusinessesOnly,omitempty"`
 	CustomerName        string            `json:"customerName,omitempty"`
 	Deadline            *time.Time        `json:"deadline,omitempty"`
+}
+
+func (s ProcurementSummary) StatusForImport(at time.Time) ProcurementStatus {
+	if s.Status == ProcurementStatusUnknown && s.Deadline != nil && s.Deadline.After(at) {
+		return ProcurementStatusAwaitingOpen
+	}
+	return s.Status
 }
 
 func (s ProcurementSummary) SubmissionClosed(at time.Time) bool {

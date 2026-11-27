@@ -35,17 +35,18 @@ type ProcurementListObservation struct {
 }
 
 type ProcurementClaim struct {
-	Key          ProcurementKey
-	Stage        ProcurementStage
-	Token        string
-	Attempt      int
-	FileKey      string
-	URL          string
-	CardURL      string
-	Summary      ProcurementSummary
-	File         ProcurementFile
-	ETag         string
-	LastModified string
+	Key           ProcurementKey
+	Stage         ProcurementStage
+	Token         string
+	Attempt       int
+	FileKey       string
+	URL           string
+	CardURL       string
+	Summary       ProcurementSummary
+	CurrentStatus ProcurementStatus
+	File          ProcurementFile
+	ETag          string
+	LastModified  string
 }
 
 type ProcurementAttachment struct {

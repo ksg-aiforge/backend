@@ -25,6 +25,8 @@ const (
 	channel     = "b2b-center"
 	cardClass   = "card-item"
 	listTimeout = 90 * time.Second
+	// Large pages exist on the aggregator; the limit applies to successful list responses only.
+	listBodyLimit = 32 << 20
 	// The search returns at most ten cards per request; a larger page is rejected.
 	pageSize = 10
 	// notificationStatusOpen is the "accepting applications" value of the aggregator filter.
@@ -148,9 +150,10 @@ func (c *Connector) search(ctx context.Context, skip int) (source.RawResponse, e
 			return source.RawResponse{}, sessionErr
 		}
 		raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{
-			Method: http.MethodPost,
-			URL:    address,
-			Body:   body,
+			Method:           http.MethodPost,
+			URL:              address,
+			Body:             body,
+			SuccessBodyLimit: listBodyLimit,
 			Headers: http.Header{
 				"Cookie":           {session.cookie},
 				"X-Xsrf-Token":     {session.token},

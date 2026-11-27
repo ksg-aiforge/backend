@@ -18,17 +18,31 @@ func (s *Storage) SaveProcurementCard(
 	ctx context.Context, claim entities.ProcurementClaim, card entities.ProcurementCard,
 ) error {
 
-	version, data, encodeErr := encodeCard(card)
-	if encodeErr != nil {
-		return encodeErr
-	}
-
 	return s.RunInTx(ctx, func(ctx context.Context) error {
 		if err := s.finishWork(ctx, claim); err != nil {
 			return err
 		}
 
-		changed, err := s.saveCardVersion(ctx, claim.Key, card, version, data)
+		snapshot := card
+		if snapshot.Status == entities.ProcurementStatusUnknown ||
+			snapshot.Status == entities.ProcurementStatusUnconfirmed {
+
+			var current entities.ProcurementStatus
+			err := s.connection(ctx).GetContext(ctx, &current,
+				"SELECT status FROM procurement WHERE (source, external_id) = ($1, $2)",
+				claim.Key.Source, claim.Key.ExternalID)
+			if err != nil {
+				return fmt.Errorf("reading current procurement status: %w", err)
+			}
+			if current == entities.ProcurementStatusAwaitingOpen {
+				snapshot.Status = entities.ProcurementStatusAwaitingOpen
+			}
+		}
+		version, data, err := encodeCard(snapshot)
+		if err != nil {
+			return err
+		}
+		changed, err := s.saveCardVersion(ctx, claim.Key, snapshot, version, data)
 		if err != nil {
 			return err
 		}
@@ -38,7 +52,7 @@ func (s *Storage) SaveProcurementCard(
 				return err
 			}
 		}
-		return s.saveProcurementCardFiles(ctx, claim.Key, card, changed)
+		return s.saveProcurementCardFiles(ctx, claim.Key, snapshot, changed)
 	})
 }
 
@@ -49,6 +63,9 @@ func (s *Storage) saveProcurementCardFiles(
 	changed bool,
 ) error {
 
+	if card.Status == entities.ProcurementStatusAwaitingOpen {
+		return nil
+	}
 	if card.AttachmentsComplete {
 		if err := s.updateFiles(ctx, key, card.Files, changed); err != nil {
 			return err
@@ -126,10 +143,11 @@ func (s *Storage) saveCardVersion(
 	db := s.connection(ctx)
 	var previous struct {
 		Hash    *string `db:"card_hash"`
-		Partial bool    `db:"partial"`
+		Status  entities.ProcurementStatus
+		Partial bool `db:"partial"`
 	}
 	err := db.GetContext(ctx, &previous, `
-		SELECT p.card_hash, coalesce((v.card->>'partial')::BOOL, false) AS partial
+		SELECT p.card_hash, p.status, coalesce((v.card->>'partial')::BOOL, false) AS partial
 		FROM procurement p LEFT JOIN procurement_card_version v
 		   ON (v.source,v.external_id,v.hash)=(p.source,p.external_id,p.card_hash)
 		WHERE (p.source,p.external_id)=($1,$2)
@@ -137,6 +155,7 @@ func (s *Storage) saveCardVersion(
 	if err != nil {
 		return false, fmt.Errorf("reading procurement card version: %w", err)
 	}
+	wasWaiting := previous.Status == entities.ProcurementStatusAwaitingOpen
 	if card.Partial && previous.Hash != nil && !previous.Partial {
 		_, err = db.ExecContext(ctx, `
 			UPDATE procurement SET next_refresh=$3, status=CASE WHEN $4::BOOL THEN 'closed' ELSE status END
@@ -175,6 +194,11 @@ func (s *Storage) saveCardVersion(
 		return false, fmt.Errorf("setting current procurement card: %w", err)
 	}
 
+	if !wasWaiting && card.Status == entities.ProcurementStatusAwaitingOpen {
+		if err = s.pauseProcurementWork(ctx, key); err != nil {
+			return false, err
+		}
+	}
 	return previous.Hash == nil || *previous.Hash != hash, nil
 }
 

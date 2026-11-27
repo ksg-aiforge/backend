@@ -2,6 +2,7 @@ package rts
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -244,13 +245,13 @@ func TestOversizedListIdentifiesPage(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, strings.Repeat(" ", (8<<20)+1))
+		_, _ = io.WriteString(w, strings.Repeat(" ", (32<<20)+1))
 	})
 
 	page, err := srv.connector(t).List(t.Context(), source.ListQuery{Cursor: "193"})
 	require.ErrorIs(t, err, source.ErrBodyTooLarge)
 	require.ErrorContains(t, err, "reading RTS list page 193")
-	require.ErrorContains(t, err, "8388608")
+	require.ErrorContains(t, err, "33554432")
 	require.ErrorContains(t, err, "text/html")
 	require.Empty(t, page.NextCursor)
 	require.Empty(t, page.Observations)
@@ -405,4 +406,48 @@ func TestListLogsSkippedCards(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, logs.String(), "skipped=3")
 	require.Contains(t, logs.String(), "cards=10")
+}
+
+func TestListReadsLargePageBetweenNormalResponses(t *testing.T) {
+	page := fixturePage(t)
+	srv := newSearchServer(t, func(w http.ResponseWriter, skip int) {
+		w.Header().Set("Content-Type", "text/html")
+		body := pageAt(page, skip)
+		if skip != 20 {
+			_, _ = w.Write(body)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		compressed := gzip.NewWriter(w)
+		_, _ = compressed.Write(body)
+		_, _ = io.WriteString(compressed, strings.Repeat(" ", (32<<20)-len(body)))
+		_ = compressed.Close()
+	})
+	connector := srv.connector(t)
+
+	result, err := connector.List(t.Context(), source.ListQuery{Cursor: "2"})
+	require.NoError(t, err)
+	require.Equal(t, "3", result.NextCursor)
+	result, err = connector.List(t.Context(), source.ListQuery{Cursor: result.NextCursor})
+	require.NoError(t, err)
+	require.Len(t, result.Raw, 32<<20)
+	require.NotEmpty(t, result.Observations)
+	require.Equal(t, "4", result.NextCursor)
+	result, err = connector.List(t.Context(), source.ListQuery{Cursor: result.NextCursor})
+	require.NoError(t, err)
+	require.Less(t, len(result.Raw), 1<<20)
+}
+
+func TestListKeepsDefaultLimitForHTTPError(t *testing.T) {
+	srv := newSearchServer(t, func(w http.ResponseWriter, _ int) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, strings.Repeat(" ", (8<<20)+1))
+	})
+
+	result, err := srv.connector(t).List(t.Context(), source.ListQuery{Cursor: "199"})
+	var upstream *source.HTTPError
+	require.ErrorAs(t, err, &upstream)
+	require.Equal(t, http.StatusServiceUnavailable, upstream.Status)
+	require.Len(t, result.Raw, 8<<20)
+	require.Empty(t, result.NextCursor)
 }
