@@ -1,0 +1,84 @@
+package cockroach
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/storage"
+)
+
+func TestTenderListOrderUsesAllowlistedExpressionsAndNoOrdinals(t *testing.T) {
+	t.Parallel()
+
+	for _, key := range []string{
+		"", "score", "deadline", "nmc", "offer", "published", "title", "vendor", "customer", "source", "status",
+	} {
+		for _, direction := range []string{"asc", "desc"} {
+			request := entities.TenderListPageRequest{Sort: entities.TenderListSort{Key: key, Direction: direction}}
+			order := tenderListOrderSQL(tenderListOrder(request, nil))
+			require.NotContains(t, order, "ORDER BY 0")
+			require.NotContains(t, order, " 2 ASC")
+			require.NotContains(t, order, ";")
+		}
+	}
+
+	request := entities.TenderListPageRequest{
+		Sort: entities.TenderListSort{Key: "title", Direction: "desc; DROP TABLE procurement"},
+	}
+	require.NotContains(t, tenderListOrderSQL(tenderListOrder(request, nil)), "DROP")
+}
+
+func TestTenderListCursorBindsFilterAndContainsOnlyActiveSortKeys(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.November, 28, 12, 0, 0, 0, time.UTC)
+	request := entities.TenderListPageRequest{
+		Text: "literal%_", Sources: []string{"tektorg"}, Page: 1, PageSize: 50, Now: now,
+		Sort: entities.TenderListSort{Key: "title", Direction: "asc"},
+	}
+	fingerprint, err := tenderListFilterFingerprint(request)
+	require.NoError(t, err)
+	row := tenderListPageRow{
+		Source: "tektorg", ExternalID: "42", Lot: "lot", DeadlineNano: now.Add(time.Hour).UnixNano(),
+		PublishedNano: now.UnixNano(), TitleSort: []byte{1, 2, 3}, CustomerSort: []byte{4, 5, 6},
+		SourceSort: []byte{7, 8, 9}, PaymentRisk: 3, VendorRisk: 1, Number: "N", LotNumber: "L",
+	}
+	token, err := encodeTenderListCursor(row, request, fingerprint)
+	require.NoError(t, err)
+	require.Less(t, len(token), 800)
+
+	cursor, err := decodeTenderListCursor(token, request, fingerprint)
+	require.NoError(t, err)
+	require.Equal(t, row.TitleSort, cursor.TitleSort)
+	require.Empty(t, cursor.CustomerSort)
+	require.Empty(t, cursor.SourceSort)
+
+	changed := request
+	changed.Text = "other"
+	changedFingerprint, err := tenderListFilterFingerprint(changed)
+	require.NoError(t, err)
+	_, err = decodeTenderListCursor(token, changed, changedFingerprint)
+	require.ErrorIs(t, err, storage.ErrInvalidPageToken)
+}
+
+func TestTenderListFilterTreatsSearchWildcardsLiterally(t *testing.T) {
+	t.Parallel()
+
+	query, args := tenderListFiltersSQL(entities.TenderListPageRequest{Text: "  100%_Ready  "})
+	require.Contains(t, query, "strpos(search_text,?)>0")
+	require.NotContains(t, strings.ToLower(query), " like ")
+	require.Equal(t, "100%_ready", args[0])
+}
+
+func TestDecodeTenderListCursorRejectsMalformedToken(t *testing.T) {
+	t.Parallel()
+
+	request := entities.TenderListPageRequest{}
+	_, err := decodeTenderListCursor("not-base64!", request, "fingerprint")
+	require.True(t, errors.Is(err, storage.ErrInvalidPageToken))
+}

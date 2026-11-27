@@ -184,7 +184,13 @@ func (s *Storage) saveSummary(
 		return fmt.Errorf("counting changed procurements: %w", err)
 	}
 	if rows == 1 {
+		if err = s.saveTenderListSummaryUnit(ctx, summary); err != nil {
+			return err
+		}
 		return s.enqueueWork(ctx, dbKey, entities.ProcurementStageCard, "", true)
+	}
+	if err = s.saveTenderListSummaryUnit(ctx, summary); err != nil {
+		return err
 	}
 	_, err = db.ExecContext(ctx, "UPDATE procurement SET last_seen = now() WHERE source = $1 AND external_id = $2",
 		dbKey.Source, dbKey.ExternalID)

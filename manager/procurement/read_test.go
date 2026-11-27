@@ -59,6 +59,62 @@ func (s *tenderReadStore) ReadTenderListProcedures(
 	return s.procedures, nil
 }
 
+func (s *tenderReadStore) ReadTenderListPage(
+	_ context.Context,
+	request entities.TenderListPageRequest,
+) (entities.TenderListPage, error) {
+
+	query := TenderReadQuery{
+		Text: request.Text, Sources: request.Sources, Statuses: request.Statuses, Scores: request.Scores,
+		Vendors: request.Vendors, NMCMin: request.NMCMin, NMCMax: request.NMCMax,
+		IncludeArchived: request.IncludeArchived,
+		Sort:            TenderSort{Key: request.Sort.Key, Direction: request.Sort.Direction},
+		Page:            request.Page, PageSize: request.PageSize,
+	}
+	candidates := make([]tenderListCandidate, 0, len(s.procedures))
+	for i := range s.procedures {
+		candidates = appendTenderListCandidates(
+			candidates, &s.procedures[i], request.QualificationVersion, request.Now, query,
+			request.DeadlineFrom, request.DeadlineTo,
+		)
+	}
+	tenderListSort(candidates, query.Sort, request.Now)
+	result := entities.TenderListPage{Total: len(candidates)}
+	start := (request.Page - 1) * request.PageSize
+	if start >= len(candidates) {
+		return result, nil
+	}
+	for _, candidate := range candidates[start:min(start+request.PageSize, len(candidates))] {
+		result.Keys = append(result.Keys, entities.TenderListPageKey{
+			ProcurementKey: candidate.procedure.Key, Lot: candidate.admission.LotID,
+		})
+		if candidate.procedure.LastSeen.After(result.UpdatedAt) {
+			result.UpdatedAt = candidate.procedure.LastSeen
+		}
+	}
+	return result, nil
+}
+
+func (s *tenderReadStore) ReadTenderListPageProcedures(
+	_ context.Context,
+	_ entities.ProcurementFixtureSettings,
+	_ time.Time,
+	keys []entities.ProcurementKey,
+) ([]entities.ProcurementReadProcedure, error) {
+
+	requested := make(map[entities.ProcurementKey]struct{}, len(keys))
+	for _, key := range keys {
+		requested[key] = struct{}{}
+	}
+	result := make([]entities.ProcurementReadProcedure, 0, len(keys))
+	for _, procedure := range s.procedures {
+		if _, ok := requested[procedure.Key]; ok {
+			result = append(result, procedure)
+		}
+	}
+	return result, nil
+}
+
 func (s *tenderReadStore) ReadTenderSourceStates(context.Context) ([]entities.ProcurementSourceReadState, error) {
 	return s.sources, nil
 }

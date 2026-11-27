@@ -293,10 +293,10 @@ func (s *Storage) ListTenderStateKeys(
 func (s *Storage) RebuildTenderState(
 	ctx context.Context,
 	key entities.ProcurementKey,
-	pipeline string,
+	settings entities.ProcurementFixtureSettings,
 ) error {
 
-	if pipeline == "" {
+	if settings.QualificationVersion == "" {
 		return errors.New("qualification pipeline version is required")
 	}
 	return s.RunInTx(ctx, func(ctx context.Context) error {
@@ -311,7 +311,7 @@ func (s *Storage) RebuildTenderState(
 		if err != nil {
 			return fmt.Errorf("locking tender state: %w", err)
 		}
-		input, err := s.qualificationInput(ctx, key, pipeline)
+		input, err := s.qualificationInput(ctx, key, settings.QualificationVersion)
 		if err != nil {
 			return err
 		}
@@ -319,12 +319,17 @@ func (s *Storage) RebuildTenderState(
 			if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card, input.Documents); err != nil {
 				return err
 			}
+		} else if err = s.saveTenderListSummaryUnit(ctx, input.Card.ProcurementSummary); err != nil {
+			return err
 		}
 		current, err := s.qualificationResultCurrent(ctx, input)
 		if err != nil {
 			return err
 		}
-		return s.setTenderAnalysisPending(ctx, input.Key, !current)
+		if err = s.setTenderAnalysisPending(ctx, input.Key, !current); err != nil {
+			return err
+		}
+		return s.rebuildTenderListMatchingState(ctx, input.Key, settings)
 	})
 }
 

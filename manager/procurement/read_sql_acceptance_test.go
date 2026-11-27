@@ -108,7 +108,10 @@ func TestTenderListSQLAcceptance(t *testing.T) {
 	require.NoError(t, err, "generate the baseline with UPDATE_TENDER_LIST_SQL_GOLDEN=1")
 	var expected []tenderListSQLExpected
 	require.NoError(t, json.Unmarshal(expectedRaw, &expected))
-	require.Equal(t, expected, actual)
+	require.Len(t, actual, len(expected))
+	for i := range expected {
+		require.Equal(t, expected[i], actual[i], expected[i].Name)
+	}
 }
 
 func TestTenderListSQLCursorWalkMatchesOneShot(t *testing.T) {
@@ -442,6 +445,18 @@ func seedTenderListSQLFixture(t *testing.T, db *sqlx.DB, fixture tenderListSQLFi
 		},
 		Currency: fixture.Currency, Lots: fixture.Lots,
 	}
+	card.Properties = map[string]string{}
+	if fixture.SeparateLots {
+		card.Properties["Порядок подачи предложений"] = "По отдельным лотам"
+	}
+	switch fixture.ContractFormat {
+	case "by_invoice":
+		card.Properties["Оплата"] = "по счёту"
+	case "supplier_template":
+		card.Properties["Договор"] = "наш шаблон поставщика"
+	case "customer_template":
+		card.Properties["Заказчик"] = "договор по шаблону покупателя"
+	}
 	read := map[string]any{
 		"card": card, "contractFormat": fixture.ContractFormat,
 		"separateLots": fixture.SeparateLots, "techSpecLots": fixture.TechSpecLots,
@@ -456,6 +471,11 @@ func seedTenderListSQLFixture(t *testing.T, db *sqlx.DB, fixture tenderListSQLFi
 	`, fixture.Source, fixture.ExternalID, fixture.ExternalID, summary,
 		fixture.Published.Add(time.Minute), fixture.Status, snapshot, fixture.Pending)
 	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO procurement_card_version(source,external_id,hash,card)
+		VALUES($1,$2,'card-v1',$3::JSONB)
+	`, fixture.Source, fixture.ExternalID, mustJSON(t, card))
+	require.NoError(t, err)
 
 	if !fixture.Pending {
 		_, err = db.ExecContext(t.Context(), `
@@ -467,6 +487,37 @@ func seedTenderListSQLFixture(t *testing.T, db *sqlx.DB, fixture tenderListSQLFi
 	}
 	for lot, match := range fixture.Matches {
 		seedTenderListSQLMatch(t, db, fixture, lot, match)
+	}
+	store := storecockroach.New(slog.Default(), db)
+	require.NoError(t, store.RebuildTenderState(
+		t.Context(), entities.ProcurementKey{Source: fixture.Source, ExternalID: fixture.ExternalID},
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+	))
+	_, err = db.ExecContext(t.Context(), `
+		UPDATE procurement SET analysis_pending=$3,
+			qualification_summary=qualification_summary || jsonb_build_object(
+				'read',(qualification_summary->'read') || jsonb_build_object('techSpecLots',$4::JSONB)
+			)
+		WHERE (source,external_id)=($1,$2)
+	`, fixture.Source, fixture.ExternalID, fixture.Pending, mustJSON(t, fixture.TechSpecLots))
+	require.NoError(t, err)
+	if len(fixture.TechSpecLots) > 0 {
+		_, err = db.ExecContext(t.Context(), `
+			UPDATE procurement_list_unit SET has_tech_spec=true
+			WHERE (source,external_id)=($1,$2) AND lot=ANY($3::STRING[])
+		`, fixture.Source, fixture.ExternalID, fixture.TechSpecLots)
+		require.NoError(t, err)
+	}
+	for lot, match := range fixture.Matches {
+		facts := matching.CommercialFacts([]matching.Fact{{Target: "lot", Field: "payment", Value: match.Payment}})
+		_, err = db.ExecContext(t.Context(), `
+			UPDATE procurement_list_unit SET match_input_version='input-v1',
+				payment_kind=$4,payment_days=$5,required_delivery_days=$6,
+				offer_validity_days=$7,payment_terms=$8
+			WHERE (source,external_id,lot)=($1,$2,$3)
+		`, fixture.Source, fixture.ExternalID, lot, facts.PaymentKind, facts.PaymentDays,
+			facts.RequiredDeliveryDays, facts.OfferValidityDays, facts.PaymentTerms)
+		require.NoError(t, err)
 	}
 }
 

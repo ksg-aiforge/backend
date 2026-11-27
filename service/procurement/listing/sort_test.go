@@ -1,0 +1,19 @@
+package listing
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestTextSortKeyRussianLooseNumericAndScriptOrder(t *testing.T) {
+	t.Parallel()
+
+	ordered := []string{"2", "10", "Ёж", "Яндекс", "Astra", "Pro2", "Pro10", "_"}
+	for i := 1; i < len(ordered); i++ {
+		require.Less(t, bytes.Compare(TextSortKey(ordered[i-1]), TextSortKey(ordered[i])), 0,
+			"%q must sort before %q", ordered[i-1], ordered[i])
+	}
+	require.Zero(t, bytes.Compare(TextSortKey("Ёж"), TextSortKey("еж")))
+}
