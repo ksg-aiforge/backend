@@ -36,9 +36,15 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 		`); err != nil {
 			return fmt.Errorf("reading qualification cursor: %w", err)
 		}
-		var keys []qualificationKey
+		var keys []struct {
+			qualificationKey
+
+			TechSpecReady bool `db:"tech_spec_ready"`
+		}
 		if err := db.SelectContext(ctx, &keys, `
-			SELECT source, external_id FROM procurement
+			SELECT source, external_id,
+				coalesce(qualification_summary->'read' ? 'techSpecLots', false) AS tech_spec_ready
+			FROM procurement
 			WHERE (source, external_id) > ($1, $2)
 			ORDER BY source, external_id LIMIT $3
 		`, cursor.Source, cursor.ExternalID, limit); err != nil {
@@ -48,6 +54,11 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 			input, err := s.qualificationInput(ctx, key.domain(), version)
 			if err != nil {
 				return err
+			}
+			if !key.TechSpecReady && input.CardVersion != "" {
+				if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card, input.Documents); err != nil {
+					return err
+				}
 			}
 			current, err := s.qualificationResultCurrent(ctx, input)
 			if err != nil {
@@ -74,7 +85,7 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 		}
 		cursor = qualificationKey{}
 		if len(keys) == limit {
-			cursor = keys[len(keys)-1]
+			cursor = keys[len(keys)-1].qualificationKey
 		}
 		if _, err := db.ExecContext(ctx, `
 			UPDATE procurement_qualification_cursor SET source = $1, external_id = $2 WHERE singleton
@@ -154,15 +165,24 @@ func (s *Storage) reconcileTenderAnalysis(ctx context.Context, key entities.Proc
 		SELECT pipeline_version FROM procurement_qualification
 		WHERE (source, external_id) = ($1, $2)
 	`, key.Source, key.ExternalID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
+	hasResult := !errors.Is(err, sql.ErrNoRows)
 	if err != nil {
-		return fmt.Errorf("reading tender analysis pipeline: %w", err)
+		if hasResult {
+			return fmt.Errorf("reading tender analysis pipeline: %w", err)
+		}
+		pipeline = ""
 	}
 	input, err := s.qualificationInput(ctx, key, pipeline)
 	if err != nil {
 		return err
+	}
+	if input.CardVersion != "" {
+		if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card, input.Documents); err != nil {
+			return err
+		}
+	}
+	if !hasResult {
+		return nil
 	}
 	current, err := s.qualificationResultCurrent(ctx, input)
 	if err != nil {
@@ -215,7 +235,7 @@ func (s *Storage) ReconcileLegacyTenderAnalysis(
 				return err
 			}
 			if input.CardVersion != "" {
-				if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card); err != nil {
+				if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card, input.Documents); err != nil {
 					return err
 				}
 			}
@@ -296,7 +316,7 @@ func (s *Storage) RebuildTenderState(
 			return err
 		}
 		if input.CardVersion != "" {
-			if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card); err != nil {
+			if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card, input.Documents); err != nil {
 				return err
 			}
 		}
@@ -597,7 +617,7 @@ func (s *Storage) qualificationDocuments(
 		id := procurementFileID(file)
 		doc, present := byID[id]
 		if !present {
-			doc = entities.QualificationDocument{File: file, State: "missing"}
+			doc = entities.QualificationDocument{File: file, State: qualificationDocumentMissing}
 		}
 		delete(byID, id)
 		docs = append(docs, doc)

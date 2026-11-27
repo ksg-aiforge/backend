@@ -138,7 +138,7 @@ func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testi
 	for _, procedure := range legacy {
 		if procedure.Key == selected["saved"].Key {
 			require.True(t, procedure.QualificationPending)
-			require.Equal(t, selected["saved"].Admissions, procedure.Admissions, "pending keeps stable lot IDs")
+			require.Empty(t, procedure.Admissions, "pending units come from the compact current card")
 		}
 	}
 	_, err = store.db.ExecContext(ctx, `
@@ -240,6 +240,11 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	require.NoError(t, err)
 	require.True(t, found)
 	require.False(t, current.QualificationPending)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET qualification_summary = qualification_summary #- ARRAY['read','techSpecLots']
+		WHERE (source,external_id)=($1,$2)
+	`, source, externalID)
+	require.NoError(t, err)
 	compact, err := store.ReadTenderListProcedures(ctx, settings, now)
 	require.NoError(t, err)
 	for _, procedure := range compact {
@@ -437,6 +442,132 @@ func TestReadTenderProcedureRepairsAttachmentMetadataAcrossRetries(t *testing.T)
 	require.True(t, found)
 	require.False(t, projection.QualificationPending)
 	require.Equal(t, "Confirmed.pdf", projection.Card.Files[0].Name)
+}
+
+func TestTenderListSnapshotTracksPartialExtraTechSpec(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	source := "read-api-partial-tech-" + rand.Text()
+	externalID := "partial-tech"
+	key := entities.ProcurementKey{Source: source, ExternalID: externalID}
+	deadline := time.Now().Add(time.Hour)
+	t.Cleanup(func() { cleanupTenderReadData(t, store, source) })
+	insertTenderReadProcedure(t, store, source, externalID, deadline, "qualification-v1", false)
+
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key: key, Number: externalID, Title: "Partial documents", Status: entities.ProcurementStatusOpen,
+		Deadline: &deadline,
+	}, Partial: true}
+	version, payload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = store.saveCardVersion(ctx, key, card, version, payload)
+	require.NoError(t, err)
+	extra := entities.ProcurementFile{Name: "ТЗ extra.pdf", URL: "https://example.test/extra.pdf"}
+	fileKey := fingerprint([]byte(procurementFileID(extra)))
+	require.NoError(t, store.saveFile(ctx, key, fileKey, extra, false))
+	require.NoError(t, store.reconcileTenderAnalysis(ctx, key))
+
+	var lots []string
+	var raw []byte
+	require.NoError(t, store.db.GetContext(ctx, &raw, `
+		SELECT qualification_summary->'read'->'techSpecLots' FROM procurement
+		WHERE (source,external_id)=($1,$2)
+	`, source, externalID))
+	require.NoError(t, json.Unmarshal(raw, &lots))
+	require.Equal(t, []string{""}, lots)
+
+	extra.Name = "General terms.pdf"
+	require.NoError(t, store.saveFile(ctx, key, fileKey, extra, false))
+	require.NoError(t, store.reconcileTenderAnalysis(ctx, key))
+	require.NoError(t, store.db.GetContext(ctx, &raw, `
+		SELECT qualification_summary->'read'->'techSpecLots' FROM procurement
+		WHERE (source,external_id)=($1,$2)
+	`, source, externalID))
+	require.NoError(t, json.Unmarshal(raw, &lots))
+	require.Empty(t, lots)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET qualification_summary = qualification_summary #- ARRAY['read','techSpecLots']
+		WHERE (source,external_id)=($1,$2)
+	`, source, externalID)
+	require.NoError(t, err)
+	processed, remaining, err := store.ReconcileLegacyTenderAnalysis(ctx, "qualification-v1", 1)
+	require.NoError(t, err)
+	require.Zero(t, processed, "optional list facts must not block API startup")
+	require.False(t, remaining)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_qualification_cursor SET source=$1,external_id='' WHERE singleton
+	`, source)
+	require.NoError(t, err)
+	require.NoError(t, store.ScheduleQualification(ctx, "qualification-v1", 1))
+	var ready bool
+	require.NoError(t, store.db.GetContext(ctx, &ready, `
+		SELECT qualification_summary->'read' ? 'techSpecLots' FROM procurement
+		WHERE (source,external_id)=($1,$2)
+	`, source, externalID))
+	require.True(t, ready, "the regular qualification cursor fills optional list facts")
+}
+
+func TestTenderListProjectionKeepsHiddenRowsAsLastSeenStubs(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	source := "read-api-hidden-" + rand.Text()
+	deadline := time.Now().Add(time.Hour)
+	qualificationVersion := "qualification-v1"
+	t.Cleanup(func() { cleanupTenderReadData(t, store, source) })
+
+	for _, id := range []string{"excluded", "mixed", "evaluation-pending"} {
+		insertTenderReadProcedure(t, store, source, id, deadline, qualificationVersion, true)
+	}
+	_, err := store.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET admission=$3::JSONB
+		WHERE (source,external_id)=($1,$2)
+	`, source, "excluded", `[{"state":"excluded","evaluationState":"current"}]`)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET admission=$3::JSONB
+		WHERE (source,external_id)=($1,$2)
+	`, source, "mixed", `[{"state":"excluded"},{"state":"admitted"}]`)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET admission=$3::JSONB
+		WHERE (source,external_id)=($1,$2)
+	`, source, "evaluation-pending", `[{"state":"excluded","evaluationState":"pending"}]`)
+	require.NoError(t, err)
+	lastSeen := time.Now().Add(time.Minute).UTC().Truncate(time.Microsecond)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET last_seen=$3 WHERE (source,external_id)=($1,$2)
+	`, source, "excluded", lastSeen)
+	require.NoError(t, err)
+	noDeadline := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key:    entities.ProcurementKey{Source: source, ExternalID: "no-deadline"},
+		Number: "no-deadline", Status: entities.ProcurementStatusOpen,
+	}}
+	noDeadlinePayload, err := json.Marshal(noDeadline)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement(source,external_id,number,summary,status,last_seen,analysis_pending)
+		VALUES ($1,$2,$2,$3::JSONB,'open',now(),true)
+	`, source, "no-deadline", string(noDeadlinePayload))
+	require.NoError(t, err)
+
+	procedures, err := store.ReadTenderListProcedures(
+		ctx, entities.ProcurementFixtureSettings{QualificationVersion: qualificationVersion}, time.Now(),
+	)
+	require.NoError(t, err)
+	selected := make(map[string]entities.ProcurementReadProcedure)
+	for _, procedure := range procedures {
+		if procedure.Key.Source == source {
+			selected[procedure.Key.ExternalID] = procedure
+		}
+	}
+	require.Len(t, selected, 4)
+	require.Empty(t, selected["excluded"].Card)
+	require.True(t, lastSeen.Equal(selected["excluded"].LastSeen))
+	require.Empty(t, selected["no-deadline"].Card)
+	require.Equal(t, entities.ProcurementStatusOpen, selected["mixed"].Card.Status)
+	require.Len(t, selected["mixed"].Admissions, 2)
+	require.Equal(t, entities.ProcurementStatusOpen, selected["evaluation-pending"].Card.Status)
+	require.Len(t, selected["evaluation-pending"].Admissions, 1)
 }
 
 func nowProductID() int64 {

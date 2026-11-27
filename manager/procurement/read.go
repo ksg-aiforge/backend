@@ -7,14 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
 	"golang.org/x/text/collate"
-	"golang.org/x/text/language"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
@@ -252,7 +249,6 @@ func NewTenderReadManager(
 	return &TenderReadManager{store: store, settings: settings}
 }
 
-//nolint:gocognit // The list pipeline deliberately keeps snapshot, filter, sort, and page sequencing together.
 func (m *TenderReadManager) List(
 	ctx context.Context,
 	now time.Time,
@@ -282,25 +278,43 @@ func (m *TenderReadManager) List(
 		return TenderReadResult{}, err
 	}
 
-	items := make([]TenderSummary, 0, len(procedures))
+	candidates := make([]tenderListCandidate, 0, len(procedures))
 	updatedAt := time.Time{}
-	for _, procedure := range procedures {
+	for i := range procedures {
+		procedure := &procedures[i]
 		if procedure.LastSeen.After(updatedAt) {
 			updatedAt = procedure.LastSeen
 		}
-		for _, item := range tenderSummaries(procedure, m.settings.QualificationVersion, now) {
-			if tenderMatches(item, query, from, to) {
-				items = append(items, item)
-			}
-		}
+		candidates = appendTenderListCandidates(
+			candidates,
+			procedure,
+			m.settings.QualificationVersion,
+			now,
+			query,
+			from,
+			to,
+		)
 	}
-	tenderSort(items, query.Sort, now)
-	total := len(items)
+	tenderListSort(candidates, query.Sort, now)
+	total := len(candidates)
 	start := (query.Page - 1) * query.PageSize
+	var page []tenderListCandidate
 	if start >= total {
-		items = []TenderSummary{}
+		page = []tenderListCandidate{}
 	} else {
-		items = items[start:min(start+query.PageSize, total)]
+		page = candidates[start:min(start+query.PageSize, total)]
+	}
+	items := make([]TenderSummary, 0, len(page))
+	for _, candidate := range page {
+		item, ok := makeTenderSummary(
+			*candidate.procedure,
+			m.settings.QualificationVersion,
+			candidate.admission,
+			now,
+		)
+		if ok {
+			items = append(items, item)
+		}
 	}
 	sources := make([]TenderSourceStatus, 0, len(states))
 	for _, state := range states {
@@ -498,23 +512,13 @@ func makeTenderSummary(
 	}
 	viewAdmission := tenderAdmission(effectiveAdmission)
 	nmc := fixtureNMC(card, effectiveAdmission)
-	facts := procedure.Facts[admission.LotID]
-	if facts.PaymentKind == "" {
-		facts.PaymentKind = "unknown"
-	}
-	if facts.ContractFormat == "" || facts.ContractFormat == "unknown" {
-		facts.ContractFormat = tenderContractFormat(card)
-	}
+	facts := tenderReadFacts(card, procedure.Facts[admission.LotID])
 	deadlineTZVerified := tenderDeadlineTZVerified(procedure.Key.Source)
-	conditions := tenderScoreConditions(facts, deadlineTZVerified, *card.Deadline, now)
+	verdicts := tenderScoreVerdictsFor(facts, deadlineTZVerified, *card.Deadline, now)
+	conditions := tenderScoreConditions(facts, verdicts)
 	var score *int
 	if !pending && admission.State == entities.QualificationAdmitted {
-		value := 0
-		for _, condition := range conditions {
-			if condition.Verdict == "yes" {
-				value++
-			}
-		}
+		value := verdicts.score()
 		score = &value
 	}
 	recommendation := "check"
@@ -664,18 +668,9 @@ func admissionConditionBool(admission entities.QualificationAdmission, code stri
 
 func tenderScoreConditions(
 	facts entities.ProcurementReadFacts,
-	deadlineTZVerified bool,
-	deadline time.Time,
-	now time.Time,
+	verdicts tenderScoreVerdicts,
 ) []TenderScoreCondition {
 
-	paymentVerdict := "unknown"
-	switch facts.PaymentKind {
-	case "prepay":
-		paymentVerdict = "yes"
-	case "postpay":
-		paymentVerdict = "no"
-	}
 	paymentNote := "Условия оплаты не определены"
 	switch facts.PaymentKind {
 	case "prepay":
@@ -688,36 +683,32 @@ func tenderScoreConditions(
 	if facts.PaymentDays != nil && (facts.PaymentKind == "prepay" || facts.PaymentKind == "postpay") {
 		paymentNote += fmt.Sprintf(", срок %d дн.", *facts.PaymentDays)
 	}
-	contractVerdict := "unknown"
 	contractNote := "Формат договора не определён"
 	switch facts.ContractFormat {
 	case "by_invoice":
-		contractVerdict, contractNote = "yes", "Можно работать по счёту"
+		contractNote = "Можно работать по счёту"
 	case "supplier_template":
-		contractVerdict, contractNote = "no", "Договор по нашему шаблону"
+		contractNote = "Договор по нашему шаблону"
 	case "customer_template":
-		contractVerdict, contractNote = "no", "Договор по шаблону заказчика"
+		contractNote = "Договор по шаблону заказчика"
 	}
-	specVerdict, specNote := "unknown", "Документы не проверены"
+	specNote := "Документы не проверены"
 	if facts.HasTechSpec != nil {
 		if *facts.HasTechSpec {
-			specVerdict, specNote = "no", "К закупке приложено ТЗ"
+			specNote = "К закупке приложено ТЗ"
 		} else {
-			specVerdict, specNote = "yes", "Вложенного ТЗ нет"
+			specNote = "Вложенного ТЗ нет"
 		}
 	}
-	submitVerdict, submitNote := tenderSubmitScore(deadlineTZVerified, deadline, now)
-	deliveryVerdict, deliveryNote := "unknown", "Срок поставки не подтверждён"
+	deliveryNote := "Срок поставки не подтверждён"
 	if facts.RequiredDeliveryDays != nil && facts.DeliveryDaysConfirmed != nil {
 		if *facts.DeliveryDaysConfirmed <= *facts.RequiredDeliveryDays {
-			deliveryVerdict = "yes"
 			deliveryNote = fmt.Sprintf(
 				"Поставим за %d дн., требуется до %d",
 				*facts.DeliveryDaysConfirmed,
 				*facts.RequiredDeliveryDays,
 			)
 		} else {
-			deliveryVerdict = "no"
 			deliveryNote = fmt.Sprintf(
 				"Поставка за %d дн. не укладывается в %d",
 				*facts.DeliveryDaysConfirmed,
@@ -726,12 +717,88 @@ func tenderScoreConditions(
 		}
 	}
 	return []TenderScoreCondition{
-		{Code: "prepayment", Verdict: paymentVerdict, Note: paymentNote},
-		{Code: "by_invoice", Verdict: contractVerdict, Note: contractNote},
-		{Code: "no_attached_spec", Verdict: specVerdict, Note: specNote},
-		{Code: "time_to_submit", Verdict: submitVerdict, Note: submitNote},
-		{Code: "time_to_deliver", Verdict: deliveryVerdict, Note: deliveryNote},
+		{Code: "prepayment", Verdict: verdicts.prepayment, Note: paymentNote},
+		{Code: "by_invoice", Verdict: verdicts.byInvoice, Note: contractNote},
+		{Code: "no_attached_spec", Verdict: verdicts.noSpec, Note: specNote},
+		{Code: "time_to_submit", Verdict: verdicts.submit, Note: verdicts.submitNote},
+		{Code: "time_to_deliver", Verdict: verdicts.delivery, Note: deliveryNote},
 	}
+}
+
+type tenderScoreVerdicts struct {
+	prepayment string
+	byInvoice  string
+	noSpec     string
+	submit     string
+	submitNote string
+	delivery   string
+}
+
+func tenderScoreVerdictsFor(
+	facts entities.ProcurementReadFacts,
+	deadlineTZVerified bool,
+	deadline time.Time,
+	now time.Time,
+) tenderScoreVerdicts {
+
+	result := tenderScoreVerdicts{
+		prepayment: "unknown",
+		byInvoice:  "unknown",
+		noSpec:     "unknown",
+		delivery:   "unknown",
+	}
+	switch facts.PaymentKind {
+	case "prepay":
+		result.prepayment = "yes"
+	case "postpay":
+		result.prepayment = "no"
+	}
+	switch facts.ContractFormat {
+	case "by_invoice":
+		result.byInvoice = "yes"
+	case "supplier_template", "customer_template":
+		result.byInvoice = "no"
+	}
+	if facts.HasTechSpec != nil {
+		if *facts.HasTechSpec {
+			result.noSpec = "no"
+		} else {
+			result.noSpec = "yes"
+		}
+	}
+	result.submit, result.submitNote = tenderSubmitScore(deadlineTZVerified, deadline, now)
+	if facts.RequiredDeliveryDays != nil && facts.DeliveryDaysConfirmed != nil {
+		if *facts.DeliveryDaysConfirmed <= *facts.RequiredDeliveryDays {
+			result.delivery = "yes"
+		} else {
+			result.delivery = "no"
+		}
+	}
+	return result
+}
+
+func (v tenderScoreVerdicts) score() int {
+	result := 0
+	for _, verdict := range [...]string{v.prepayment, v.byInvoice, v.noSpec, v.submit, v.delivery} {
+		if verdict == "yes" {
+			result++
+		}
+	}
+	return result
+}
+
+func tenderReadFacts(
+	card entities.ProcurementCard,
+	facts entities.ProcurementReadFacts,
+) entities.ProcurementReadFacts {
+
+	if facts.PaymentKind == "" {
+		facts.PaymentKind = "unknown"
+	}
+	if facts.ContractFormat == "" || facts.ContractFormat == "unknown" {
+		facts.ContractFormat = tenderContractFormat(card)
+	}
+	return facts
 }
 
 func tenderSubmitScore(verified bool, deadline, now time.Time) (string, string) {
@@ -924,60 +991,6 @@ func tenderMoscowClock(value time.Time) string {
 	return value.In(time.FixedZone("MSK", 3*60*60)).Format("15:04")
 }
 
-//nolint:gocognit // The predicate mirrors the frontend's flat filter contract field by field.
-func tenderMatches(
-	item TenderSummary,
-	query TenderReadQuery,
-	deadlineFrom *time.Time,
-	deadlineTo *time.Time,
-) bool {
-
-	needle := strings.ToLower(strings.TrimSpace(query.Text))
-	if needle != "" {
-		haystack := []string{item.Title, item.Customer.Name}
-		for _, listing := range item.Listings {
-			haystack = append(haystack, listing.Number)
-		}
-		if !strings.Contains(strings.ToLower(strings.Join(haystack, " ")), needle) {
-			return false
-		}
-	}
-	if len(query.Sources) > 0 && !containsListingSource(item.Listings, query.Sources) {
-		return false
-	}
-	if len(query.Statuses) > 0 && !containsString(query.Statuses, item.Status) {
-		return false
-	}
-	if item.Archived && !query.IncludeArchived {
-		return false
-	}
-	if deadlineFrom != nil && item.DeadlineAt.Before(*deadlineFrom) {
-		return false
-	}
-	if deadlineTo != nil && item.DeadlineAt.After(*deadlineTo) {
-		return false
-	}
-	if query.NMCMin != nil && (item.NMC.AmountRub == nil || *item.NMC.AmountRub < *query.NMCMin) {
-		return false
-	}
-	if query.NMCMax != nil && (item.NMC.AmountRub == nil || *item.NMC.AmountRub > *query.NMCMax) {
-		return false
-	}
-	if len(query.Vendors) > 0 && !intersects(item.Vendors, query.Vendors) {
-		return false
-	}
-	if len(query.Scores) > 0 {
-		value := "none"
-		if item.Score != nil {
-			value = strconv.Itoa(*item.Score)
-		}
-		if !containsString(query.Scores, value) {
-			return false
-		}
-	}
-	return true
-}
-
 func tenderDateBounds(from, to *string) (*time.Time, *time.Time, error) {
 	location := time.FixedZone("MSK", 3*60*60)
 	parse := func(value *string, end bool) (*time.Time, error) {
@@ -1009,128 +1022,6 @@ func tenderDateBounds(from, to *string) (*time.Time, *time.Time, error) {
 	}
 	toTime, err := parse(to, true)
 	return fromTime, toTime, err
-}
-
-func tenderSort(items []TenderSummary, requested TenderSort, now time.Time) {
-	collator := collate.New(language.Russian, collate.Loose, collate.Numeric)
-	sort.SliceStable(items, func(i, j int) bool {
-		if requested.Key == "" {
-			return compareTenderQueue(items[i], items[j], now) < 0
-		}
-		comparison, nullOrder := compareTenderKey(collator, items[i], items[j], requested.Key)
-		if nullOrder != 0 {
-			return nullOrder < 0
-		}
-		if requested.Direction == "desc" {
-			comparison = -comparison
-		}
-		if comparison == 0 {
-			comparison = compareTenderQueue(items[i], items[j], now)
-		}
-		return comparison < 0
-	})
-}
-
-func compareTenderKey(collator *collate.Collator, a, b TenderSummary, key string) (int, int) {
-	switch key {
-	case "score":
-		return compareNullableInt(a.Score, b.Score)
-	case "deadline":
-		return compareTime(a.DeadlineAt, b.DeadlineAt), 0
-	case "nmc":
-		return compareNullableFloat(a.NMC.AmountRub, b.NMC.AmountRub)
-	case "offer":
-		return compareNullableFloat(a.OfferRub, b.OfferRub)
-	case "published":
-		return compareTime(a.PublishedAt, b.PublishedAt), 0
-	case "title":
-		return compareRussian(collator, a.Title, b.Title), 0
-	case "vendor":
-		return compareNullableString(
-			collator,
-			tenderVendorLabel(firstString(a.Vendors)),
-			tenderVendorLabel(firstString(b.Vendors)),
-		)
-	case "customer":
-		return compareRussian(collator, a.Customer.Name, b.Customer.Name), 0
-	case "source":
-		return compareRussian(
-			collator,
-			tenderSourceLabel(a.Listings[0].Source),
-			tenderSourceLabel(b.Listings[0].Source),
-		), 0
-	case "status":
-		return compareInt(statusRank(a.Status), statusRank(b.Status)), 0
-	default:
-		return 0, 0
-	}
-}
-
-func compareTenderQueue(a, b TenderSummary, now time.Time) int {
-	if comparison := compareInt(scoreValue(b.Score), scoreValue(a.Score)); comparison != 0 {
-		return comparison
-	}
-	if comparison := compareInt(submitTier(a, now), submitTier(b, now)); comparison != 0 {
-		return comparison
-	}
-	if comparison := compareInt(paymentRisk(a), paymentRisk(b)); comparison != 0 {
-		return comparison
-	}
-	if comparison := compareInt(keyVendorRisk(a), keyVendorRisk(b)); comparison != 0 {
-		return comparison
-	}
-	if comparison := compareFloat(nmcValue(b.NMC.AmountRub), nmcValue(a.NMC.AmountRub)); comparison != 0 {
-		return comparison
-	}
-	if comparison := compareTime(a.DeadlineAt, b.DeadlineAt); comparison != 0 {
-		return comparison
-	}
-	if comparison := strings.Compare(a.Listings[0].Source, b.Listings[0].Source); comparison != 0 {
-		return comparison
-	}
-	if comparison := strings.Compare(a.Listings[0].Number, b.Listings[0].Number); comparison != 0 {
-		return comparison
-	}
-	return strings.Compare(valueOrEmpty(a.LotNumber), valueOrEmpty(b.LotNumber))
-}
-
-func submitTier(item TenderSummary, now time.Time) int {
-	for _, condition := range item.ScoreConditions {
-		if condition.Code != "time_to_submit" || condition.Verdict != "yes" {
-			continue
-		}
-		left := item.DeadlineAt.Sub(now)
-		if left >= 0 && left <= 24*time.Hour {
-			return 0
-		}
-		return 1
-	}
-	return 2
-}
-
-func paymentRisk(item TenderSummary) int {
-	if item.Payment.Kind == "prepay" {
-		return 0
-	}
-	if item.Payment.Kind == "postpay" && item.Payment.Days != nil {
-		if *item.Payment.Days <= 7 {
-			return 1
-		}
-		return 2
-	}
-	return 3
-}
-
-func keyVendorRisk(item TenderSummary) int {
-	if len(item.Vendors) == 0 {
-		return 1
-	}
-	for _, vendor := range item.Vendors {
-		if vendor == "other" {
-			return 1
-		}
-	}
-	return 0
 }
 
 func tenderItems(card entities.ProcurementCard, lot string, result MatchingResult) []TenderItem {
@@ -1201,15 +1092,6 @@ func admissionForLot(admissions []entities.QualificationAdmission, lot string) e
 	return entities.QualificationAdmission{LotID: lot}
 }
 
-func containsListingSource(listings []TenderListing, sources []string) bool {
-	for _, listing := range listings {
-		if containsString(sources, listing.Source) {
-			return true
-		}
-	}
-	return false
-}
-
 func containsString(values []string, value string) bool {
 	for _, candidate := range values {
 		if candidate == value {
@@ -1217,28 +1099,6 @@ func containsString(values []string, value string) bool {
 		}
 	}
 	return false
-}
-
-func intersects(left, right []string) bool {
-	for _, value := range left {
-		if containsString(right, value) {
-			return true
-		}
-	}
-	return false
-}
-
-func compareNullableInt(a, b *int) (int, int) {
-	if a == nil && b == nil {
-		return 0, 0
-	}
-	if a == nil {
-		return 0, 1
-	}
-	if b == nil {
-		return 0, -1
-	}
-	return compareInt(*a, *b), 0
 }
 
 func compareNullableFloat(a, b *float64) (int, int) {
@@ -1252,19 +1112,6 @@ func compareNullableFloat(a, b *float64) (int, int) {
 		return 0, -1
 	}
 	return compareFloat(*a, *b), 0
-}
-
-func compareNullableString(collator *collate.Collator, a, b *string) (int, int) {
-	if a == nil && b == nil {
-		return 0, 0
-	}
-	if a == nil {
-		return 0, 1
-	}
-	if b == nil {
-		return 0, -1
-	}
-	return compareRussian(collator, *a, *b), 0
 }
 
 func compareRussian(collator *collate.Collator, left, right string) int {
@@ -1287,13 +1134,6 @@ func russianScriptRank(value string) int {
 		}
 	}
 	return 3
-}
-
-func firstString(values []string) *string {
-	if len(values) == 0 {
-		return nil
-	}
-	return &values[0]
 }
 
 func tenderVendorLabel(value *string) *string {
@@ -1355,13 +1195,6 @@ func compareTime(a, b time.Time) int {
 	return 0
 }
 
-func scoreValue(value *int) int {
-	if value == nil {
-		return -1
-	}
-	return *value
-}
-
 func nmcValue(value *float64) float64 {
 	if value == nil {
 		return -1
@@ -1377,11 +1210,4 @@ func statusRank(status string) int {
 		}
 	}
 	return len(statuses)
-}
-
-func valueOrEmpty(value *string) string {
-	if value == nil {
-		return ""
-	}
-	return *value
 }

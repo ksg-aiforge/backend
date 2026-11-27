@@ -215,7 +215,8 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	requireAnalysisPending(t, store, key, boolPointer(true))
 	var snapshotReady bool
 	require.NoError(t, store.db.GetContext(ctx, &snapshotReady, `
-		SELECT qualification_summary->'read' IS NOT NULL FROM procurement
+		SELECT qualification_summary->'read' IS NOT NULL AND
+			qualification_summary->'read' ? 'techSpecLots' FROM procurement
 		WHERE (source,external_id)=($1,$2)
 	`, key.Source, key.ExternalID))
 	require.True(t, snapshotReady)
