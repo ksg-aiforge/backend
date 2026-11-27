@@ -36,7 +36,8 @@ func NewCommand(version string) *cobra.Command {
 			return run(cmd.Context(), config, log)
 		},
 	}
-	flags.Register(command.Flags())
+	flags.Register(command.PersistentFlags())
+	command.AddCommand(matchingResultCommand(&flags))
 
 	return command
 }
@@ -81,6 +82,14 @@ func run(ctx context.Context, config *Config, log *slog.Logger) error {
 		defer closeModel()
 	}
 	services = append(services, qualification...)
+	matching, closeMatching, err := matchingServices(config, log, store, client)
+	if err != nil {
+		return fmt.Errorf("assembling matching services: %w", err)
+	}
+	if closeMatching != nil {
+		defer closeMatching()
+	}
+	services = append(services, matching...)
 	services = append(services,
 		health.NewServer(config.Health, log, db.DB),
 		metricserver.NewServer(config.Metrics, log, registry),

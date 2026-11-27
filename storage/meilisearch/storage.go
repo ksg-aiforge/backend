@@ -143,3 +143,7 @@ func (s *Storage) task(ctx context.Context, method, path string, in any) error {
 		}
 	}
 }
+
+func (s *Storage) SearchVersion() string {
+	return fmt.Sprintf("%s/%d/%d/hybrid-0.5", s.Identity(), s.cfg.Limit, s.cfg.ExpandBelow)
+}
