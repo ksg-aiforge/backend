@@ -187,7 +187,7 @@ func (m *QualificationManager) extractDocuments(
 			texts = append(texts, qualification.DocumentText{File: file, Limited: true})
 			continue
 		}
-		key := file.Object.SHA256 + "\x00" + file.File.Name
+		key := file.Object.SHA256 + "\x00" + file.File.Name + "\x00" + file.Object.DownloadName
 		result, found := cache[key]
 		if !found {
 			var err error

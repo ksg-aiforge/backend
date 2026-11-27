@@ -10,6 +10,7 @@ import (
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
+	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
 func (m *Manager) processCard(
@@ -101,6 +102,8 @@ func (m *Manager) fail(
 				failure.RefreshCard = true
 			}
 		}
+	case errors.Is(cause, storage.ErrAttachmentNotModifiedWithoutVersion):
+		failure.Reason = "attachment_304_without_version"
 	case errors.Is(cause, source.ErrInvalidAttachmentContent):
 		failure.Reason = "attachment_invalid_content"
 		failure.RetryAt = nil

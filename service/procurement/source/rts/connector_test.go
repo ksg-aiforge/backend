@@ -1,9 +1,11 @@
 package rts
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -91,7 +93,7 @@ func TestRTSRecognizesClosedProcedurePhases(t *testing.T) {
 	require.NoError(t, err)
 	connector := New(http.DefaultClient, endpoint)
 
-	for _, original := range []string{"Рассмотрение заявок", "Завершен", "Заключение договоров"} {
+	for _, original := range []string{"Рассмотрение заявок", "Завершен", "Заключение договоров", "Отменена", "Отменен"} {
 		t.Run(original, func(t *testing.T) {
 			root, parseErr := source.ParseHTML([]byte(`<div class="card-item">
 				<div class="card-item__properties-cell">
@@ -105,6 +107,29 @@ func TestRTSRecognizesClosedProcedurePhases(t *testing.T) {
 			require.Equal(t, original, summary.OriginalStatus)
 		})
 	}
+}
+
+func TestOversizedListIdentifiesPage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") != "193" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, strings.Repeat(" ", (8<<20)+1))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{Cursor: "193"})
+	require.ErrorIs(t, err, source.ErrBodyTooLarge)
+	require.ErrorContains(t, err, "reading RTS list page 193")
+	require.ErrorContains(t, err, "8388608")
+	require.ErrorContains(t, err, "text/html")
+	require.Empty(t, page.NextCursor)
+	require.Empty(t, page.Observations)
+	require.False(t, page.End)
 }
 
 func TestTruncatedListCannotCompletePoll(t *testing.T) {

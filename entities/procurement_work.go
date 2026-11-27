@@ -20,10 +20,11 @@ type ProcurementPoll struct {
 }
 
 type ProcurementObject struct {
-	Key       string `json:"key"`
-	SHA256    string `json:"sha256"`
-	MediaType string `json:"mediaType"`
-	Size      int64  `json:"size"`
+	DownloadName string `json:"downloadName,omitempty"`
+	Key          string `json:"key"`
+	SHA256       string `json:"sha256"`
+	MediaType    string `json:"mediaType"`
+	Size         int64  `json:"size"`
 }
 
 type ProcurementListObservation struct {

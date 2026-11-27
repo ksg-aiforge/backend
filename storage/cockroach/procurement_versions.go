@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
 func (s *Storage) SaveProcurementCard(
@@ -254,10 +255,10 @@ func (s *Storage) saveFile(
 		VALUES ($1, $2, $3, $4::JSONB, true)
 		ON CONFLICT (source, external_id, file_key) DO UPDATE SET
 			file = excluded.file, active = true, last_seen = now(),
-			content_hash = CASE WHEN $6 THEN NULL ELSE procurement_file.content_hash END,
+			content_hash = CASE WHEN $5 THEN NULL ELSE procurement_file.content_hash END,
 			etag = CASE WHEN $5 THEN '' ELSE procurement_file.etag END,
 			last_modified = CASE WHEN $5 THEN '' ELSE procurement_file.last_modified END
-	`, key.Source, key.ExternalID, fileKey, string(data), reset || changed, changed)
+	`, key.Source, key.ExternalID, fileKey, string(data), reset || changed)
 	if err != nil {
 		return fmt.Errorf("saving procurement attachment: %w", err)
 	}
@@ -277,6 +278,7 @@ func samePublication(a, b entities.ProcurementFile) bool {
 	return a.PublishedAt.Equal(*b.PublishedAt)
 }
 
+//nolint:gocognit // 304 validation and version persistence must share the fenced transaction.
 func (s *Storage) SaveProcurementAttachment(
 	ctx context.Context, claim entities.ProcurementClaim, file entities.ProcurementAttachment,
 ) error {
@@ -285,7 +287,24 @@ func (s *Storage) SaveProcurementAttachment(
 		if err := s.finishWork(ctx, claim); err != nil {
 			return err
 		}
+		db := s.connection(ctx)
+		key := claim.Key
 		if file.Object == nil {
+			var current bool
+			err := db.GetContext(ctx, &current, `
+				SELECT EXISTS (
+					SELECT 1 FROM procurement_file f
+					JOIN procurement_file_version v
+					  ON (v.source, v.external_id, v.file_key, v.hash) = (f.source, f.external_id, f.file_key, f.content_hash)
+					WHERE (f.source, f.external_id, f.file_key) = ($1, $2, $3) AND f.active
+				)
+			`, key.Source, key.ExternalID, claim.FileKey)
+			if err != nil {
+				return fmt.Errorf("checking current procurement attachment: %w", err)
+			}
+			if !current {
+				return storage.ErrAttachmentNotModifiedWithoutVersion
+			}
 			return nil
 		}
 
@@ -294,8 +313,6 @@ func (s *Storage) SaveProcurementAttachment(
 			return fmt.Errorf("encoding procurement attachment object: %w", err)
 		}
 
-		db := s.connection(ctx)
-		key := claim.Key
 		var previousContent sql.NullString
 		err = db.GetContext(ctx, &previousContent, `
 			SELECT content_hash FROM procurement_file
@@ -307,7 +324,11 @@ func (s *Storage) SaveProcurementAttachment(
 		_, err = db.ExecContext(ctx, `
 			INSERT INTO procurement_file_version (source, external_id, file_key, hash, object)
 			VALUES ($1, $2, $3, $4, $5::JSONB)
-			ON CONFLICT (source, external_id, file_key, hash) DO UPDATE SET last_seen = now()
+			ON CONFLICT (source, external_id, file_key, hash) DO UPDATE SET
+				last_seen = now(),
+				object = CASE WHEN excluded.object ? 'downloadName'
+					THEN procurement_file_version.object || jsonb_build_object('downloadName', excluded.object->'downloadName')
+					ELSE procurement_file_version.object END
 		`, key.Source, key.ExternalID, claim.FileKey, file.Object.SHA256, string(data))
 		if err != nil {
 			return fmt.Errorf("saving procurement attachment version: %w", err)

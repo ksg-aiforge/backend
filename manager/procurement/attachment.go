@@ -7,6 +7,7 @@ import (
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
+	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
 const maxAttachmentBytes = 64 << 20
@@ -28,10 +29,19 @@ func (m *Manager) processAttachment(
 		if loadErr != nil {
 			return m.fail(ctx, claim, loadErr, nil)
 		}
+		object.DownloadName = entities.ResolveProcurementDownloadName(
+			claim.File.Name,
+			result.ContentDisposition,
+			result.MediaType,
+			"",
+		)
 		attachment.Object = &object
 	}
 
 	if err = m.store.SaveProcurementAttachment(ctx, claim, attachment); err != nil {
+		if errors.Is(err, storage.ErrAttachmentNotModifiedWithoutVersion) {
+			return m.fail(ctx, claim, err, nil)
+		}
 		return fmt.Errorf("saving procurement attachment: %w", err)
 	}
 

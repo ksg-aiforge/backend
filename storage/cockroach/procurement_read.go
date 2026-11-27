@@ -11,6 +11,7 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/roseltorg"
 )
 
 type tenderReadBaseRow struct {
@@ -341,7 +342,37 @@ func (s *Storage) readTenderProcedures(
 	if err = s.projectTenderVendors(ctx, byKey, settings, generation, source, externalID); err != nil {
 		return nil, err
 	}
+	if key != nil {
+		for i := range procedures {
+			procedure := &procedures[i]
+			applyTenderDownloadNames(procedure.Card.Files, meta[procedure.Key].documents)
+		}
+	}
 	return procedures, nil
+}
+
+// The read API uses the resolved name while qualification keeps the source label.
+func applyTenderDownloadNames(files []entities.ProcurementFile, documents []entities.QualificationDocument) {
+	byID := make(map[string]string, len(documents))
+	for _, doc := range documents {
+		if doc.Object == nil {
+			continue
+		}
+		name := doc.Object.DownloadName
+		if name == "" {
+			name = entities.ResolveProcurementDownloadName(
+				doc.File.Name, "", doc.Object.MediaType, roseltorg.DownloadName(doc.File.URL),
+			)
+		}
+		if name != "" {
+			byID[procurementFileID(doc.File)] = name
+		}
+	}
+	for i := range files {
+		if name := byID[procurementFileID(files[i])]; name != "" {
+			files[i].Name = name
+		}
+	}
 }
 
 func (s *Storage) readTenderBaseRows(
@@ -647,15 +678,7 @@ func tenderQualificationVersions(
 		CardChanged: procedure.CardChanged, CardUnavailable: procedure.CardUnavailable,
 		Documents: documents, PipelineVersion: pipeline,
 	}
-	stable := input
-	stable.Card.Files = append([]entities.ProcurementFile(nil), input.Card.Files...)
-	for i := range stable.Card.Files {
-		stable.Card.Files[i].URL = unsignedURL(stable.Card.Files[i].URL)
-	}
-	stable.Documents = append([]entities.QualificationDocument(nil), input.Documents...)
-	for i := range stable.Documents {
-		stable.Documents[i].File.URL = unsignedURL(stable.Documents[i].File.URL)
-	}
+	stable := stableQualificationInput(input)
 	versions := make([]string, 0, 2)
 	for _, expired := range []bool{false, true} {
 		payload, err := json.Marshal(struct {

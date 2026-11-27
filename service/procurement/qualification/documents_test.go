@@ -112,8 +112,12 @@ const genericAttachmentType = "application/octet-stream"
 func TestConversionFileNameUsesSavedDocumentFormat(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	for _, tc := range []struct {
-		name, fileName, media, sourceURL, want string
+		name, fileName, media, sourceURL, downloadName, want string
 	}{
+		{
+			name: "confirmed download name", fileName: "Описание",
+			downloadName: "Извещение.docx", media: genericAttachmentType, want: "Извещение.docx",
+		},
 		{name: "PDF label", fileName: "Извещение", media: "application/pdf", want: "Извещение.pdf"},
 		{
 			name: "DOCX with MIME parameters", fileName: "Документ 27.11.2026",
@@ -133,11 +137,11 @@ func TestConversionFileNameUsesSavedDocumentFormat(t *testing.T) {
 		{name: "missing title", media: "application/pdf", want: "attachment.pdf"},
 		{name: "reject shell named PDF", fileName: "Contract.pdf", media: "text/html; charset=UTF-8"},
 		{
-			name: "header cannot override an explicit name", fileName: "Contract.docx", media: pdfMediaType,
+			name: "header cannot override an explicit name", fileName: "Contract.docx", media: "application/pdf",
 			want: "Contract.docx",
 		},
 		{
-			name: "original name takes precedence over MIME hint", fileName: "Контракт", media: pdfMediaType,
+			name: "original name takes precedence over MIME hint", fileName: "Контракт", media: "application/pdf",
 			sourceURL: "https://com.roseltorg.ru/file/get/t/20/id/123/name/original.docx",
 			want:      "Контракт.docx",
 		},
@@ -150,9 +154,11 @@ func TestConversionFileNameUsesSavedDocumentFormat(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := conversionFileName(entities.QualificationDocument{
-				File:   entities.ProcurementFile{Name: tc.fileName, URL: tc.sourceURL},
-				Object: &entities.ProcurementObject{Key: "sha256/" + digest, SHA256: digest, MediaType: tc.media},
-				State:  readyDocument,
+				File: entities.ProcurementFile{Name: tc.fileName, URL: tc.sourceURL},
+				Object: &entities.ProcurementObject{
+					Key: "sha256/" + digest, SHA256: digest, MediaType: tc.media, DownloadName: tc.downloadName,
+				},
+				State: readyDocument,
 			})
 			if tc.want == "" {
 				require.Error(t, err)

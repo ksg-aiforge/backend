@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -65,37 +66,31 @@ type workRow struct {
 }
 
 func (s *Storage) ClaimProcurementWork(
-	ctx context.Context, stage entities.ProcurementStage, limit int,
+	ctx context.Context, stage entities.ProcurementStage, limit int, sources []string, preferred string,
 ) ([]entities.ProcurementClaim, error) {
 
+	if len(sources) == 0 || limit < 1 {
+		return nil, nil
+	}
 	token := rand.Text()
 	var claims []entities.ProcurementClaim
 	err := s.RunInTx(ctx, func(ctx context.Context) error {
-		db := s.connection(ctx)
 		claims = claims[:0]
 
 		var rows []workRow
-		err := db.SelectContext(ctx, &rows, `
-			WITH due AS (
-				SELECT w.source, w.external_id, w.file_key
-				FROM procurement_work w
-				WHERE w.stage = $1 AND w.retry_at <= now()
-				AND (w.lease_until IS NULL OR w.lease_until <= now())
-				AND (w.stage = 'card' OR EXISTS (
-					SELECT 1 FROM procurement_file f
-					WHERE (f.source, f.external_id, f.file_key) = (w.source, w.external_id, w.file_key) AND f.active
-				))
-				ORDER BY w.retry_at, w.source, w.external_id, w.file_key
-				LIMIT $2
-			)
-			UPDATE procurement_work w SET lease_token = $3, lease_until = now() + $4::INTERVAL,
-				attempts = attempts + 1
-			FROM due
-			WHERE (w.source, w.external_id, w.file_key) = (due.source, due.external_id, due.file_key) AND w.stage = $1
-			RETURNING w.source, w.external_id, w.file_key, w.attempts
-		`, string(stage), limit, token, taskLease)
-		if err != nil {
-			return fmt.Errorf("claiming procurement work: %w", err)
+		if slices.Contains(sources, preferred) {
+			var err error
+			rows, err = s.leaseProcurementWork(ctx, stage, limit, token, []string{preferred})
+			if err != nil {
+				return err
+			}
+		}
+		if len(rows) < limit {
+			fallback, err := s.leaseProcurementWork(ctx, stage, limit-len(rows), token, sources)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, fallback...)
 		}
 
 		for _, row := range rows {
@@ -103,7 +98,7 @@ func (s *Storage) ClaimProcurementWork(
 				Key:   entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID},
 				Stage: stage, Token: token, Attempt: row.Attempt, FileKey: row.FileKey,
 			}
-			if err = s.loadClaim(ctx, &claim); err != nil {
+			if err := s.loadClaim(ctx, &claim); err != nil {
 				return err
 			}
 			claims = append(claims, claim)
@@ -116,6 +111,36 @@ func (s *Storage) ClaimProcurementWork(
 	}
 
 	return claims, nil
+}
+
+func (s *Storage) leaseProcurementWork(
+	ctx context.Context, stage entities.ProcurementStage, limit int, token string, sources []string,
+) ([]workRow, error) {
+
+	var rows []workRow
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		WITH due AS (
+			SELECT w.source, w.external_id, w.file_key
+			FROM procurement_work w
+			WHERE w.stage = $1 AND w.retry_at <= now() AND w.source = ANY($5::STRING[])
+			AND (w.lease_until IS NULL OR w.lease_until <= now())
+			AND (w.stage = 'card' OR EXISTS (
+				SELECT 1 FROM procurement_file f
+				WHERE (f.source, f.external_id, f.file_key) = (w.source, w.external_id, w.file_key) AND f.active
+			))
+			ORDER BY w.retry_at, w.source, w.external_id, w.file_key
+			LIMIT $2
+		)
+		UPDATE procurement_work w SET lease_token = $3, lease_until = now() + $4::INTERVAL,
+			attempts = attempts + 1
+		FROM due
+		WHERE (w.source, w.external_id, w.file_key) = (due.source, due.external_id, due.file_key) AND w.stage = $1
+		RETURNING w.source, w.external_id, w.file_key, w.attempts
+	`, string(stage), limit, token, taskLease, sources)
+	if err != nil {
+		return nil, fmt.Errorf("claiming procurement work: %w", err)
+	}
+	return rows, nil
 }
 
 func (s *Storage) loadClaim(ctx context.Context, claim *entities.ProcurementClaim) error {
@@ -144,8 +169,13 @@ func (s *Storage) loadClaim(ctx context.Context, claim *entities.ProcurementClai
 		LastModified string `db:"last_modified"`
 	}
 	err := db.GetContext(ctx, &row, `
-		SELECT file, etag, last_modified FROM procurement_file
-		WHERE source = $1 AND external_id = $2 AND file_key = $3
+		SELECT f.file,
+			CASE WHEN v.hash IS NOT NULL THEN f.etag ELSE '' END AS etag,
+			CASE WHEN v.hash IS NOT NULL THEN f.last_modified ELSE '' END AS last_modified
+		FROM procurement_file f
+		LEFT JOIN procurement_file_version v
+		  ON (v.source, v.external_id, v.file_key, v.hash) = (f.source, f.external_id, f.file_key, f.content_hash)
+		WHERE (f.source, f.external_id, f.file_key) = ($1, $2, $3)
 	`, claim.Key.Source, claim.Key.ExternalID, claim.FileKey)
 	if err != nil {
 		return fmt.Errorf("loading procurement attachment: %w", err)

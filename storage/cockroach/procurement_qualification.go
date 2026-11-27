@@ -508,15 +508,7 @@ func (s *Storage) qualificationInput(
 			return input, err
 		}
 	}
-	stable := input
-	stable.Card.Files = append([]entities.ProcurementFile(nil), input.Card.Files...)
-	for i := range stable.Card.Files {
-		stable.Card.Files[i].URL = unsignedURL(stable.Card.Files[i].URL)
-	}
-	stable.Documents = append([]entities.QualificationDocument(nil), input.Documents...)
-	for i := range stable.Documents {
-		stable.Documents[i].File.URL = unsignedURL(stable.Documents[i].File.URL)
-	}
+	stable := stableQualificationInput(input)
 	currentExpired := stable.Card.Deadline != nil && !stable.Card.Deadline.After(time.Now())
 	for _, expired := range []bool{false, true} {
 		// Retain the original listing so identical confirmed cards keep existing verdicts.
@@ -535,6 +527,25 @@ func (s *Storage) qualificationInput(
 		}
 	}
 	return input, nil
+}
+
+func stableQualificationInput(input entities.QualificationInput) entities.QualificationInput {
+	stable := input
+	stable.Card.Files = append([]entities.ProcurementFile(nil), input.Card.Files...)
+	for i := range stable.Card.Files {
+		stable.Card.Files[i].URL = unsignedURL(stable.Card.Files[i].URL)
+	}
+	stable.Documents = append([]entities.QualificationDocument(nil), input.Documents...)
+	for i := range stable.Documents {
+		document := &stable.Documents[i]
+		document.File.URL = unsignedURL(document.File.URL)
+		if document.Object != nil && document.Object.DownloadName != "" {
+			object := *document.Object
+			object.DownloadName = ""
+			document.Object = &object
+		}
+	}
+	return stable
 }
 
 func (s *Storage) qualificationDocuments(

@@ -53,7 +53,13 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: address})
 	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf(
+			"reading RTS list page %d (%d bytes, %q): %w",
+			page,
+			len(raw.Data),
+			raw.MediaType,
+			err,
+		)
 	}
 	root, err := source.ParseHTML(raw.Data)
 	if err != nil {
@@ -197,7 +203,13 @@ func (c *Connector) summary(root *html.Node) entities.ProcurementSummary {
 	switch strings.Join(strings.Fields(strings.ReplaceAll(strings.ToLower(summary.OriginalStatus), "ё", "е")), " ") {
 	case "прием заявок":
 		summary.Status = entities.ProcurementStatusOpen
-	case "рассмотрение заявок", "завершен", "завершена", "процедура завершена", "заключение договоров",
+	case "рассмотрение заявок",
+		"завершен",
+		"завершена",
+		"отменен",
+		"отменена",
+		"процедура завершена",
+		"заключение договоров",
 		"заключение контракта":
 		summary.Status = entities.ProcurementStatusClosed
 	}

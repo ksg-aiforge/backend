@@ -7,10 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
+	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
 func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testing.T) {
@@ -325,6 +327,118 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	}
 }
 
+func TestReadTenderProcedureRepairsAttachmentMetadataAcrossRetries(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	source := "read-api-attachment-" + rand.Text()
+	externalID := "attachment-repair"
+	qualificationVersion := "qualification-attachment-v1"
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	deadline := now.Add(time.Hour)
+	t.Cleanup(func() { cleanupTenderReadData(t, store, source) })
+	insertTenderReadProcedure(t, store, source, externalID, deadline, qualificationVersion, false)
+
+	file := entities.ProcurementFile{ID: "terms", Name: "Terms", URL: "https://example.test/terms.pdf"}
+	key := entities.ProcurementKey{Source: source, ExternalID: externalID}
+	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+		Key: key, Number: externalID, URL: "https://example.test/" + externalID, Title: "Attachment repair",
+		Status: entities.ProcurementStatusOpen, Deadline: &deadline, CustomerName: "Customer",
+	}, Files: []entities.ProcurementFile{file}, AttachmentsComplete: true}
+	version, payload, err := encodeCard(card)
+	require.NoError(t, err)
+	_, err = store.saveCardVersion(ctx, key, card, version, payload)
+	require.NoError(t, err)
+	fileKey := fingerprint([]byte(procurementFileID(file)))
+	require.NoError(t, store.saveFile(ctx, key, fileKey, file, false))
+	input, err := store.qualificationInput(ctx, key, qualificationVersion)
+	require.NoError(t, err)
+	admissions, err := json.Marshal([]entities.QualificationAdmission{{
+		State: entities.QualificationAdmitted, Reason: "saved",
+		EvaluationState: entities.QualificationEvaluationCurrent,
+	}})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_qualification(source, external_id, input_version, pipeline_version, admission)
+		VALUES ($1, $2, $3, $4, $5::JSONB)
+	`, source, externalID, input.Version, qualificationVersion, string(admissions))
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement SET analysis_pending=false WHERE (source,external_id)=($1,$2)
+	`, source, externalID)
+	require.NoError(t, err)
+	settings := entities.ProcurementFixtureSettings{QualificationVersion: qualificationVersion}
+
+	object, err := json.Marshal(entities.ProcurementObject{
+		Key: "sha256/ready", SHA256: "ready", MediaType: "application/pdf", Size: 10,
+	})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO procurement_file_version(source, external_id, file_key, hash, object)
+		VALUES ($1, $2, $3, 'ready', $4::JSONB)
+	`, source, externalID, fileKey, string(object))
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_file SET content_hash='ready'
+		WHERE (source,external_id,file_key)=($1,$2,$3)
+	`, source, externalID, fileKey)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `
+		DELETE FROM procurement_work
+		WHERE (source,external_id,stage,file_key)=($1,$2,'attachment',$3)
+	`, source, externalID, fileKey)
+	require.NoError(t, err)
+
+	changed, found, err := store.ReadTenderProcedure(ctx, key, settings, now)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, changed.QualificationPending)
+	require.Empty(t, changed.InputVersion)
+	require.Nil(t, changed.Facts[""].HasTechSpec)
+	require.Equal(t, "Terms.pdf", changed.Card.Files[0].Name)
+
+	currentInput, err := store.qualificationInput(ctx, key, qualificationVersion)
+	require.NoError(t, err)
+	require.Equal(t, "Terms", currentInput.Documents[0].File.Name)
+	_, err = store.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET input_version=$3 WHERE (source,external_id)=($1,$2)
+	`, source, externalID, currentInput.Version)
+	require.NoError(t, err)
+	require.NoError(t, store.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, false))
+	claims, err := store.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{source}, source)
+	require.NoError(t, err)
+	require.Len(t, claims, 1)
+	attachment := entities.ProcurementAttachment{Object: &entities.ProcurementObject{
+		Key: "sha256/ready", SHA256: "ready", Size: 10, DownloadName: "Confirmed.pdf",
+	}}
+	stale := claims[0]
+	stale.Token = "stale-token"
+	require.ErrorIs(t, store.SaveProcurementAttachment(ctx, stale, attachment), storage.ErrStaleLease)
+	attempts := 0
+	require.NoError(t, store.RunInTx(ctx, func(txCtx context.Context) error {
+		attempts++
+		if saveErr := store.SaveProcurementAttachment(txCtx, claims[0], attachment); saveErr != nil {
+			return saveErr
+		}
+		if attempts == 1 {
+			return &pgconn.PgError{Code: "40001", Message: "retry attachment transaction"}
+		}
+		return nil
+	}))
+	require.Equal(t, 2, attempts)
+
+	repaired, err := store.qualificationInput(ctx, key, qualificationVersion)
+	require.NoError(t, err)
+	require.Equal(t, currentInput.Version, repaired.Version)
+	require.Equal(t, "Terms", repaired.Documents[0].File.Name)
+	require.Equal(t, "Confirmed.pdf", repaired.Documents[0].Object.DownloadName)
+	require.Equal(t, "application/pdf", repaired.Documents[0].Object.MediaType)
+	projection, found, err := store.ReadTenderProcedure(ctx, key, settings, now)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.False(t, projection.QualificationPending)
+	require.Equal(t, "Confirmed.pdf", projection.Card.Files[0].Name)
+}
+
 func nowProductID() int64 {
 	return time.Now().UnixNano() & 0x3fffffffffffffff
 }
@@ -395,5 +509,28 @@ func cleanupTenderReadData(t *testing.T, store *Storage, source string) {
 	} {
 		_, err := store.db.ExecContext(context.Background(), "DELETE FROM "+table+" WHERE source = $1", source)
 		require.NoError(t, err)
+	}
+}
+
+func TestTenderDownloadNameUsesTrustedRoseltorgPathForLegacyObject(t *testing.T) {
+	for _, tc := range []struct {
+		name, url, want string
+	}{
+		{
+			name: "Roseltorg public route",
+			url:  "https://com.roseltorg.ru/file/get/t/LotDocuments/id/4594566/name/contract.docx",
+			want: "Проект договора.docx",
+		},
+		{name: "untrusted URL", url: "https://example.test/download/contract.docx", want: "Проект договора"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := entities.ProcurementFile{ID: "contract", URL: tc.url, Name: "Проект договора"}
+			files := []entities.ProcurementFile{file}
+			applyTenderDownloadNames(files, []entities.QualificationDocument{{
+				File: file, State: "ready", Object: &entities.ProcurementObject{MediaType: "application/octet-stream"},
+			}})
+			require.Equal(t, tc.want, files[0].Name)
+			require.Equal(t, tc.url, files[0].URL)
+		})
 	}
 }

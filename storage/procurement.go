@@ -9,8 +9,9 @@ import (
 )
 
 var (
-	ErrPollActive = errors.New("procurement source already has an active poll")
-	ErrStaleLease = errors.New("procurement lease expired or changed owner")
+	ErrPollActive                          = errors.New("procurement source already has an active poll")
+	ErrStaleLease                          = errors.New("procurement lease expired or changed owner")
+	ErrAttachmentNotModifiedWithoutVersion = errors.New("attachment returned 304 without a current version")
 )
 
 type Procurement interface {
@@ -22,7 +23,13 @@ type Procurement interface {
 	SaveProcurementListPage(context.Context, entities.ProcurementPoll, entities.ProcurementListObservation) error
 	FinishProcurementPoll(context.Context, entities.ProcurementPoll, bool) error
 	EnqueueDueProcurementCards(context.Context, string, time.Time) error
-	ClaimProcurementWork(context.Context, entities.ProcurementStage, int) ([]entities.ProcurementClaim, error)
+	ClaimProcurementWork(
+		ctx context.Context,
+		stage entities.ProcurementStage,
+		limit int,
+		sources []string,
+		preferred string,
+	) ([]entities.ProcurementClaim, error)
 	SaveProcurementCard(context.Context, entities.ProcurementClaim, entities.ProcurementCard) error
 	SaveProcurementAttachment(context.Context, entities.ProcurementClaim, entities.ProcurementAttachment) error
 	FailProcurementWork(context.Context, entities.ProcurementClaim, entities.ProcurementWorkFailure) error

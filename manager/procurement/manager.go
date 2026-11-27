@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -27,10 +30,14 @@ type Manager struct {
 	objects ObjectStorage
 	sources map[string]Settings
 	metrics *Metrics
+
+	sourceIDs      []string
+	cardSlot       atomic.Uint64
+	attachmentSlot atomic.Uint64
 }
 
 func New(store storage.Procurement, objects ObjectStorage, sources map[string]Settings) *Manager {
-	return &Manager{store: store, objects: objects, sources: sources}
+	return &Manager{store: store, objects: objects, sources: sources, sourceIDs: slices.Sorted(maps.Keys(sources))}
 }
 
 func (m *Manager) ScheduleDue(ctx context.Context, id string) error {
@@ -42,7 +49,21 @@ func (m *Manager) ScheduleDue(ctx context.Context, id string) error {
 }
 
 func (m *Manager) ProcessNext(ctx context.Context, stage entities.ProcurementStage) (bool, error) {
-	claims, err := m.store.ClaimProcurementWork(ctx, stage, 1)
+	slot := &m.cardSlot
+	switch stage {
+	case entities.ProcurementStageCard:
+	case entities.ProcurementStageAttachment:
+		slot = &m.attachmentSlot
+	case entities.ProcurementStageQualification:
+		return false, errors.New("qualification work has a separate manager")
+	default:
+		return false, fmt.Errorf("unknown procurement stage %q", stage)
+	}
+	if len(m.sourceIDs) == 0 {
+		return false, nil
+	}
+	preferred := m.sourceIDs[(slot.Add(1)-1)%uint64(len(m.sourceIDs))]
+	claims, err := m.store.ClaimProcurementWork(ctx, stage, 1, m.sourceIDs, preferred)
 	if err != nil || len(claims) == 0 {
 		return false, err
 	}
@@ -60,8 +81,6 @@ func (m *Manager) ProcessNext(ctx context.Context, stage entities.ProcurementSta
 		err = m.processAttachment(ctx, claim, settings.Connector)
 	case entities.ProcurementStageQualification:
 		err = errors.New("qualification work has a separate manager")
-	default:
-		err = fmt.Errorf("unknown procurement stage %q", stage)
 	}
 	if errors.Is(err, storage.ErrStaleLease) {
 		return true, nil
