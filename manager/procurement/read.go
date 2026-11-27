@@ -375,14 +375,16 @@ func (m *TenderReadManager) Get(
 		return TenderDetail{}, false, nil
 	}
 	match := MatchingResult{State: "not_started", Items: []MatchedItem{}}
-	if len(rows) > 0 {
+	if summary.Status != "processing" && len(rows) > 0 {
 		admission := admissionForLot(procedure.Admissions, lot)
 		match, err = assembleMatch(rows, qualification.MatchingCeiling(fixtureUnit(procedure.Card, lot), admission))
 		if err != nil {
 			return TenderDetail{}, false, fmt.Errorf("assembling saved matching result: %w", err)
 		}
 	}
-	summary.QuotePrep = match.State
+	if summary.Status != "processing" && len(rows) > 0 {
+		summary.QuotePrep = match.State
+	}
 	items := tenderItems(fixtureUnit(procedure.Card, lot), lot, match)
 	proposal, err := tenderProposal(id, summary.Payment, match)
 	if err != nil {
@@ -553,7 +555,7 @@ func makeTenderSummary(
 	}
 	item.ScoreExplanation = tenderScoreExplanation(item, now)
 	item.Risks = tenderRisks(item, now)
-	if procedure.Match[admission.LotID].CatalogVATUnconfirmed {
+	if !pending && item.QuotePrep == "draft" && procedure.Match[admission.LotID].CatalogVATUnconfirmed {
 		item.Risks = append(item.Risks, "НДС цены каталога не подтверждён")
 	}
 	return item, true
@@ -762,6 +764,8 @@ func tenderRisks(item TenderSummary, now time.Time) []string {
 	risks := []string{}
 	if item.DeadlineAt.Before(now) {
 		risks = append(risks, "Срок подачи истёк")
+	} else if tenderConditionVerdict(item.ScoreConditions, "time_to_submit") == "no" {
+		risks = append(risks, "Сжатый срок подачи")
 	}
 	if !item.DeadlineTZVerified {
 		risks = append(risks, "Часовой пояс срока не подтверждён")

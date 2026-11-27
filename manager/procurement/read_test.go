@@ -261,6 +261,46 @@ func TestTenderReadManagerDerivesScoreAndListQuotePrepFromCurrentFacts(t *testin
 	require.Nil(t, result.Items[0].Score)
 }
 
+func TestTenderReadManagerReportsCatalogVATOnlyForAnApplicableSystemProposal(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	procedure := readProcedure("vat-risk", now.Add(4*time.Hour), admission("", entities.QualificationAdmitted))
+	procedure.Card.InitialPrice = stringPtr("1000")
+	procedure.Card.Currency = "RUB"
+	procedure.Match = map[string]entities.ProcurementReadMatch{
+		"": {Present: true, Ready: true, DraftTotal: "1100.00", CatalogVATUnconfirmed: true},
+	}
+	manager := NewTenderReadManager(&tenderReadStore{procedures: []entities.ProcurementReadProcedure{procedure}},
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"})
+
+	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, "needs_data", result.Items[0].QuotePrep)
+	require.NotContains(t, result.Items[0].Risks, "НДС цены каталога не подтверждён")
+
+	procedure.Match[""] = entities.ProcurementReadMatch{
+		Present: true, Ready: true, DraftTotal: "900.00", CatalogVATUnconfirmed: true,
+	}
+	manager = NewTenderReadManager(&tenderReadStore{procedures: []entities.ProcurementReadProcedure{procedure}},
+		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"})
+	result, err = manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, "draft", result.Items[0].QuotePrep)
+	require.Contains(t, result.Items[0].Risks, "НДС цены каталога не подтверждён")
+}
+
+func TestTenderRisksReportsTightVerifiedDeadline(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	item := TenderSummary{
+		DeadlineAt: now.Add(2 * time.Hour), DeadlineTZVerified: true,
+		NMC:             TenderNMC{State: "known"},
+		Admission:       TenderAdmission{State: "admitted"},
+		Payment:         TenderPayment{Kind: "unknown"},
+		ScoreConditions: []TenderScoreCondition{{Code: "time_to_submit", Verdict: "no"}},
+	}
+
+	require.Contains(t, tenderRisks(item, now), "Сжатый срок подачи")
+}
+
 func TestTenderReadManagerBuildsDetailFromCurrentSavedMatching(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	procedure := readProcedure("detail", now.Add(-time.Second), admission("lot-1", entities.QualificationAdmitted))
@@ -320,6 +360,46 @@ func TestTenderReadManagerBuildsDetailFromCurrentSavedMatching(t *testing.T) {
 	_, found, err = manager.Get(t.Context(), now, "not-base64")
 	require.NoError(t, err)
 	require.False(t, found)
+}
+
+func TestTenderReadManagerDoesNotRestoreStaleMatchingWhileQualificationIsPending(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	procedure := readProcedure("stale-detail", now.Add(4*time.Hour), admission("", entities.QualificationAdmitted))
+	procedure.InputVersion = "input-v1"
+	procedure.QualificationPending = true
+	procedure.Match = map[string]entities.ProcurementReadMatch{
+		"": {Present: true, Ready: true, DraftTotal: "120.00", Version: "match-v1"},
+	}
+	price := "120"
+	store := &tenderReadStore{
+		procedures: []entities.ProcurementReadProcedure{procedure},
+		matches: map[entities.MatchKey][]entities.MatchState{{
+			ProcurementKey: procedure.Key, Version: "match-v1",
+		}: {
+			{Done: true, Output: marshalRead(t, matching.RequirementSet{Complete: true})},
+			{
+				Unit: "row-1", Done: true,
+				Input: marshalRead(t, matching.Line{Ref: "source-1", Raw: "License"}),
+				Output: marshalRead(t, matching.LineMatch{State: "matched", Quote: &matching.Quote{
+					Total: price, Components: []matching.Component{{
+						SKU: "STALE-SKU", Name: "Stale price", Quantity: 1, Price: &price, Sum: price,
+					}},
+				}}),
+			},
+		},
+		},
+	}
+	manager := NewTenderReadManager(store, entities.ProcurementFixtureSettings{})
+
+	detail, found, err := manager.Get(t.Context(), now, fixtureID(procedure.Key, ""))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "processing", detail.Status)
+	require.Equal(t, "not_started", detail.QuotePrep)
+	require.Empty(t, detail.Proposal.System.Rows)
+	for _, item := range detail.Items {
+		require.Nil(t, item.CatalogMatch)
+	}
 }
 
 func TestTenderQuotePrepUsesQualificationEvidenceCeiling(t *testing.T) {

@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"regexp"
-	"strconv"
-	"strings"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 )
 
 type tenderReadBaseRow struct {
@@ -176,7 +174,7 @@ func (s *Storage) readTenderProcedures(
 		}
 		for _, admission := range admissionUnits(procedure.Admissions) {
 			facts := procedure.Facts[admission.LotID]
-			facts.HasTechSpec = tenderHasTechSpec(procedure.Card, procedureMeta.documents, admission.LotID)
+			facts.HasTechSpec = qualification.HasTechSpec(procedure.Card, procedureMeta.documents, admission.LotID)
 			procedure.Facts[admission.LotID] = facts
 		}
 	}
@@ -450,9 +448,10 @@ func tenderMatchProjection(
 	if err := json.Unmarshal(rows[0].Output, &requirements); err != nil {
 		return projection, facts, err
 	}
-	facts = tenderFacts(requirements.LotFacts)
+	facts = matching.CommercialFacts(requirements.LotFacts)
 	partial := tenderPartialAllowed(requirements)
 	ready, lines := true, 0
+	vatUnconfirmed := false
 	total := new(big.Rat)
 	for _, row := range rows[1:] {
 		if !row.Done || row.Reason != "" {
@@ -476,10 +475,10 @@ func tenderMatchProjection(
 			if component.Price == nil {
 				return projection, facts, fmt.Errorf("matched row %s has an unpriced component", row.Unit)
 			}
-			if component.HasVAT == nil || !*component.HasVAT {
-				projection.CatalogVATUnconfirmed = true
-			}
 			lines++
+		}
+		if matching.QuoteVATUnconfirmed(result.Quote) {
+			vatUnconfirmed = true
 		}
 		value, ok := new(big.Rat).SetString(result.Quote.Total)
 		if !ok {
@@ -490,6 +489,7 @@ func tenderMatchProjection(
 	if ready && lines > 0 {
 		projection.Ready = true
 		projection.DraftTotal = total.FloatString(2)
+		projection.CatalogVATUnconfirmed = vatUnconfirmed
 	}
 	return projection, facts, nil
 }
@@ -508,50 +508,6 @@ func tenderPartialAllowed(requirements matching.RequirementSet) bool {
 	return allowed
 }
 
-var readInteger = regexp.MustCompile(`[0-9]+`)
-
-func tenderFacts(values []matching.Fact) entities.ProcurementReadFacts {
-	facts := entities.ProcurementReadFacts{PaymentKind: "unknown", ContractFormat: "unknown"}
-	for _, fact := range values {
-		value := strings.TrimSpace(fact.Value)
-		normalized := strings.ToLower(strings.ReplaceAll(value, "ё", "е"))
-		switch fact.Field {
-		case "payment":
-			facts.PaymentTerms = stringValue(value)
-			switch {
-			case strings.Contains(normalized, "предоплат"):
-				facts.PaymentKind = "prepay"
-			case strings.Contains(normalized, "постоплат"), strings.Contains(normalized, "после оплат"):
-				facts.PaymentKind = "postpay"
-			case strings.Contains(normalized, "част") && strings.Contains(normalized, "оплат"):
-				facts.PaymentKind = "mixed"
-			}
-			facts.PaymentDays = firstPositiveInt(normalized)
-		case "delivery":
-			facts.RequiredDeliveryDays = firstPositiveInt(normalized)
-		case "quote_validity":
-			facts.OfferValidityDays = firstPositiveInt(normalized)
-		}
-	}
-	return facts
-}
-
-func firstPositiveInt(value string) *int {
-	raw := readInteger.FindString(value)
-	parsed, err := strconv.Atoi(raw)
-	if err != nil || parsed <= 0 {
-		return nil
-	}
-	return &parsed
-}
-
-func stringValue(value string) *string {
-	if value == "" {
-		return nil
-	}
-	return &value
-}
-
 func (s *Storage) projectTenderVendors(
 	ctx context.Context,
 	procedures map[entities.ProcurementKey]*entities.ProcurementReadProcedure,
@@ -561,21 +517,9 @@ func (s *Storage) projectTenderVendors(
 	externalID string,
 ) error {
 
-	var vendors []tenderVendorRow
-	err := s.connection(ctx).SelectContext(ctx, &vendors, `
-		SELECT DISTINCT m.source, m.external_id, m.lot, m.version, m.scope, p.vendor_slug
-		FROM procurement_match m
-		JOIN procurement_match_work w USING (source, external_id, lot)
-		CROSS JOIN LATERAL jsonb_array_elements(
-			coalesce(w.output->'quote'->'components', '[]'::JSONB)
-		) AS component
-		JOIN catalog_products p ON p.product_id = (component->>'productId')::INT8
-		WHERE w.done AND w.reason = '' AND p.vendor_slug <> ''
-		  AND ($1 = '' OR (m.source, m.external_id) = ($1, $2))
-		ORDER BY m.source, m.external_id, m.lot, p.vendor_slug
-	`, source, externalID)
+	vendors, err := s.readTenderVendors(ctx, source, externalID)
 	if err != nil {
-		return fmt.Errorf("projecting tender vendors: %w", err)
+		return err
 	}
 	strict := generation != "" && settings.MatchingPipeline != "" && settings.QualificationVersion != ""
 	wantScope := matching.Digest(settings.MatchingPipeline, settings.QualificationVersion, generation)
@@ -598,37 +542,29 @@ func (s *Storage) projectTenderVendors(
 	return nil
 }
 
-var techSpecName = regexp.MustCompile(`(^|[^[:alnum:]])тз([^[:alnum:]]|$)`)
+func (s *Storage) readTenderVendors(
+	ctx context.Context,
+	source string,
+	externalID string,
+) ([]tenderVendorRow, error) {
 
-func tenderHasTechSpec(
-	card entities.ProcurementCard,
-	documents []entities.QualificationDocument,
-	lot string,
-) *bool {
-
-	known := true
-	considered := 0
-	for _, document := range documents {
-		if document.File.LotID != "" && document.File.LotID != lot {
-			continue
-		}
-		considered++
-		name := strings.ToLower(strings.ReplaceAll(document.File.Name, "ё", "е"))
-		if strings.Contains(name, "техническ") || strings.Contains(name, "техзадан") ||
-			techSpecName.MatchString(name) {
-
-			value := true
-			return &value
-		}
-		if document.State != "ready" {
-			known = false
-		}
+	var vendors []tenderVendorRow
+	err := s.connection(ctx).SelectContext(ctx, &vendors, `
+		SELECT DISTINCT m.source, m.external_id, m.lot, m.version, m.scope, p.vendor_slug
+		FROM procurement_match m
+		JOIN procurement_match_work w USING (source, external_id, lot)
+		CROSS JOIN LATERAL jsonb_array_elements(
+			coalesce(w.output->'quote'->'components', '[]'::JSONB)
+		) AS component
+		JOIN catalog_products p ON p.product_id = (component->>'productId')::INT8
+		WHERE w.done AND w.reason = '' AND p.vendor_slug <> ''
+		  AND ($1 = '' OR (m.source, m.external_id) = ($1, $2))
+		ORDER BY m.source, m.external_id, m.lot, p.vendor_slug
+	`, source, externalID)
+	if err != nil {
+		return nil, fmt.Errorf("projecting tender vendors: %w", err)
 	}
-	if !known || !card.AttachmentsComplete || (len(card.Files) > 0 && considered == 0) {
-		return nil
-	}
-	value := false
-	return &value
+	return vendors, nil
 }
 
 func admissionUnits(admissions []entities.QualificationAdmission) []entities.QualificationAdmission {
