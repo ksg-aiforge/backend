@@ -408,3 +408,52 @@ func TestQualificationRetainsVerdictDuringAttachmentRecheck(t *testing.T) {
 	require.Nil(t, returned.Documents[0].Object)
 	require.Empty(t, admissions)
 }
+
+func TestQualificationRequeuesHistoricalTruncatedVerdicts(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	origin := "qualification-" + rand.Text()
+	t.Cleanup(func() {
+		_, err := db.db.ExecContext(context.Background(), "DELETE FROM procurement WHERE source=$1", origin)
+		require.NoError(t, err)
+	})
+	for _, tc := range []struct {
+		id     string
+		reason entities.QualificationReasonCode
+		ready  bool
+		retry  bool
+	}{
+		{id: "truncated", reason: entities.QualificationTruncatedEvidence, ready: true, retry: true},
+		{id: "complete-review", reason: entities.QualificationMissingEvidence, ready: true},
+		{id: "import-pending", reason: entities.QualificationTruncatedEvidence},
+	} {
+		_, err := db.db.ExecContext(ctx, `
+			INSERT INTO procurement (source, external_id, number, summary, status)
+			VALUES ($1,$2,$2,'{}','open')
+		`, origin, tc.id)
+		require.NoError(t, err)
+		_, err = db.db.ExecContext(ctx, `
+			INSERT INTO procurement_qualification (source, external_id, input_version, pipeline_version, admission)
+			VALUES ($1,$2,'same-input','same-pipeline',
+				jsonb_build_array(jsonb_build_object('state','review','conditions',
+					jsonb_build_array(jsonb_build_object('reasonCode',$3::STRING)))))
+		`, origin, tc.id, string(tc.reason))
+		require.NoError(t, err)
+		input := entities.QualificationInput{
+			Key: entities.ProcurementKey{Source: origin, ExternalID: tc.id}, Version: "same-input",
+			PipelineVersion: "same-pipeline",
+		}
+		if tc.ready {
+			input.CardVersion = "card"
+		}
+		for range 2 {
+			require.NoError(t, db.scheduleQualificationInput(ctx, input))
+		}
+		var queued bool
+		require.NoError(t, db.db.GetContext(ctx, &queued, `
+			SELECT retry_at IS NOT NULL AND admission IS NULL FROM procurement_qualification
+			WHERE (source,external_id)=($1,$2)
+		`, origin, tc.id))
+		require.Equal(t, tc.retry, queued, tc.id)
+	}
+}

@@ -127,7 +127,6 @@ func TestSubmissionListAndAlternatives(t *testing.T) {
 func TestEvidenceKeepsUnscopedLotAmbiguousAcrossFragments(t *testing.T) {
 	var builder evidenceBuilder
 	builder.result.Complete = true
-	builder.budget = evidenceMaxBytes
 	builder.add("notice", "v1", "", "Лот № 2\n"+strings.Repeat("Описание. ", 350)+
 		"\nЗаявка должна содержать декларацию о соответствии.")
 	require.Len(t, builder.result.Fragments, 3)
@@ -140,8 +139,11 @@ func TestEvidenceKeepsUnscopedLotAmbiguousAcrossFragments(t *testing.T) {
 func TestEvidenceDoesNotTreatSplitPriceAsCompleteAmount(t *testing.T) {
 	var builder evidenceBuilder
 	builder.result.Complete = true
-	builder.budget = len("НМЦ: 1 000 000 руб.")
-	builder.add("notice", "v1", "", "НМЦ: 1 000 000 руб. 01 коп.")
+	pricePrefix := "НМЦ: 1 000 000 руб."
+	pad := strings.Repeat("x", fragmentMaxBytes-len(pricePrefix)-1)
+	builder.add("notice", "v1", "", pad+"\n"+pricePrefix+" 01 коп.")
+	require.Len(t, builder.result.Fragments, 2)
+	require.True(t, builder.result.Fragments[0].endsMidLine)
 	got := ApplyFindings(CheckCard(entities.ProcurementCard{}, time.Time{}), builder.result, nil)
 	require.Equal(t, entities.QualificationUnknown, got.Conditions[nmcIndex].Verdict)
 }

@@ -11,7 +11,6 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/entities"
 )
 
-const evidenceMaxBytes = 32000
 const fragmentMaxBytes = 2400
 const cardTitleSource = "card.title"
 
@@ -37,13 +36,12 @@ type EvidenceFragment struct {
 }
 
 type EvidenceSet struct {
-	Fragments []EvidenceFragment               `json:"fragments"`
-	Complete  bool                             `json:"complete"`
-	Issue     entities.QualificationReasonCode `json:"-"`
+	Fragments []EvidenceFragment `json:"fragments"`
+	Complete  bool               `json:"complete"`
 }
 
 func BuildEvidence(input entities.QualificationInput, texts []DocumentText) EvidenceSet {
-	builder := evidenceBuilder{result: EvidenceSet{Complete: input.CardVersion != ""}, budget: evidenceMaxBytes}
+	builder := evidenceBuilder{result: EvidenceSet{Complete: input.CardVersion != ""}}
 	builder.add(cardTitleSource, input.CardVersion, "", input.Card.Title)
 	builder.add("card.kind", input.CardVersion, "", input.Card.Kind)
 	names := make([]string, 0, len(input.Card.Properties))
@@ -64,7 +62,7 @@ func BuildEvidence(input entities.QualificationInput, texts []DocumentText) Evid
 	}
 	for _, doc := range texts {
 		if doc.File.Object == nil || doc.Limited || strings.TrimSpace(doc.Text) == "" {
-			builder.incomplete(entities.QualificationIncompleteSource)
+			builder.result.Complete = false
 		}
 		if doc.File.Object != nil {
 			from := len(builder.result.Fragments)
@@ -75,31 +73,26 @@ func BuildEvidence(input entities.QualificationInput, texts []DocumentText) Evid
 		}
 	}
 	if len(texts) != len(input.Documents) {
-		builder.incomplete(entities.QualificationIncompleteSource)
+		builder.result.Complete = false
 	}
 	return builder.result
 }
 
 type evidenceBuilder struct {
 	result EvidenceSet
-	budget int
 }
 
 func (b *evidenceBuilder) add(source, version, lot, text string) {
 	text = strings.TrimSpace(strings.ToValidUTF8(text, " "))
 	ambiguousLot := lot == "" && namedLot.MatchString(text)
 	if ambiguousLot {
-		b.incomplete(entities.QualificationIncompleteSource)
+		b.result.Complete = false
 	}
 	startsMidLine := false
 	for len(text) > 0 {
-		size := min(len(text), b.budget, fragmentMaxBytes)
+		size := min(len(text), fragmentMaxBytes)
 		for size < len(text) && size > 0 && !utf8.RuneStart(text[size]) {
 			size--
-		}
-		if size == 0 {
-			b.incomplete(entities.QualificationTruncatedEvidence)
-			return
 		}
 		if size < len(text) {
 			if boundary := strings.LastIndexAny(text[:size], "\n "); boundary > size/2 {
@@ -114,15 +107,7 @@ func (b *evidenceBuilder) add(source, version, lot, text string) {
 			ambiguousLot: ambiguousLot, startsMidLine: startsMidLine, endsMidLine: endsMidLine,
 		})
 		startsMidLine = endsMidLine
-		b.budget -= size
 		text = strings.TrimSpace(text[size:])
-	}
-}
-
-func (b *evidenceBuilder) incomplete(reason entities.QualificationReasonCode) {
-	b.result.Complete = false
-	if b.result.Issue == "" || reason == entities.QualificationTruncatedEvidence {
-		b.result.Issue = reason
 	}
 }
 

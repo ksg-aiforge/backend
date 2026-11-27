@@ -79,6 +79,8 @@ func (s *Storage) scheduleQualificationInput(ctx context.Context, input entities
 		   OR procurement_qualification.pipeline_version <> excluded.pipeline_version
 		   OR ($5 AND procurement_qualification.retry_at IS NULL
 		          AND procurement_qualification.admission IS NULL AND procurement_qualification.attempts = 0)
+		   OR ($5 AND (procurement_qualification.lease_until IS NULL OR procurement_qualification.lease_until <= now())
+		          AND procurement_qualification.admission @> '[{"conditions":[{"reasonCode":"truncated_evidence"}]}]'::JSONB)
 		   OR (NOT $5 AND procurement_qualification.retry_at IS NOT NULL)
 	`, input.Key.Source, input.Key.ExternalID, input.Version, input.PipelineVersion, ready)
 	if err != nil {

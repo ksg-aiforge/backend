@@ -104,12 +104,8 @@ func (m *QualificationManager) qualifyUnit(
 		modelOK = m.assessEvidence(ctx, &facts, evidence)
 	} else {
 		facts = qualification.ApplyFindings(facts, evidence, nil)
-		if evidence.Issue == entities.QualificationTruncatedEvidence {
-			describeUnknown(&facts, evidence.Issue, " Часть текста не вошла в объём проверки.")
-		} else {
-			describeUnknown(&facts, entities.QualificationIncompleteSource,
-				" Часть источников недоступна или прочитана не полностью.")
-		}
+		describeUnknown(&facts, entities.QualificationIncompleteSource,
+			" Часть источников недоступна или прочитана не полностью.")
 	}
 	result := qualification.Decide(facts)
 	if !evidence.Complete && result.State == entities.QualificationAdmitted {

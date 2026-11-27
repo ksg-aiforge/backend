@@ -181,6 +181,7 @@ func TestQualificationReadsHistoricalPartialMatrix(t *testing.T) {
 func TestQualificationDistinguishesEvidenceGapsAndModelFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name, text, quote string
+		tail              string
 		limited, failed   bool
 		want              entities.QualificationReasonCode
 	}{
@@ -191,8 +192,10 @@ func TestQualificationDistinguishesEvidenceGapsAndModelFailures(t *testing.T) {
 			name: "unavailable source", limited: true, want: entities.QualificationIncompleteSource,
 		},
 		{
-			name: "truncated evidence", text: strings.Repeat("Вводные сведения. ", 4000),
-			want: entities.QualificationTruncatedEvidence,
+			name: "long evidence reaches the model", failed: true,
+			text: strings.Repeat("Вводные сведения. ", 4000) + "\nПоследнее условие в приложении.",
+			tail: "Последнее условие в приложении.",
+			want: entities.QualificationModelError,
 		},
 		{
 			name: "unverified finding", text: "Текст приложения", quote: "Цитата отсутствует в источнике.",
@@ -222,6 +225,11 @@ func TestQualificationDistinguishesEvidenceGapsAndModelFailures(t *testing.T) {
 				_ context.Context, req qualification.ModelRequest,
 			) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
 
+				if tc.tail != "" {
+					require.True(t, req.Evidence.Complete)
+					require.NotEmpty(t, req.Evidence.Fragments)
+					require.Contains(t, req.Evidence.Fragments[len(req.Evidence.Fragments)-1].Text, tc.tail)
+				}
 				if tc.failed {
 					return nil, qualification.ModelUsage{}, errors.New("fake model failure")
 				}
