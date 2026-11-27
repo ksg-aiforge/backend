@@ -1,0 +1,263 @@
+package b2bcenter
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strconv"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
+)
+
+func fixture(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile("testdata/" + name)
+	require.NoError(t, err)
+
+	return data
+}
+
+func newConnector(t *testing.T, handler http.Handler) *Connector {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	return New(server.Client(), endpoint)
+}
+
+func TestListWalksQueriesByCursor(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	body := fixture(t, "search-license.json")
+	connector := newConnector(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values := r.URL.Query()
+		if r.URL.Path != "/site/api/v1/market-search/" || values.Get("sort") != "date_desc" ||
+			values.Get("tab") != "actual" || values.Get("macro_trade_type") != "buy" ||
+			values.Get("page_size") != "20" || values.Has("page") {
+
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		queries = append(queries, values.Get("query"))
+		mu.Unlock()
+		_, _ = w.Write(body)
+	}))
+
+	cursor, pages := "", 0
+	for {
+		page, err := connector.List(t.Context(), source.ListQuery{Mode: entities.ProcurementPollIncremental, Cursor: cursor})
+		require.NoError(t, err)
+		pages++
+		require.Len(t, page.Observations, 20)
+		if page.End {
+			require.Empty(t, page.NextCursor)
+			break
+		}
+		require.Equal(t, strconv.Itoa(pages), page.NextCursor)
+		cursor = page.NextCursor
+	}
+	require.Equal(t, searchQueries, queries)
+	require.Equal(t, source.Capabilities{StableCursor: true}, connector.Capabilities())
+}
+
+func TestListSummaryMapping(t *testing.T) {
+	connector := newConnector(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(fixture(t, "search-license.json"))
+	}))
+	page, err := connector.List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+
+	first := page.Observations[0]
+	require.Equal(t, entities.ProcurementKey{Source: ID, ExternalID: "4701015"}, first.Key)
+	require.Equal(t, "4701015", first.Number)
+	require.Equal(t, "Выбор поставщика лицензий, услуг технической поддержки, поверки оборудования для Х5", first.Title)
+	require.Equal(t, `ПАО "КОРПОРАТИВНЫЙ ЦЕНТР ИКС 5"`, first.CustomerName)
+	require.Equal(t, connector.endpoint.String()+"/app/market-next/vybor-postavshchika-litsenzii-uslug-tekhnicheskoi-podderzhki-poverki/tender-4701015/", first.CardURL)
+	require.Equal(t, first.CardURL, first.URL)
+	require.Equal(t, "2026-11-27T14:21:00Z", first.PublishedAt.Format("2006-01-02T15:04:05Z07:00"))
+	require.Equal(t, "2026-12-04T13:00:00Z", first.Deadline.Format("2006-01-02T15:04:05Z07:00"))
+	for _, record := range page.Observations {
+		require.NotContains(t, record.Title, "<mark>")
+		require.NotContains(t, record.CardURL, "#")
+	}
+}
+
+func TestListDeduplicatesAndRejectsInvalid(t *testing.T) {
+	responses := map[string]string{
+		"": `{"trades":[
+			{"trade_id":7,"description":"A","url":"/market/a/tender-7/#btid=1","date_published":"01.12.2026 10:00","date_actual":"02.12.2020 10:00"},
+			{"trade_id":7,"description":"A","url":"/market/a/tender-7/"}]}`,
+		"1": `{"trades":[{"trade_id":8,"description":"B","url":"/market/a/tender-9/"}]}`,
+		"2": `{"trades":null}`,
+		"3": `not json`,
+	}
+	connector := newConnector(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for index, body := range responses {
+			if index == "" && r.URL.Query().Get("query") == searchQueries[0] ||
+				index != "" && r.URL.Query().Get("query") == searchQueries[atoi(t, index)] {
+
+				_, _ = w.Write([]byte(body))
+			}
+		}
+	}))
+
+	page, err := connector.List(t.Context(), source.ListQuery{})
+	require.NoError(t, err)
+	require.Len(t, page.Observations, 1)
+	// Deadline in the past: not claimed as open before the card confirms the stage.
+	require.Equal(t, entities.ProcurementStatusUnknown, page.Observations[0].Status)
+
+	for _, cursor := range []string{"1", "2", "3"} {
+		_, err = connector.List(t.Context(), source.ListQuery{Cursor: cursor})
+		require.Error(t, err, cursor)
+	}
+	for _, cursor := range []string{"x", "-1", strconv.Itoa(len(searchQueries))} {
+		_, err = connector.List(t.Context(), source.ListQuery{Cursor: cursor})
+		require.ErrorContains(t, err, "invalid B2B-Center query cursor", cursor)
+	}
+}
+
+func atoi(t *testing.T, value string) int {
+	t.Helper()
+	number, err := strconv.Atoi(value)
+	require.NoError(t, err)
+
+	return number
+}
+
+func TestListPropagatesHTTPError(t *testing.T) {
+	connector := newConnector(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	_, err := connector.List(t.Context(), source.ListQuery{})
+	var response *source.HTTPError
+	require.ErrorAs(t, err, &response)
+	require.Equal(t, http.StatusTooManyRequests, response.Status)
+}
+
+func cardHandler(t *testing.T, classic bool) http.Handler {
+	t.Helper()
+	handler := http.NewServeMux()
+	if classic {
+		handler.HandleFunc("GET /market/slug/tender-4700941/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("action") == "positions" {
+				_, _ = w.Write(fixture(t, "tender-classic-positions.html"))
+				return
+			}
+			_, _ = w.Write(fixture(t, "tender-classic.html"))
+		})
+		return handler
+	}
+	handler.HandleFunc("GET /app/market-next/slug/tender-4701015/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(fixture(t, "tender-next.html"))
+	})
+	handler.HandleFunc("GET /app/market-next/slug/tender-4701015/positions/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(fixture(t, "tender-next-positions.html"))
+	})
+
+	return handler
+}
+
+func TestClassicCard(t *testing.T) {
+	connector := newConnector(t, cardHandler(t, true))
+	cardURL := connector.endpoint.String() + "/market/slug/tender-4700941/#btid=2"
+	key := entities.ProcurementKey{Source: ID, ExternalID: "4700941"}
+	card, err := connector.Card(t.Context(), source.CardQuery{Key: key, CardURL: cardURL})
+	require.NoError(t, err)
+
+	record := card.Record
+	require.False(t, card.Partial)
+	require.Len(t, card.Raw, 2)
+	require.Equal(t, key, record.Key)
+	require.Equal(t, "4700941", record.Number)
+	require.Equal(t, "Запрос предложений", record.Kind)
+	require.Equal(t, `Поставка ПО (Право на использование программы для ЭВМ "Платформа nanoCAD 26")`, record.Title)
+	require.Contains(t, record.Properties["description"], "Аналоги КАТЕГОРИЧЕСКИ не рассматриваем.")
+	require.Equal(t, `ООО "БЭСТ ПРАЙС"`, record.Organizer.Name)
+	require.Empty(t, record.Organizer.INN)
+	require.Equal(t, "активно", record.OriginalStatus)
+	require.Equal(t, entities.ProcurementStatusOpen, record.Status)
+	require.Equal(t, "2026-11-27T14:43:00Z", record.PublishedAt.Format("2006-01-02T15:04:05Z07:00"))
+	require.Equal(t, "2026-12-01T09:00:00Z", record.Deadline.Format("2006-01-02T15:04:05Z07:00"))
+	require.NotNil(t, record.UpdatedAt)
+	require.Nil(t, record.Price, "no price is published for this procedure")
+	require.Equal(t, "RUB", record.Currency)
+	require.Equal(t, "Срок поставки: до 14 к.д.", record.Properties["deliveryTerms"])
+	require.True(t, record.AttachmentsComplete)
+	require.Empty(t, record.Files)
+
+	require.Len(t, record.Lots, 1)
+	require.Equal(t, []string{"г. Москва, ул. Щепкина, д. 33"}, record.Lots[0].DeliveryPlaces)
+	require.Len(t, record.Lots[0].Items, 1)
+	item := record.Lots[0].Items[0]
+	require.Equal(t, "Штука", item.Unit)
+	require.Equal(t, "1", *item.Quantity)
+	require.Contains(t, item.Name, "nanoCAD 26")
+}
+
+func TestNextCard(t *testing.T) {
+	connector := newConnector(t, cardHandler(t, false))
+	key := entities.ProcurementKey{Source: ID, ExternalID: "4701015"}
+	card, err := connector.Card(t.Context(), source.CardQuery{
+		Key: key, CardURL: connector.endpoint.String() + "/app/market-next/slug/tender-4701015/",
+	})
+	require.NoError(t, err)
+
+	record := card.Record
+	require.Equal(t, "Выбор поставщика лицензий, услуг технической поддержки, поверки оборудования для Х5", record.Title)
+	require.Equal(t, `ПАО "КОРПОРАТИВНЫЙ ЦЕНТР ИКС 5"`, record.Organizer.Name)
+	require.Equal(t, "Приём заявок", record.OriginalStatus)
+	require.Equal(t, entities.ProcurementStatusOpen, record.Status)
+	require.Equal(t, "2026-11-27T14:21:00Z", record.PublishedAt.Format("2006-01-02T15:04:05Z07:00"))
+	require.Equal(t, "2026-12-04T13:00:00Z", record.Deadline.Format("2006-01-02T15:04:05Z07:00"))
+	require.Nil(t, record.Price)
+	require.Contains(t, record.Lots[0].DeliveryPlaces[0], "СРЕДНЯЯ КАЛИТНИКОВСКАЯ")
+	require.Len(t, record.Lots[0].Items, 7)
+	require.Equal(t, "5482981", record.Lots[0].Items[0].ID)
+	require.Equal(t, "2", *record.Lots[0].Items[4].Quantity)
+	require.Equal(t, "Услуга", record.Lots[0].Items[5].Unit)
+	require.NotContains(t, record.Properties, "positionsTotal")
+}
+
+func TestCardRejectsOtherProcedureAndForeignURL(t *testing.T) {
+	connector := newConnector(t, cardHandler(t, true))
+	base := connector.endpoint.String()
+	key := entities.ProcurementKey{Source: ID, ExternalID: "4700941"}
+
+	_, err := connector.Card(t.Context(), source.CardQuery{Key: key})
+	require.Error(t, err)
+	_, err = connector.Card(t.Context(), source.CardQuery{Key: key, CardURL: "https://example.org/market/slug/tender-4700941/"})
+	require.Error(t, err)
+	other := entities.ProcurementKey{Source: ID, ExternalID: "1"}
+	_, err = connector.Card(t.Context(), source.CardQuery{Key: other, CardURL: base + "/market/slug/tender-4700941/"})
+	require.Error(t, err)
+}
+
+func TestStatusAndAmounts(t *testing.T) {
+	require.Equal(t, entities.ProcurementStatusClosed, normalizeStatus("Завершена"))
+	require.Equal(t, entities.ProcurementStatusClosed, normalizeStatus("Рассмотрение"))
+	require.Equal(t, entities.ProcurementStatusOpen, normalizeStatus("Приём заявок"))
+	require.Equal(t, entities.ProcurementStatusUnknown, normalizeStatus("что-то новое"))
+	require.Equal(t, entities.ProcurementStatusUnknown, normalizeStatus(""))
+
+	require.Equal(t, "493314.32", parseAmount("493 314,32 ₽"))
+	require.Empty(t, parseAmount("Без указания цены"))
+	require.Empty(t, parseAmount("Не указана, ₽"))
+}
+
+func TestAttachmentNotAvailablePublicly(t *testing.T) {
+	_, err := New(http.DefaultClient, &url.URL{Scheme: "https", Host: "example.org"}).Attachment(
+		t.Context(), source.AttachmentRequest{},
+	)
+	require.ErrorIs(t, err, source.ErrAttachmentURLUnavailable)
+	require.ErrorContains(t, err, "not available publicly")
+}

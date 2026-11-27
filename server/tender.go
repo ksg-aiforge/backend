@@ -141,7 +141,7 @@ func validateTenderValues(request *procurementv1.ListTendersRequest) error {
 		return errors.New("nmcMin cannot exceed nmcMax")
 	}
 	if err := validateValues("source", request.GetSource(), []string{
-		"tektorg", "click", "bidzaar", "rts", "mosreg", "sber", "roseltorg", "fabrikant",
+		"tektorg", "click", "bidzaar", "rts", "mosreg", "sber", "roseltorg", "fabrikant", "b2bcenter",
 	}); err != nil {
 		return err
 	}

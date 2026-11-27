@@ -14,7 +14,7 @@ import (
 )
 
 func TestAllSourcesRegistered(t *testing.T) {
-	ids := []string{"tektorg", "mosreg", "clickmarket", "sberb2b", "bidzaar", "roseltorg", "fabrikant", "rts"}
+	ids := []string{"tektorg", "mosreg", "clickmarket", "sberb2b", "bidzaar", "roseltorg", "fabrikant", "rts", "b2bcenter"}
 	for _, id := range ids {
 		t.Run(id, func(t *testing.T) {
 			result, err := newSource(SourceConfig{ID: id})
@@ -26,7 +26,7 @@ func TestAllSourcesRegistered(t *testing.T) {
 
 func TestAgentRequiresEverySourceByDefault(t *testing.T) {
 	partial := ProcurementConfig{Sources: []SourceConfig{{ID: "tektorg"}}}
-	require.ErrorContains(t, validateSources(partial), "all eight sources")
+	require.ErrorContains(t, validateSources(partial), "all nine sources")
 	partial.AllowPartialSources = true
 	require.NoError(t, validateSources(partial))
 }
