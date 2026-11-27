@@ -70,14 +70,16 @@ type TenderReadQuery struct {
 	Sort            TenderSort
 	Page            int
 	PageSize        int
+	PageToken       string
 }
 
 type TenderReadResult struct {
-	Items     []TenderSummary
-	Total     int
-	UpdatedAt time.Time
-	Sources   []TenderSourceStatus
-	Now       time.Time
+	Items         []TenderSummary
+	Total         int
+	UpdatedAt     time.Time
+	Sources       []TenderSourceStatus
+	Now           time.Time
+	NextPageToken string
 }
 
 type TenderSourceStatus struct {
