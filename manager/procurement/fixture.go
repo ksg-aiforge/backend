@@ -3,8 +3,10 @@ package procurement
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -14,7 +16,12 @@ import (
 // FixtureStore reads a consistent snapshot that can be rendered by the frontend mock adapter.
 type FixtureStore interface {
 	RunInReadTx(context.Context, func(context.Context) error) error
-	ReadFixtures(context.Context, entities.ProcurementFixtureSettings, time.Time, int) ([]entities.ProcurementFixtureRecord, error)
+	ReadFixtures(
+		context.Context,
+		entities.ProcurementFixtureSettings,
+		time.Time,
+		int,
+	) ([]entities.ProcurementFixtureRecord, error)
 }
 
 // FixtureRecord deliberately keeps stored qualification and matching data separate from presentation.
@@ -51,7 +58,7 @@ type FixtureTender struct {
 	QuotePrep             string             `json:"quotePrep"`
 	Items                 []FixtureItem      `json:"items,omitempty"`
 	Files                 []FixtureFileRef   `json:"files,omitempty"`
-	QuoteDraft            *FixtureQuoteDraft `json:"quoteDraft,omitempty"`
+	QuoteDraft            *FixtureQuoteDraft `json:"quoteDraft"`
 	Admission             FixtureAdmission   `json:"admission"`
 }
 
@@ -102,6 +109,7 @@ type FixtureQuoteDraft struct {
 }
 
 type FixtureQuoteLine struct {
+	SKU      string  `json:"sku"`
 	Name     string  `json:"name"`
 	Qty      int64   `json:"qty"`
 	PriceRub float64 `json:"priceRub"`
@@ -125,13 +133,28 @@ type FixtureExporter struct {
 	settings entities.ProcurementFixtureSettings
 }
 
-func NewFixtureExporter(store FixtureStore, settings entities.ProcurementFixtureSettings) *FixtureExporter {
+const (
+	fixtureAbsent      = "absent"
+	fixtureUnknown     = "unknown"
+	fixtureClickmarket = "clickmarket"
+)
+
+func NewFixtureExporter(
+	store FixtureStore,
+	settings entities.ProcurementFixtureSettings,
+) *FixtureExporter {
+
 	return &FixtureExporter{store: store, settings: settings}
 }
 
-func (e *FixtureExporter) Export(ctx context.Context, snapshotAt time.Time, limit int) (FixtureFile, error) {
+func (e *FixtureExporter) Export(
+	ctx context.Context,
+	snapshotAt time.Time,
+	limit int,
+) (FixtureFile, error) {
+
 	if limit <= 0 {
-		return FixtureFile{}, fmt.Errorf("fixture export limit must be positive")
+		return FixtureFile{}, errors.New("fixture export limit must be positive")
 	}
 	result := FixtureFile{SnapshotAt: snapshotAt.UTC(), Items: []FixtureTender{}}
 	err := e.store.RunInReadTx(ctx, func(txCtx context.Context) error {
@@ -156,43 +179,89 @@ func (e *FixtureExporter) Export(ctx context.Context, snapshotAt time.Time, limi
 }
 
 func fixtureTender(record FixtureRecord) (FixtureTender, error) {
-	card := record.Input.Card
+	card := fixtureUnit(record.Input.Card, record.Admission.LotID)
 	if card.Deadline == nil {
-		return FixtureTender{}, fmt.Errorf("fixture %s/%s has no deadline", card.Key.Source, card.Key.ExternalID)
+		return FixtureTender{}, fmt.Errorf(
+			"fixture %s/%s has no deadline",
+			card.Key.Source,
+			card.Key.ExternalID,
+		)
 	}
 	match := MatchingResult{State: "not_started", Items: []MatchedItem{}}
 	if len(record.MatchRows) > 0 {
 		var err error
-		match, err = assembleMatch(record.MatchRows, qualification.MatchingCeiling(card, record.Admission))
+		match, err = assembleMatch(
+			record.MatchRows,
+			qualification.MatchingCeiling(card, record.Admission),
+		)
 		if err != nil {
 			return FixtureTender{}, fmt.Errorf("assembling saved matching result: %w", err)
 		}
 	}
-	nmc, err := fixtureNMC(card, record.Admission)
-	if err != nil {
-		return FixtureTender{}, err
-	}
-	items := fixtureItems(card, record.Admission.LotID, match)
-	quote, err := fixtureQuoteDraft(match.QuoteDraft)
+	nmc := fixtureNMC(card, record.Admission)
+	items := fixtureItems(card, "", match)
+	quote, hasQuote, err := fixtureQuoteDraft(match.QuoteDraft)
 	if err != nil {
 		return FixtureTender{}, err
 	}
 	lotNumber := fixtureLotNumber(card, record.Admission.LotID)
 	return FixtureTender{
-		ID:       fixtureID(card.Key, record.Admission.LotID),
-		Listings: []FixtureListing{{Source: fixtureSource(card.Key.Source), Number: card.Number, URL: fixtureURL(card)}},
-		Title:    fixtureTitle(card, record.Admission.LotID), Customer: FixtureCustomer{Name: fixtureCustomer(card).Name, INN: fixtureCustomer(card).INN},
-		NMC: nmc, PublishedAt: fixturePublishedAt(card, record.ObservedAt), DeadlineAt: card.Deadline.UTC(), DeadlineTZVerified: false,
-		MayExtend: false, Status: "new", Vendors: []string{}, Payment: FixturePayment{Kind: "unknown", Days: nil},
-		PaymentTerms: nil, ContractFormat: "unknown", HasTechSpec: nil, SMBOnly: fixtureSMBOnly(card),
-		SimplifiedSubmission: nil, SoftwareSubject: nil, LotNumber: lotNumber, OfferValidityDays: nil,
-		RequiredDeliveryDays: nil, DeliveryDaysConfirmed: nil, QuotePrep: match.State, Items: items,
-		Files: fixtureFiles(card, record.Admission.LotID), QuoteDraft: quote, Admission: fixtureAdmission(record.Admission),
+		ID: fixtureID(card.Key, record.Admission.LotID),
+		Listings: []FixtureListing{
+			{Source: fixtureSource(card.Key.Source), Number: card.Number, URL: fixtureURL(card)},
+		},
+		Title: fixtureTitle(card, record.Admission.LotID),
+		Customer: FixtureCustomer{
+			Name: fixtureCustomer(record.Input.Card, record.Admission.LotID).Name,
+			INN:  fixtureCustomer(record.Input.Card, record.Admission.LotID).INN,
+		},
+		NMC:                   nmc,
+		PublishedAt:           fixturePublishedAt(card, record.ObservedAt),
+		DeadlineAt:            card.Deadline.UTC(),
+		DeadlineTZVerified:    false,
+		MayExtend:             false,
+		Status:                "new",
+		Vendors:               []string{},
+		Payment:               FixturePayment{Kind: fixtureUnknown, Days: nil},
+		PaymentTerms:          nil,
+		ContractFormat:        fixtureUnknown,
+		HasTechSpec:           nil,
+		SMBOnly:               fixtureSMBOnly(card),
+		SimplifiedSubmission:  nil,
+		SoftwareSubject:       nil,
+		LotNumber:             lotNumber,
+		OfferValidityDays:     nil,
+		RequiredDeliveryDays:  nil,
+		DeliveryDaysConfirmed: nil,
+		QuotePrep:             match.State,
+		Items:                 items,
+		Files: fixtureFiles(
+			card,
+			record.Admission.LotID,
+		), QuoteDraft: fixtureQuote(quote, hasQuote),
+		Admission: fixtureAdmission(record.Admission),
 	}, nil
 }
 
+func fixtureUnit(card entities.ProcurementCard, lotID string) entities.ProcurementCard {
+	if lotID == "" {
+		return card
+	}
+	for _, lot := range card.Lots {
+		if lot.ID != lotID {
+			continue
+		}
+		card.Lots = []entities.ProcurementLot{lot}
+		card.Title, card.InitialPrice, card.Price = lot.Subject, nil, lot.Price
+		return card
+	}
+	return card
+}
+
 func fixtureID(key entities.ProcurementKey, lot string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(key.Source + "\x1f" + key.ExternalID + "\x1f" + lot))
+	return base64.RawURLEncoding.EncodeToString(
+		[]byte(key.Source + "\x1f" + key.ExternalID + "\x1f" + lot),
+	)
 }
 
 func fixturePublishedAt(card entities.ProcurementCard, observedAt time.Time) time.Time {
@@ -204,7 +273,7 @@ func fixturePublishedAt(card entities.ProcurementCard, observedAt time.Time) tim
 
 func fixtureSource(source string) string {
 	switch source {
-	case "clickmarket":
+	case fixtureClickmarket:
 		return "click"
 	case "sberb2b":
 		return "sber"
@@ -220,7 +289,17 @@ func fixtureURL(card entities.ProcurementCard) string {
 	return card.URL
 }
 
-func fixtureCustomer(card entities.ProcurementCard) entities.ProcurementParty {
+func fixtureCustomer(card entities.ProcurementCard, lotID string) entities.ProcurementParty {
+	if lotID != "" {
+		for _, lot := range card.Lots {
+			if lot.ID == lotID && len(lot.Customers) > 0 {
+				return lot.Customers[0]
+			}
+		}
+	}
+	if card.CustomerName != "" {
+		return entities.ProcurementParty{Name: card.CustomerName}
+	}
 	if card.Organizer.Name != "" {
 		return card.Organizer
 	}
@@ -253,16 +332,47 @@ func fixtureLotNumber(card entities.ProcurementCard, lotID string) *string {
 	return &lotID
 }
 
-func fixtureNMC(card entities.ProcurementCard, admission entities.QualificationAdmission) (FixtureNMC, error) {
-	price := qualification.MatchingCeiling(card, admission)
+func fixtureNMC(
+	card entities.ProcurementCard,
+	admission entities.QualificationAdmission,
+) FixtureNMC {
+
+	price := card.Price
+	if price == nil {
+		price = card.InitialPrice
+	}
 	if price == nil || *price == "" {
-		return FixtureNMC{AmountRub: nil, State: "absent", VAT: "unknown"}, nil
+		return FixtureNMC{AmountRub: nil, State: fixtureAbsent, VAT: fixtureUnknown}
 	}
-	amount, err := strconv.ParseFloat(*price, 64)
+	if !fixtureRub(card.Currency) {
+		return FixtureNMC{AmountRub: nil, State: fixtureAbsent, VAT: fixtureUnknown}
+	}
+	amount, err := strconv.ParseFloat(
+		strings.ReplaceAll(strings.Join(strings.Fields(*price), ""), ",", "."),
+		64,
+	)
 	if err != nil || amount <= 0 {
-		return FixtureNMC{}, fmt.Errorf("parsing NMC %q: %w", *price, err)
+		return FixtureNMC{AmountRub: nil, State: fixtureAbsent, VAT: fixtureUnknown}
 	}
-	return FixtureNMC{AmountRub: &amount, State: "known", VAT: "unknown"}, nil
+	state := "unverified"
+	for _, condition := range admission.Conditions {
+		if condition.Code == entities.QualificationNMC &&
+			condition.Verdict == entities.QualificationYes {
+
+			state = "known"
+			break
+		}
+	}
+	return FixtureNMC{AmountRub: &amount, State: state, VAT: fixtureUnknown}
+}
+
+func fixtureRub(currency string) bool {
+	switch strings.ToLower(strings.TrimSpace(currency)) {
+	case "rub", "rur", "₽", "руб", "руб.", "российский рубль":
+		return true
+	default:
+		return false
+	}
 }
 
 func fixtureSMBOnly(card entities.ProcurementCard) *bool {
@@ -291,24 +401,16 @@ func fixtureItems(card entities.ProcurementCard, lotID string, match MatchingRes
 		}
 		result := FixtureItem{Name: item.Name, Qty: qty, Unit: item.Unit}
 		if item.CatalogMatch != nil && item.CatalogMatch.Price != nil {
-			price, err := item.CatalogMatch.Price.Float64()
-			if err == nil {
-				result.CatalogMatch = &FixtureCatalogMatch{SKU: item.CatalogMatch.SKU, Name: item.CatalogMatch.Name, PriceRub: price}
+			price, priceErr := item.CatalogMatch.Price.Float64()
+			if priceErr == nil {
+				result.CatalogMatch = &FixtureCatalogMatch{
+					SKU:      item.CatalogMatch.SKU,
+					Name:     item.CatalogMatch.Name,
+					PriceRub: price,
+				}
 			}
 		}
 		items = append(items, result)
-	}
-	if match.QuoteDraft != nil {
-		for _, line := range match.QuoteDraft.Lines {
-			price, err := line.Price.Float64()
-			if err != nil {
-				continue
-			}
-			items = append(items, FixtureItem{
-				Name: line.Name, Qty: float64(line.Qty),
-				CatalogMatch: &FixtureCatalogMatch{SKU: line.SKU, Name: line.Name, PriceRub: price},
-			})
-		}
 	}
 	if len(items) > 0 {
 		return items
@@ -327,32 +429,60 @@ func fixtureItems(card entities.ProcurementCard, lotID string, match MatchingRes
 	return items
 }
 
-func fixtureQuoteDraft(draft *QuoteDraft) (*FixtureQuoteDraft, error) {
+func fixtureQuoteDraft(draft *QuoteDraft) (FixtureQuoteDraft, bool, error) {
 	if draft == nil {
-		return nil, nil
+		return FixtureQuoteDraft{}, false, nil
 	}
 	total, err := draft.Total.Float64()
 	if err != nil {
-		return nil, fmt.Errorf("parsing matching draft total: %w", err)
+		return FixtureQuoteDraft{}, false, fmt.Errorf("parsing matching draft total: %w", err)
 	}
-	result := &FixtureQuoteDraft{Lines: make([]FixtureQuoteLine, 0, len(draft.Lines)), TotalRub: total, CreatedAt: draft.CreatedAt.UTC()}
+	result := &FixtureQuoteDraft{
+		Lines:     make([]FixtureQuoteLine, 0, len(draft.Lines)),
+		TotalRub:  total,
+		CreatedAt: draft.CreatedAt.UTC(),
+	}
 	for _, line := range draft.Lines {
 		price, parseErr := line.Price.Float64()
 		if parseErr != nil {
-			return nil, fmt.Errorf("parsing matching draft price: %w", parseErr)
+			return FixtureQuoteDraft{}, false, fmt.Errorf(
+				"parsing matching draft price: %w",
+				parseErr,
+			)
 		}
-		result.Lines = append(result.Lines, FixtureQuoteLine{Name: line.Name, Qty: line.Qty, PriceRub: price})
+		result.Lines = append(
+			result.Lines,
+			FixtureQuoteLine{SKU: line.SKU, Name: line.Name, Qty: line.Qty, PriceRub: price},
+		)
 	}
-	return result, nil
+	return *result, true, nil
+}
+
+func fixtureQuote(quote FixtureQuoteDraft, ok bool) *FixtureQuoteDraft {
+	if !ok {
+		return nil
+	}
+	return &quote
 }
 
 func fixtureAdmission(admission entities.QualificationAdmission) FixtureAdmission {
 	conditions := make([]FixtureCondition, 0, len(admission.Conditions))
 	for _, condition := range admission.Conditions {
-		conditions = append(conditions, FixtureCondition{Code: condition.Code, Verdict: string(condition.Verdict), Note: condition.Note})
+		conditions = append(
+			conditions,
+			FixtureCondition{
+				Code:    condition.Code,
+				Verdict: string(condition.Verdict),
+				Note:    condition.Note,
+			},
+		)
 	}
-	return FixtureAdmission{State: string(admission.State), Reason: admission.Reason, Conditions: conditions,
-		EvaluationState: string(admission.EvaluationState)}
+	return FixtureAdmission{
+		State:           string(admission.State),
+		Reason:          admission.Reason,
+		Conditions:      conditions,
+		EvaluationState: string(admission.EvaluationState),
+	}
 }
 
 func deref(value *string) string {

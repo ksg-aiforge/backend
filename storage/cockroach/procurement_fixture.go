@@ -13,31 +13,37 @@ import (
 )
 
 // ReadFixtures returns only current, still-open saved admissions. The caller owns the surrounding read transaction.
+//
+//nolint:gocognit // Cursor pagination and current-input filtering must share one snapshot.
 func (s *Storage) ReadFixtures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
 	snapshotAt time.Time,
 	limit int,
 ) ([]entities.ProcurementFixtureRecord, error) {
+
 	if limit <= 0 {
 		return nil, errors.New("fixture page size must be positive")
 	}
 	type candidate struct {
 		qualificationKey
+
 		ObservedAt time.Time `db:"last_seen"`
 	}
-	if settings.QualificationVersion == "" || settings.Index == "" || settings.MatchingPipeline == "" {
+	if settings.QualificationVersion == "" || settings.Index == "" ||
+		settings.MatchingPipeline == "" {
+
 		return nil, errors.New("fixture read settings are incomplete")
 	}
 	generation, err := s.IndexGeneration(ctx, settings.Index)
 	if err != nil {
 		return nil, fmt.Errorf("reading matching index generation: %w", err)
 	}
-	records := make([]entities.ProcurementFixtureRecord, 0, limit)
+	records := make([]entities.ProcurementFixtureRecord, 0, min(limit, 100))
 	cursor := qualificationKey{}
 	for len(records) < limit {
 		var candidates []candidate
-		err := s.connection(ctx).SelectContext(ctx, &candidates, `
+		selectErr := s.connection(ctx).SelectContext(ctx, &candidates, `
 			SELECT q.source, q.external_id, p.last_seen
 			FROM procurement_qualification q
 			JOIN procurement p USING (source, external_id)
@@ -47,19 +53,25 @@ func (s *Storage) ReadFixtures(
 			ORDER BY q.source, q.external_id
 			LIMIT $4
 		`, settings.QualificationVersion, cursor.Source, cursor.ExternalID, limit)
-		if err != nil {
-			return nil, fmt.Errorf("listing fixture candidates: %w", err)
+		if selectErr != nil {
+			return nil, fmt.Errorf("listing fixture candidates: %w", selectErr)
 		}
 		if len(candidates) == 0 {
 			break
 		}
 		for _, candidate := range candidates {
 			cursor = candidate.qualificationKey
-			input, err := s.qualificationInput(ctx, candidate.domain(), settings.QualificationVersion)
-			if err != nil {
-				return nil, err
+			input, inputErr := s.qualificationInput(
+				ctx,
+				candidate.domain(),
+				settings.QualificationVersion,
+			)
+			if inputErr != nil {
+				return nil, inputErr
 			}
-			if input.WaitingForImport() || input.Card.Deadline == nil || !input.Card.Deadline.After(snapshotAt) {
+			if input.WaitingForImport() || input.Card.Deadline == nil ||
+				!input.Card.Deadline.After(snapshotAt) {
+
 				continue
 			}
 
@@ -81,9 +93,14 @@ func (s *Storage) ReadFixtures(
 			for _, admission := range admissions {
 				if admission.State == entities.QualificationExcluded ||
 					admission.EvaluationState == entities.QualificationEvaluationPending {
+
 					continue
 				}
-				record := entities.ProcurementFixtureRecord{Input: input, Admission: admission, ObservedAt: candidate.ObservedAt}
+				record := entities.ProcurementFixtureRecord{
+					Input:      input,
+					Admission:  admission,
+					ObservedAt: candidate.ObservedAt,
+				}
 				if err = s.readFixtureMatch(ctx, &record, settings, generation); err != nil {
 					return nil, err
 				}
@@ -106,12 +123,22 @@ func (s *Storage) readFixtureMatch(
 	settings entities.ProcurementFixtureSettings,
 	generation string,
 ) error {
+
 	if generation == "" {
 		return nil
 	}
 	var version string
-	wantVersion := matching.Digest(record.Input.Version, settings.QualificationVersion, generation, settings.MatchingPipeline)
-	wantScope := matching.Digest(settings.MatchingPipeline, settings.QualificationVersion, generation)
+	wantVersion := matching.Digest(
+		record.Input.Version,
+		settings.QualificationVersion,
+		generation,
+		settings.MatchingPipeline,
+	)
+	wantScope := matching.Digest(
+		settings.MatchingPipeline,
+		settings.QualificationVersion,
+		generation,
+	)
 	err := s.connection(ctx).GetContext(ctx, &version, `
 		SELECT version FROM procurement_match
 		WHERE (source, external_id, lot, version, scope) = ($1, $2, $3, $4, $5)

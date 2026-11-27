@@ -3,7 +3,6 @@ package agent
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"time"
 
@@ -46,18 +45,21 @@ func NewFixtureExportCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+			log := slog.New(slog.DiscardHandler)
 			db, err := cockroach.New(cmd.Context(), config.Cockroach, log)
 			if err != nil {
 				return err
 			}
 			defer func() { _ = db.Close() }()
 
-			exporter := manager.NewFixtureExporter(storage.New(log, db), entities.ProcurementFixtureSettings{
-				QualificationVersion: versions.Qualification,
-				Index:                versions.Index,
-				MatchingPipeline:     versions.Pipeline,
-			})
+			exporter := manager.NewFixtureExporter(
+				storage.New(log, db),
+				entities.ProcurementFixtureSettings{
+					QualificationVersion: versions.Qualification,
+					Index:                versions.Index,
+					MatchingPipeline:     versions.Pipeline,
+				},
+			)
 			fixtures, err := exporter.Export(cmd.Context(), time.Now().UTC(), limit)
 			if err != nil {
 				return err

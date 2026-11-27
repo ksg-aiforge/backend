@@ -1,6 +1,8 @@
 package cockroach
 
 import (
+	"context"
+	"crypto/rand"
 	"encoding/json"
 	"testing"
 	"time"
@@ -13,32 +15,21 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/storage/meilisearch"
 )
 
-const (
-	fixtureAcceptanceSource     = "clickmarket"
-	fixtureAcceptanceExternalID = "fixture-export-acceptance"
-)
-
 func TestReadFixturesAcceptanceData(t *testing.T) {
 	store := procurementTestStore(t)
 	ctx := t.Context()
-	for _, table := range []string{"procurement_match", "procurement_qualification", "procurement_card_version", "procurement_work"} {
-		_, err := store.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE source = 'fixture-export-acceptance'")
-		require.NoError(t, err)
+	suffix := rand.Text()
+	key := entities.ProcurementKey{
+		Source:     "clickmarket",
+		ExternalID: "0fixture-export-acceptance-" + suffix,
 	}
-	_, err := store.db.ExecContext(ctx, "DELETE FROM procurement WHERE source = 'fixture-export-acceptance'")
-	require.NoError(t, err)
-	for _, table := range []string{"procurement_match", "procurement_qualification", "procurement_card_version", "procurement_work"} {
-		_, err = store.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE source = $1 AND external_id = $2", fixtureAcceptanceSource, fixtureAcceptanceExternalID)
-		require.NoError(t, err)
-	}
-	_, err = store.db.ExecContext(ctx, "DELETE FROM procurement WHERE source = $1 AND external_id = $2", fixtureAcceptanceSource, fixtureAcceptanceExternalID)
-	require.NoError(t, err)
+	index := "fixture-index-" + suffix
+	t.Cleanup(func() { cleanupFixtureAcceptanceData(t, store, key, index) })
 
 	snapshotAt := time.Now().UTC().Truncate(time.Second)
 	published := snapshotAt.Add(-time.Hour)
 	deadline := snapshotAt.Add(24 * time.Hour)
 	price := "900 000,00"
-	key := entities.ProcurementKey{Source: fixtureAcceptanceSource, ExternalID: fixtureAcceptanceExternalID}
 	card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
 		Key: key, Number: "Q-42", URL: "https://example.test/q-42", Title: "Shared software procurement",
 		Status: entities.ProcurementStatusOpen, PublishedAt: &published, Deadline: &deadline, InitialPrice: &price,
@@ -56,14 +47,21 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	require.NoError(t, err)
 	stages := map[string]matching.StageConfig{}
 	for _, id := range []string{matching.ExtractStage, matching.QueryStage, matching.SelectStage} {
-		stages[id] = matching.StageConfig{Model: "fixture-model", Reasoning: "minimal", MaxTokens: 128}
+		stages[id] = matching.StageConfig{
+			Model:     "fixture-model",
+			Reasoning: "minimal",
+			MaxTokens: 128,
+		}
 	}
 	modelVersion, err := matching.PipelineVersion(stages)
 	require.NoError(t, err)
-	index := "fixture-index"
 	settings := entities.ProcurementFixtureSettings{
 		QualificationVersion: qualificationVersion, Index: index,
-		MatchingPipeline: matching.Digest(modelVersion, meilisearch.Config{Index: index}.SearchVersion(), "pricing-and-eligibility-v3"),
+		MatchingPipeline: matching.Digest(
+			modelVersion,
+			meilisearch.Config{Index: index}.SearchVersion(),
+			"pricing-and-eligibility-v3",
+		),
 	}
 	input, err := store.qualificationInput(ctx, key, settings.QualificationVersion)
 	require.NoError(t, err)
@@ -71,10 +69,27 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 		State: entities.QualificationAdmitted, Selection: entities.QualificationFull,
 		EvaluationState: entities.QualificationEvaluationCurrent, Reason: "All saved checks are confirmed.",
 		Conditions: []entities.QualificationCheck{
-			{Code: entities.QualificationSoftware, Verdict: entities.QualificationYes, Note: "Software."},
-			{Code: entities.QualificationNMC, Verdict: entities.QualificationYes, Note: "Within limit.", Evidence: []entities.QualificationEvidence{{Source: "card", Quote: price}}},
-			{Code: entities.QualificationSubmission, Verdict: entities.QualificationYes, Note: "Quote is enough."},
-			{Code: entities.QualificationSMB, Verdict: entities.QualificationYes, Note: "Open participation."},
+			{
+				Code:    entities.QualificationSoftware,
+				Verdict: entities.QualificationYes,
+				Note:    "Software.",
+			},
+			{
+				Code:     entities.QualificationNMC,
+				Verdict:  entities.QualificationYes,
+				Note:     "Within limit.",
+				Evidence: []entities.QualificationEvidence{{Source: "card", Quote: price}},
+			},
+			{
+				Code:    entities.QualificationSubmission,
+				Verdict: entities.QualificationYes,
+				Note:    "Quote is enough.",
+			},
+			{
+				Code:    entities.QualificationSMB,
+				Verdict: entities.QualificationYes,
+				Note:    "Open participation.",
+			},
 		},
 	}
 	encodedAdmission, err := json.Marshal([]entities.QualificationAdmission{admission})
@@ -91,18 +106,51 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 		VALUES ($1, 'fixture', now(), $2, 1, now())
 	`, settings.Index, generation)
 	require.NoError(t, err)
-	matchVersion := matching.Digest(input.Version, settings.QualificationVersion, generation, settings.MatchingPipeline)
-	matchScope := matching.Digest(settings.MatchingPipeline, settings.QualificationVersion, generation)
+	matchVersion := matching.Digest(
+		input.Version,
+		settings.QualificationVersion,
+		generation,
+		settings.MatchingPipeline,
+	)
+	matchScope := matching.Digest(
+		settings.MatchingPipeline,
+		settings.QualificationVersion,
+		generation,
+	)
 	_, err = store.db.ExecContext(ctx, `
 		INSERT INTO procurement_match(source, external_id, lot, version, scope) VALUES ($1, $2, '', $3, $4)
 	`, key.Source, key.ExternalID, matchVersion, matchScope)
 	require.NoError(t, err)
 	root, err := json.Marshal(matching.RequirementSet{Complete: true})
 	require.NoError(t, err)
-	line, err := json.Marshal(matching.Line{Raw: "Two licenses", Facts: []matching.Fact{{Field: "order_qty", Value: "2"}, {Field: "order_unit", Value: "pcs"}}})
+	line, err := json.Marshal(
+		matching.Line{
+			Raw: "Two licenses",
+			Facts: []matching.Fact{
+				{Field: "order_qty", Value: "2"},
+				{Field: "order_unit", Value: "pcs"},
+			},
+		},
+	)
 	require.NoError(t, err)
 	componentPrice := "120.50"
-	matched, err := json.Marshal(matching.LineMatch{State: "matched", Quote: &matching.Quote{Total: "241.00", Components: []matching.Component{{SKU: "SKU-42", Name: "Product 42", Quantity: 2, Price: &componentPrice, Sum: "241.00"}}}})
+	matched, err := json.Marshal(
+		matching.LineMatch{
+			State: "matched",
+			Quote: &matching.Quote{
+				Total: "241.00",
+				Components: []matching.Component{
+					{
+						SKU:      "SKU-42",
+						Name:     "Product 42",
+						Quantity: 2,
+						Price:    &componentPrice,
+						Sum:      "241.00",
+					},
+				},
+			},
+		},
+	)
 	require.NoError(t, err)
 	_, err = store.db.ExecContext(ctx, `
 		INSERT INTO procurement_match_work(source, external_id, lot, unit, input, output, done)
@@ -112,18 +160,60 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 
 	records, err := store.ReadFixtures(ctx, settings, snapshotAt, 50)
 	require.NoError(t, err)
-	require.Len(t, records, 1)
-	require.Equal(t, admission, records[0].Admission)
-	require.Len(t, records[0].MatchRows, 2)
+	record := findFixtureRecord(records, key)
+	require.Equal(t, admission, record.Admission)
+	require.Len(t, record.MatchRows, 2)
 
 	limited, err := store.ReadFixtures(ctx, settings, snapshotAt, 1)
 	require.NoError(t, err)
 	require.Len(t, limited, 1)
+	require.Equal(t, key, limited[0].Input.Key)
 
 	withoutIndex := settings
 	withoutIndex.Index = "fixture-index-not-built"
 	noMatch, err := store.ReadFixtures(ctx, withoutIndex, snapshotAt, 50)
 	require.NoError(t, err)
-	require.Len(t, noMatch, 1)
-	require.Empty(t, noMatch[0].MatchRows)
+	require.Empty(t, findFixtureRecord(noMatch, key).MatchRows)
+}
+
+func findFixtureRecord(
+	records []entities.ProcurementFixtureRecord,
+	key entities.ProcurementKey,
+) entities.ProcurementFixtureRecord {
+
+	for _, record := range records {
+		if record.Input.Key == key {
+			return record
+		}
+	}
+	return entities.ProcurementFixtureRecord{}
+}
+
+func cleanupFixtureAcceptanceData(
+	t *testing.T,
+	store *Storage,
+	key entities.ProcurementKey,
+	index string,
+) {
+
+	t.Helper()
+	ctx := context.Background()
+	for _, table := range []string{"procurement_match", "procurement_qualification", "procurement_card_version", "procurement_work"} {
+		_, err := store.db.ExecContext(
+			ctx,
+			"DELETE FROM "+table+" WHERE source = $1 AND external_id = $2",
+			key.Source,
+			key.ExternalID,
+		)
+		require.NoError(t, err)
+	}
+	_, err := store.db.ExecContext(
+		ctx,
+		"DELETE FROM procurement WHERE source = $1 AND external_id = $2",
+		key.Source,
+		key.ExternalID,
+	)
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, "DELETE FROM catalog_search_index WHERE name = $1", index)
+	require.NoError(t, err)
 }
