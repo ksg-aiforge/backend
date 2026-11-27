@@ -123,7 +123,13 @@ deploy_selectel:
       agent_image="$SCR_URL/limits-registry/$IMAGE_NAME:$DOCKER_TAG"
       printf '%s' "$SCR_PASS" | helm registry login cr.selcloud.ru --username "$SCR_USER" --password-stdin
       writer_cutover="$(bash scripts/deploy/agent_rollout.sh prepare)"
-      case "$writer_cutover" in ready|restore) ;; *) echo "Invalid writer cutover state" >&2; exit 1;; esac
+      case "$writer_cutover" in
+        ready) restore_writer=false; reconcile_writer=false;;
+        restore) restore_writer=true; reconcile_writer=false;;
+        ready-reconcile) restore_writer=false; reconcile_writer=true;;
+        restore-reconcile) restore_writer=true; reconcile_writer=true;;
+        *) echo "Invalid writer cutover state" >&2; exit 1;;
+      esac
       helm upgrade --install "$PROJECT_NAME" oci://cr.selcloud.ru/helm-chart/limits-chart \
         --namespace "$NAMESPACE" \
         --version "$CHART_VERSION_SELECTEL" \
@@ -133,10 +139,13 @@ deploy_selectel:
         --set-string "image.tag=$DOCKER_TAG" \
         --set-string "imagePullSecrets[0].name=craas-auth" \
         --set-string "volumes[0].configMap.name=$PLATFORM_CONFIG_NAME"
-      if [ "$writer_cutover" = restore ]; then
+      if $restore_writer; then
         kubectl --namespace "$NAMESPACE" scale deployment/"$PROJECT_NAME" --replicas=1
       fi
-      bash scripts/deploy/agent_rollout.sh verify "$agent_image"
+      writer_pod="$(bash scripts/deploy/agent_rollout.sh verify "$agent_image")"
+      if $reconcile_writer; then
+        bash scripts/deploy/agent_rollout.sh reconcile "$writer_pod"
+      fi
 
 deploy_api:
   image: mirror.gcr.io/dtzar/helm-kubectl:3.11.1
