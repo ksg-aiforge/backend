@@ -71,6 +71,19 @@ func TestProceduresMarket(t *testing.T) {
 	require.Contains(t, <-requests, "<registryNumber>956493</registryNumber>")
 }
 
+func TestProcedureStatusDuringCommissionReview(t *testing.T) {
+	review := lot{Status: "Работа комиссии"}
+	completed := procedure{Lots: []lot{review, {Status: "Архив"}}}
+	status, original := completed.status()
+	require.Equal(t, entities.ProcurementStatusClosed, status)
+	require.Equal(t, "Работа комиссии, Архив", original)
+
+	open := procedure{Lots: []lot{review, {Status: "Приём заявок"}}}
+	status, original = open.status()
+	require.Equal(t, entities.ProcurementStatusOpen, status)
+	require.Equal(t, "Приём заявок", original)
+}
+
 func TestAmbiguousZeroPrice(t *testing.T) {
 	fixture, err := os.ReadFile("testdata/market.xml")
 	require.NoError(t, err)
