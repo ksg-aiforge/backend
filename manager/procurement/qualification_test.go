@@ -1,7 +1,9 @@
 package procurement
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"slices"
@@ -436,6 +438,7 @@ func subjectFinding(
 
 	return []qualification.ModelFinding{{
 		Code: entities.QualificationSoftware, Verdict: verdict, LotID: req.LotID, Reason: "тест",
+		Origin:   qualification.OriginSubjectFirst,
 		Evidence: []qualification.ModelCitation{{ID: "e2", Quote: quote}},
 	}}
 }
@@ -561,4 +564,46 @@ func TestSubjectFirstCanaryIsSelectedByKeyHash(t *testing.T) {
 		require.Equal(t, wantSubject, len(calls.subject) == 1, key)
 		require.Equal(t, !wantSubject, slices.Contains(calls.model, entities.QualificationSoftware), key)
 	}
+}
+
+func TestSubjectFirstLotWithoutSubjectTextTakesPreviousPath(t *testing.T) {
+	input := subjectFirstInput("tektorg", "4")
+	input.Card.Title = ""
+	input.Card.Lots[0].Items = []entities.ProcurementItem{{Name: " "}}
+	input.Card.Properties = map[string]string{"Способ закупки": "Запрос предложений"}
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return nil, errors.New("must not be called")
+	})
+	_, retry := m.qualifyUnit(t.Context(), input, nil)
+	require.False(t, retry)
+	require.Empty(t, calls.subject)
+	require.Contains(t, calls.model, entities.QualificationSoftware)
+}
+
+func TestSubjectFirstLogsOutcome(t *testing.T) {
+	var out bytes.Buffer
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return subjectFinding(req, entities.QualificationYes, "Сопровождение комплекса «Альфа-Учёт»"), nil
+	})
+	m.log = slog.New(slog.NewJSONHandler(&out, nil))
+	m.qualifyUnit(t.Context(), subjectFirstInput("tektorg", "5"), nil)
+	var found map[string]any
+	for _, line := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n")) {
+		var record map[string]any
+		require.NoError(t, json.Unmarshal(line, &record))
+		if record["msg"] == "qualification subject usage" {
+			found = record
+		}
+	}
+	require.NotNil(t, found)
+	require.Equal(t, "tektorg:5", found["key"])
+	require.Equal(t, "1", found["lot"])
+	require.Equal(t, "yes", found["verdict"])
+	require.Equal(t, false, found["mixed"])
+	require.Equal(t, true, found["accepted"])
+	require.Equal(t, false, found["veto"])
+	require.Contains(t, found, "elapsed")
+	require.NotContains(t, out.String(), "Альфа-Учёт", "no lot text in logs")
 }

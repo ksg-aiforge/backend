@@ -149,7 +149,7 @@ func (m *QualificationManager) assessEvidence(
 		return true
 	}
 	ok := true
-	subjectFirst := m.subject != nil && qualification.InCanary(key, m.subjectPercent)
+	canary := m.subject != nil && qualification.InCanary(key, m.subjectPercent)
 	for i := range facts.Conditions {
 		if ctx.Err() != nil {
 			describeUnknown(facts, entities.QualificationModelError, " Истёкло время на проверку закупки.")
@@ -167,38 +167,76 @@ func (m *QualificationManager) assessEvidence(
 
 			continue
 		}
+		request := qualification.ModelRequest{Evidence: evidence, Criteria: []string{check.Code}, LotID: facts.LotID}
+		// A lot with no title, positions or description has nothing for the subject classifier:
+		// it takes the previous path (common model with documents).
+		if canary && check.Code == entities.QualificationSoftware &&
+			qualification.HasSubjectText(evidence, facts.LotID) {
 
-		findings, err := m.assessCriterion(
-			ctx, qualification.ModelRequest{Evidence: evidence, Criteria: []string{check.Code}, LotID: facts.LotID},
-			subjectFirst && check.Code == entities.QualificationSoftware,
-		)
-		if err != nil {
-			check.ReasonCode = entities.QualificationModelError
-			check.Note += " Модель не смогла проверить условие."
-			ok = false
+			ok = m.assessSubject(ctx, facts, i, key, request) && ok
 			continue
 		}
-		if len(findings) == 1 && findings[0].Code == check.Code {
-			*facts = qualification.ApplyFindings(*facts, evidence, findings)
-		}
+		ok = m.assessCommon(ctx, facts, i, request) && ok
 	}
 	return ok
 }
 
-// assessCriterion asks the subject classifier for the canary subject criterion and the common model otherwise.
-func (m *QualificationManager) assessCriterion(
-	ctx context.Context, request qualification.ModelRequest, subject bool,
-) ([]qualification.ModelFinding, error) {
+func (m *QualificationManager) assessCommon(
+	ctx context.Context, facts *entities.QualificationFacts, index int, request qualification.ModelRequest,
+) bool {
 
+	check := &facts.Conditions[index]
 	start := time.Now()
-	if subject {
-		findings, usage, err := m.subject.Classify(ctx, request)
-		m.logUsage(ctx, "qualification subject usage", time.Since(start), usage)
-		return qualification.MarkSubjectFirst(findings), err
-	}
 	findings, usage, err := m.model.Assess(ctx, request)
 	m.logUsage(ctx, "qualification model usage", time.Since(start), usage)
-	return findings, err
+	if err != nil {
+		check.ReasonCode = entities.QualificationModelError
+		check.Note += " Модель не смогла проверить условие."
+		return false
+	}
+	if len(findings) == 1 && findings[0].Code == check.Code {
+		*facts = qualification.ApplyFindings(*facts, request.Evidence, findings)
+	}
+	return true
+}
+
+// assessSubject runs the subject-first call for the canary and logs its outcome:
+// verdict, mixed, accepted (the quote passed verification), veto (signs of software in sources).
+func (m *QualificationManager) assessSubject(
+	ctx context.Context, facts *entities.QualificationFacts, index int, key entities.ProcurementKey,
+	request qualification.ModelRequest,
+) bool {
+
+	check := &facts.Conditions[index]
+	start := time.Now()
+	findings, usage, err := m.subject.Classify(ctx, request)
+	attrs := []any{
+		slog.String("key", key.Source+":"+key.ExternalID), slog.String("lot", facts.LotID),
+		slog.String("model", usage.Model), slog.String("pipeline_version", m.version),
+		slog.Duration("elapsed", time.Since(start)),
+		slog.Any("prompt_tokens", usage.PromptTokens), slog.Any("completion_tokens", usage.CompletionTokens),
+		slog.Any("cached_tokens", usage.CachedTokens), slog.Any("cost", usage.Cost),
+		slog.String("generation_id", usage.GenerationID),
+	}
+	if err != nil {
+		check.ReasonCode = entities.QualificationModelError
+		check.Note += " Модель не смогла проверить условие."
+		m.log.InfoContext(ctx, "qualification subject usage", append(attrs, slog.String("verdict", "error"))...)
+		return false
+	}
+	if len(findings) != 1 || findings[0].Code != check.Code {
+		m.log.InfoContext(ctx, "qualification subject usage", append(attrs, slog.String("verdict", "none"))...)
+		return true
+	}
+	finding := findings[0]
+	*facts = qualification.ApplyFindings(*facts, request.Evidence, findings)
+	after := facts.Conditions[index]
+	m.log.InfoContext(ctx, "qualification subject usage", append(attrs,
+		slog.String("verdict", string(finding.Verdict)), slog.Bool("mixed", finding.Mixed),
+		slog.Bool("accepted", after.Verdict == finding.Verdict && finding.Verdict != entities.QualificationUnknown),
+		slog.Bool("veto", qualification.SubjectFirstVeto(finding, request.Evidence)),
+	)...)
+	return true
 }
 
 func describeUnknown(facts *entities.QualificationFacts, reason entities.QualificationReasonCode, note string) {
