@@ -137,7 +137,7 @@ func TestQualificationSubjectFirstBuildsAndValidates(t *testing.T) {
 	require.Len(t, services, 2)
 
 	_, _, err = qualificationServices(
-		subjectFirstTestConfig(SubjectFirstConfig{Percent: 101}), slog.Default(), nil, nil)
+		subjectFirstTestConfig(SubjectFirstConfig{Percent: 100}), slog.Default(), nil, nil)
 	require.ErrorContains(t, err, "subjectFirst.percent")
 	_, _, err = qualificationServices(
 		subjectFirstTestConfig(SubjectFirstConfig{Percent: 10, Reasoning: "extreme"}), slog.Default(), nil, nil)

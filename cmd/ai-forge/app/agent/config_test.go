@@ -85,6 +85,10 @@ func TestSubjectFirstConfigDefaultsAndValidation(t *testing.T) {
 	require.Equal(t, SubjectFirstConfig{Percent: 20, Reasoning: "high", MaxTokens: 8192},
 		config.Procurement.Qualification.SubjectFirst)
 
+	config, err = decode("procurement: {qualification: {subjectFirst: {percent: 99}}}")
+	require.NoError(t, err)
+	require.Equal(t, 99, config.Procurement.Qualification.SubjectFirst.Percent)
+
 	config, err = decode(
 		"procurement: {qualification: {subjectFirst: {percent: 5, reasoning: medium, maxTokens: 4000}}}")
 	require.NoError(t, err)
@@ -92,6 +96,7 @@ func TestSubjectFirstConfigDefaultsAndValidation(t *testing.T) {
 		config.Procurement.Qualification.SubjectFirst)
 
 	for name, input := range map[string]string{
+		"percent 100":      "procurement: {qualification: {subjectFirst: {percent: 100}}}",
 		"percent over 100": "procurement: {qualification: {subjectFirst: {percent: 101}}}",
 		"negative percent": "procurement: {qualification: {subjectFirst: {percent: -1}}}",
 		"bad reasoning":    "procurement: {qualification: {subjectFirst: {reasoning: extreme}}}",

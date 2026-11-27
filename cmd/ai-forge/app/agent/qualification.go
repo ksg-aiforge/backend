@@ -28,6 +28,7 @@ type QualificationConfig struct {
 }
 
 const (
+	subjectFirstMaxPercent       = 99
 	subjectFirstDefaultReasoning = "low"
 	subjectFirstDefaultMaxTokens = 2800
 	subjectFirstHighMaxTokens    = 8192
@@ -43,8 +44,10 @@ type SubjectFirstConfig struct {
 }
 
 func (c *SubjectFirstConfig) applyDefaults() error {
-	if c.Percent < 0 || c.Percent > 100 {
-		return errors.New("procurement.qualification.subjectFirst.percent must be between 0 and 100")
+	// 100 per cent is not a canary but a change of the pipeline: it needs its own MR with a new rules
+	// version that includes the subject prompt, shared by the API and matching readers.
+	if c.Percent < 0 || c.Percent > subjectFirstMaxPercent {
+		return errors.New("procurement.qualification.subjectFirst.percent must be between 0 and 99")
 	}
 	if c.MaxTokens < 0 {
 		return errors.New("procurement.qualification.subjectFirst.maxTokens cannot be negative")
