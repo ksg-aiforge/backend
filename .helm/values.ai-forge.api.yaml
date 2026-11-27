@@ -1,0 +1,103 @@
+replicaCount: 1
+
+imagePullSecrets:
+  - name: craas-auth
+
+service:
+  type: ClusterIP
+  port: 8080
+
+extraService:
+  - name: health
+    port: 8081
+    targetPort: health
+    protocol: TCP
+  - name: metrics
+    port: 9090
+    targetPort: metrics
+    protocol: TCP
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+command:
+  - ai-forge
+args:
+  - api
+  - --config
+  - /opt/ai-forge/api.yaml
+
+podSecurityContext:
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+
+volumes:
+  - name: config
+    configMap:
+      name: ai-forge-api-config
+      items:
+        - key: api.yaml
+          path: api.yaml
+  - name: cockroach-credentials
+    projected:
+      defaultMode: 288
+      sources:
+        - secret:
+            name: ai-forge-cockroachdb-client
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        - secret:
+            name: cockroachdb-node-secret
+            items:
+              - key: ca.crt
+                path: ca.crt
+
+volumeMounts:
+  - name: config
+    mountPath: /opt/ai-forge
+    readOnly: true
+  - name: cockroach-credentials
+    mountPath: /var/run/ai-forge/cockroach
+    readOnly: true
+
+ingress:
+  enabled: true
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    kubernetes.io/tls-acme: "true"
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: api.softline.ksg.rocks
+      paths:
+        - path: /
+          pathType: Prefix
+          backend:
+            service:
+              name: ai-forge-api
+              port:
+                number: 8080
+  tls:
+    - secretName: api-softline-ksg-rocks-tls
+      hosts:
+        - api.softline.ksg.rocks
+
+serviceMonitor:
+  enabled: false

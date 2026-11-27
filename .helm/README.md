@@ -27,6 +27,81 @@ Dirty-миграция требует согласованного восста�
 Helm откатывает образ и ссылку на конфигурацию. Применённая схема остаётся в базе,
 поэтому миграции сохраняют совместимость с предыдущим агентом.
 
+## Выпуск API чтения
+
+Основная ветка тем же `build_selectel` выпускает отдельный Helm release
+`ai-forge-api`. Задание `config_api` читает существующую файловую переменную
+`HELM_VALUES_FILE`, проверяет обязательные версии стадий и формирует отдельный
+неизменяемый ConfigMap только с настройками чтения. В него входят несекретные
+версии qualification и matching, настройки индекса и подключения CockroachDB.
+Пароли, ключи моделей, S3 и поиска не копируются. Пути CockroachDB принимаются
+только для файлов `ca.crt`, `username` и `password`, смонтированных из Secret
+`ai-forge-cockroachdb-client` и `cockroachdb-node-secret`.
+
+Для выпуска нужны уже используемые раннером доступ к namespace `ai-forge`,
+`SCR_URL`, `SCR_USER`, `SCR_PASS`, `HELM_VALUES_FILE`, pull Secret `craas-auth`
+и два CockroachDB Secret. Новая CI/CD-переменная с конфигурацией API не нужна.
+Образ закрепляется одновременно тегом коммита и digest из артефакта BuildKit,
+а ConfigMap — полным SHA коммита и digest проекции. Повтор `config_api` с теми
+же входами переиспользует тот же объект; изменённая конфигурация получает новое
+имя. `deploy_api` прерывается, если основная ветка уже указывает на другой SHA.
+
+Первый read-only выпуск зависит от `build_selectel` и `config_api`, потому что
+его схема уже развёрнута. Он не запускает второй migration hook. Если следующая
+версия API потребует новую миграцию, до выпуска нужно добавить зависимость от
+успешного `deploy_selectel` того же SHA. Release job не загружает protobuf:
+сборка использует сгенерированный контракт из репозитория, поэтому доступ к
+private API при выкладке не требуется.
+
+Проверить проекцию на подставном полном `agent.yaml`, не публикуя её:
+
+```bash
+mkdir -p target/release-api
+bash scripts/deploy/api_config.sh render /path/to/agent.yaml \
+  0123456789abcdef0123456789abcdef01234567 target/release-api/configmap.yaml
+```
+
+Проверить release values на полученном пакете `limits-chart 0.1.7`:
+
+```bash
+LIMITS_CHART_PACKAGE=/path/to/limits-chart-0.1.7.tgz \
+  bash scripts/deploy/api_values_test.sh
+```
+
+После выпуска сверить rollout, HTTPS, CORS и ответы чтения до переключения
+фронтенда. В chart для API probes не заданы; `/health`, `/health/ready` и
+`/api/v1/ping` проверяются явно.
+
+```bash
+kubectl --context "${CONTEXT:?}" --namespace ai-forge rollout status deployment/ai-forge-api
+kubectl --context "${CONTEXT:?}" get --raw \
+  '/api/v1/namespaces/ai-forge/services/ai-forge-api:health/proxy/health'
+kubectl --context "${CONTEXT:?}" get --raw \
+  '/api/v1/namespaces/ai-forge/services/ai-forge-api:health/proxy/health/ready'
+curl --fail --show-error --silent https://api.softline.ksg.rocks/api/v1/ping
+curl --fail --show-error --silent \
+  -H 'Origin: https://softline.ksg.rocks' \
+  'https://api.softline.ksg.rocks/api/v1/tenders?page=1&pageSize=1'
+```
+
+Для отката выбрать успешную ревизию только release `ai-forge-api`:
+
+```bash
+helm --namespace ai-forge history ai-forge-api
+helm --namespace ai-forge rollback ai-forge-api "${REVISION:?}"
+```
+
+Для временной остановки масштабировать только Deployment API до нуля. Повтор
+успешного `deploy_api` вернёт число реплик из release values. Эти команды не
+затрагивают агент, его migration hook и каталожные Job.
+
+```bash
+kubectl --context "${CONTEXT:?}" --namespace ai-forge scale deployment/ai-forge-api --replicas=0
+```
+
+Локальные проверки CI-контрактов: `bash scripts/deploy/api_config_test.sh`,
+`bash scripts/deploy/api_release_test.sh` и команда проверки chart выше.
+
 ## Ручной импорт каталога Softline
 
 После успешного `deploy_selectel` задание `catalog_import_template` публикует
