@@ -474,9 +474,8 @@ const (
 	fieldOrg      = "Наименование организации"
 	fieldIKZ      = "Идентификационный код закупки"
 	genericTitle  = "Сведения о закупке"
+	fieldCurrency = "Валюта"
 	ikzLength     = 36
-	// personal data of a responsible officer is never copied into card properties.
-	fieldContact = "Ответственный сотрудник"
 )
 
 var cardZone = regexp.MustCompile(`\((?:МСК|MSK)([+-]\d{2}:\d{2})\)`)
@@ -490,7 +489,7 @@ func cardFields(root *html.Node) map[string]string {
 		}
 		name := fieldLabel(node)
 		value := strings.TrimSpace(strings.TrimPrefix(source.Text(node), name))
-		if _, exists := fields[name]; name == "" || value == "" || name == fieldContact || exists {
+		if _, exists := fields[name]; name == "" || value == "" || exists {
 			continue
 		}
 		fields[name] = value
@@ -509,15 +508,20 @@ func fieldLabel(root *html.Node) string {
 	return ""
 }
 
-// applyCardFields copies the card fields and the ОКПД2 class encoded in the IKZ into the record.
+// applyCardFields copies the main card fields into the record. Only a fixed set of properties is
+// kept (never contacts or other free-form pairs): ikz, okpd2Class, method and currency.
 func applyCardFields(record *entities.ProcurementCard, root *html.Node) {
 	fields := cardFields(root)
 	ikz := cardIKZ(root)
-	if len(fields) > 0 || ikz != "" {
-		record.Properties = make(map[string]string, len(fields)+2)
+	properties := make(map[string]string, 4)
+	if method := fields[fieldMethod]; method != "" {
+		properties["method"] = method
 	}
-	for name, value := range fields {
-		record.Properties[name] = value
+	if currency := fields[fieldCurrency]; currency != "" {
+		properties["currency"] = currency
+	}
+	if len(properties) > 0 || ikz != "" {
+		record.Properties = properties
 	}
 	if ikz != "" {
 		record.Properties["ikz"] = ikz

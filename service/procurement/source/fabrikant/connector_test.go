@@ -188,10 +188,29 @@ func TestCardReadsFieldPairsAndIKZClass(t *testing.T) {
 	require.Equal(t, "Электронный аукцион", record.Kind)
 	require.Equal(t, "1001105551", record.Organizer.INN)
 	require.Contains(t, record.Organizer.Name, "ДЕТСКАЯ ПОЛИКЛИНИКА")
-	require.Equal(t, "Российский рубль", record.Properties["Валюта"])
-	require.Equal(t, "262100110555110010100100980936202244", record.Properties["ikz"])
-	require.Equal(t, "62.02", record.Properties["okpd2Class"])
-	require.NotContains(t, record.Properties, "Ответственный сотрудник")
+	require.Equal(t, map[string]string{
+		"ikz": "262100110555110010100100980936202244", "okpd2Class": "62.02",
+		"method": "Электронный аукцион", "currency": "Российский рубль",
+	}, record.Properties)
+}
+
+func TestCardDropsFreeFormPairsFromProperties(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/card.html")
+	require.NoError(t, err)
+	extra := `<div data-slot="field-root"><label data-slot="field-label">Телефон</label>` +
+		`<div data-slot="field-text">8-000-000-00-00</div></div>` +
+		`<div data-slot="field-root"><label data-slot="field-label">E-mail</label>` +
+		`<div data-slot="field-text">person@example.com</div></div>`
+	page := strings.Replace(string(fixture), "</body>", extra+"</body>", 1)
+	require.NotEqual(t, string(fixture), page)
+
+	record := serveCard(t, page).Record
+	for key, value := range record.Properties {
+		require.NotContains(t, []string{"Телефон", "E-mail", "Ответственный сотрудник"}, key)
+		require.NotContains(t, value, "person@example.com")
+		require.NotContains(t, value, "8-000")
+	}
+	require.Len(t, record.Properties, 4)
 }
 
 func TestCardIKZWithSeveralClassesGivesNoSignal(t *testing.T) {
