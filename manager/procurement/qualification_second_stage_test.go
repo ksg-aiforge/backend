@@ -486,3 +486,33 @@ func TestSubjectSecondStageLogsARejectedQuote(t *testing.T) {
 	require.Equal(t, "first_stage", found["outcome"])
 	require.Equal(t, "nomatch", found["quote_rejected"])
 }
+
+// A lot named only by its own subject has no fragments for the common path, so the recheck leaves
+// early: the dispute must still carry the first-stage cascade marks.
+func TestSubjectSecondStageDisputeWithoutCommonFragmentsKeepsTheMarks(t *testing.T) {
+	input := roofingInput("11")
+	input.Card.Title = ""
+	input.Card.Lots[0].Items = nil
+	input.Card.Lots[0].Subject = roofingName
+	answer := func(verdict entities.QualificationVerdict) stageAnswer {
+		return func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+			require.Len(t, req.Evidence.Fragments, 1, "only the added lot subject is readable")
+			return []qualification.ModelFinding{{
+				Code: entities.QualificationSoftware, Verdict: verdict, LotID: req.LotID, Reason: "тест",
+				Origin:   qualification.OriginSubjectFirst,
+				Evidence: []qualification.ModelCitation{{ID: req.Evidence.Fragments[0].ID, Quote: roofingName}},
+			}}, nil
+		}
+	}
+	var calls secondCalls
+	m := secondStageManager(&calls, answer(entities.QualificationYes), answer(entities.QualificationNo))
+	got, retry := m.qualifyUnit(t.Context(), input, nil)
+	require.False(t, retry)
+	require.Equal(t, []string{"first", "second"}, calls.order, "no common call: the lot has no fragments for it")
+	check := got.Conditions[0]
+	require.Equal(t, entities.QualificationUnknown, check.Verdict)
+	require.Contains(t, check.Note, "Спор ступеней")
+	require.Equal(t, entities.QualificationSubjectFirst, check.Path)
+	require.Equal(t, "first-v-1", check.SubjectVersion)
+	require.NotEmpty(t, check.SubjectVersion)
+}

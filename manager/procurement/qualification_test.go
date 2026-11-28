@@ -389,7 +389,9 @@ func (m *QualificationManager) qualifyUnit(
 	return m.qualifyScoped(ctx, unit, texts, subjectLotScope{})
 }
 
-func (subjectClassifierFunc) Info() qualification.SubjectInfo { return qualification.SubjectInfo{} }
+func (subjectClassifierFunc) Info() qualification.SubjectInfo {
+	return qualification.SubjectInfo{Version: "first-v-1"}
+}
 
 type subjectClassifierFunc func(
 	context.Context, qualification.ModelRequest,
