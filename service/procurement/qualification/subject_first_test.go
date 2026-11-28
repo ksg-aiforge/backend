@@ -673,3 +673,43 @@ func TestDescribesNonSoftwareSubject(t *testing.T) {
 		require.True(t, describesNonSoftwareSubject(quote), quote)
 	}
 }
+
+// An IT marker anywhere in a "no" quote sends the lot to the general path, however specific the
+// other words are; ordinary subjects with look-alike words are still accepted.
+func TestDescribesNonSoftwareSubjectMarkers(t *testing.T) {
+	for _, quote := range []string{
+		"Сопровождение программного обеспечения", "Обслуживание программного обеспечения",
+		"Разработка программного обеспечения", "Сопровождение 1С", "Абонентское обслуживание 1С:Бухгалтерия",
+		"Сопровождение программы для ЭВМ", "Неисключительные права на программы для ЭВМ",
+		"Продление лицензий Касперский", "Право использования антивируса", "Продление антивирусной защиты",
+		"Хостинг сервера", "Обслуживание сервера", "Сопровождение баз данных", "Электронная подпись руководителя",
+		"Сопровождение электронного документооборота", "Сопровождение КонсультантПлюс",
+		"Справочно-правовая система Консультант", "Сопровождение АСУ", "Облачное хранилище",
+		"Ключ активации Windows", "Система Гарант", "Обслуживание ЭЦП",
+	} {
+		require.False(t, describesNonSoftwareSubject(quote), quote)
+	}
+	for _, quote := range []string{
+		"Сопровождение автомобилей", "Обслуживание лифтов", "Система вентиляции", "Ремонт системы отопления",
+		"Ключи гаечные", "Электронные весы", "Программа обучения", "Передача электроэнергии",
+		"Подписка на периодические издания", "Правила охраны труда, обучение", "Ключевые показатели эффективности",
+	} {
+		require.True(t, describesNonSoftwareSubject(quote), quote)
+	}
+}
+
+func TestSubjectNoQuoteRejectionReasons(t *testing.T) {
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Сопровождение программного обеспечения"},
+		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Оказание услуг"},
+		{ID: "e3", Source: "card.lots.items", LotID: "1", Text: "Ремонт кровли здания"},
+	}}
+	reason := func(quote string) string {
+		return SubjectNoQuoteRejection(noFinding("e1", quote, "1")[0], set)
+	}
+	require.Equal(t, QuoteRejectedMarker, reason("Сопровождение программного обеспечения"))
+	require.Equal(t, QuoteRejectedStoplist, reason("Оказание услуг"))
+	require.Equal(t, QuoteRejectedNoMatch, reason("Ремонт дорог общего пользования"))
+	require.Empty(t, reason("Ремонт кровли здания"))
+	require.Empty(t, SubjectNoQuoteRejection(ModelFinding{Verdict: entities.QualificationYes}, set))
+}

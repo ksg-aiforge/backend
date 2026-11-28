@@ -385,16 +385,40 @@ func subjectYesCitations(finding ModelFinding, set EvidenceSet) []entities.Quali
 // quantity brackets), as a substring of that line, with a length of at least min(8, len(line)) and
 // min(ceil(len(line)/2), 40) runes. A service phrase, a description or a short fragment fails.
 func subjectNameCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
+	result, _ := subjectNameCitationsReason(finding, set)
+	return result
+}
+
+func subjectNameCitationsReason(finding ModelFinding, set EvidenceSet) ([]entities.QualificationEvidence, string) {
 	if ambiguousLots(set, finding.LotID) {
-		return nil
+		return nil, QuoteRejectedNoMatch
 	}
-	return matchSubjectCitations(finding, set, cleanSubjectQuote,
+	return matchSubjectCitationsReason(finding, set, cleanSubjectQuote,
 		func(fragment EvidenceFragment, line string) (string, bool) {
 			if !isSubjectNameLine(finding.LotID, fragment, line) {
 				return "", false
 			}
 			return subjectCompact(subjectQuoteTail.ReplaceAllString(line, "")), true
 		})
+}
+
+// Reasons a "no" quote is not accepted (quote_rejected in the fallback log).
+const (
+	QuoteRejectedStoplist = "stoplist" // only service words and numbers: proves nothing
+	QuoteRejectedMarker   = "marker"   // an IT marker or an information system in the quote
+	QuoteRejectedNoMatch  = "nomatch"  // the quote fits no name line of the lot
+	QuoteRejectedNegated  = "negated"  // the quote is negated in the line
+)
+
+// SubjectNoQuoteRejection explains why the quotes of a subject-first "no" were not accepted:
+// the reason of the first rejected quote (the most specific one wins over "nomatch"). It is
+// empty for another verdict, for an accepted "no" and for a "no" without quotes.
+func SubjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
+	if finding.Verdict != entities.QualificationNo || !finding.subjectFirst() {
+		return ""
+	}
+	_, reason := subjectNameCitationsReason(finding, set)
+	return reason
 }
 
 // matchSubjectCitations resolves citations against intact lines. prepare turns the model quote
@@ -404,26 +428,51 @@ func matchSubjectCitations(
 	prepareLine func(EvidenceFragment, string) (string, bool),
 ) []entities.QualificationEvidence {
 
+	result, _ := matchSubjectCitationsReason(finding, set, prepareQuote, prepareLine)
+	return result
+}
+
+// matchSubjectCitationsReason also returns, when no citation was accepted, the rejection reason
+// of the first citation (the most specific reason over all lines and fragments).
+func matchSubjectCitationsReason(
+	finding ModelFinding, set EvidenceSet, prepareQuote func(string) string,
+	prepareLine func(EvidenceFragment, string) (string, bool),
+) ([]entities.QualificationEvidence, string) {
+
 	var result []entities.QualificationEvidence
+	firstReason := ""
 	for _, citation := range finding.Evidence {
 		quote := prepareQuote(citation.Quote)
+		reason := QuoteRejectedNoMatch
+		accepted := false
 		for _, fragment := range set.Fragments {
 			if !subjectFragmentEligible(finding, citation.ID, fragment) {
 				continue
 			}
-			if line, found := matchSubjectLine(finding, citation.Quote, quote, fragment, prepareLine); found {
+			line, lineReason := matchSubjectLine(finding, citation.Quote, quote, fragment, prepareLine)
+			if lineReason == "" {
 				result = append(result, entities.QualificationEvidence{
 					Source: fragment.Source, Version: fragment.Version, LotID: fragment.LotID,
 					FileID: fragment.FileID, Quote: strings.TrimSpace(line),
 				})
+				accepted = true
 				break
+			}
+			if lineReason != QuoteRejectedNoMatch {
+				reason = lineReason
 			}
 			if finding.Verdict != entities.QualificationNo {
 				break // a yes quote is bound to the fragment the model named
 			}
 		}
+		if !accepted && firstReason == "" {
+			firstReason = reason
+		}
 	}
-	return result
+	if len(result) > 0 {
+		firstReason = ""
+	}
+	return result, firstReason
 }
 
 // subjectFragmentEligible: a yes is checked in the fragment the quote names; a no is checked
@@ -436,22 +485,31 @@ func subjectFragmentEligible(finding ModelFinding, id string, fragment EvidenceF
 	return citableFragment(fragment, id, finding)
 }
 
+// matchSubjectLine returns the matching line with an empty reason, or an empty line and why the
+// quote was rejected ("nomatch" when it fits no line).
 func matchSubjectLine(
 	finding ModelFinding, rawQuote, quote string, fragment EvidenceFragment,
 	prepareLine func(EvidenceFragment, string) (string, bool),
-) (string, bool) {
+) (string, string) {
 
+	reason := QuoteRejectedNoMatch
 	for _, line := range fragment.intactLines() {
 		compact, usable := prepareLine(fragment, line)
-		if usable && subjectQuoteFits(finding.Verdict, quote, compact) &&
-			(finding.Verdict != entities.QualificationNo ||
-				describesNonSoftwareSubject(stripSubjectQuote(rawQuote))) &&
-			!subjectNegated(line, quoteText(finding.Verdict, rawQuote)) {
-
-			return line, true
+		if !usable || !subjectQuoteFits(finding.Verdict, quote, compact) {
+			continue
 		}
+		if finding.Verdict == entities.QualificationNo {
+			if rejected := nonSoftwareSubjectRejection(stripSubjectQuote(rawQuote)); rejected != "" {
+				return "", rejected
+			}
+		}
+		if subjectNegated(line, quoteText(finding.Verdict, rawQuote)) {
+			reason = QuoteRejectedNegated
+			continue
+		}
+		return line, ""
 	}
-	return "", false
+	return "", reason
 }
 
 // quoteText is the model quote as the matching sees it: a "no" quote loses label and brackets.
@@ -480,18 +538,21 @@ func genericSubjectWord(word string) bool {
 	}
 }
 
-// softwareLikeWord reports words that start a service, support or access phrase and may hide
-// software ("сопровождению", "подписка", "информационных", "сертификат", "обслуживание", "права"):
-// by the prompt they are not evidence of a non-software subject on their own. Stems are matched
-// by prefix on every word of a hyphenated compound, so they are deliberately broad: a miss only
-// sends the lot to the general path.
+// weakSubjectStems are the word stems that start a service, support or access phrase
+// ("сопровождению", "подписка", "информационных", "сертификат", "обслуживание", "права").
+// They are not signs of software: they prove nothing either way, so a quote made only of them
+// (and of general title words) says nothing about the subject. The signs of software are
+// hasSoftwareClues in rules.go and subjectSoftwareMarkers below. Stems are matched by prefix on
+// every word of a hyphenated compound.
+var weakSubjectStems = [...]string{
+	"сопровожд", "поддерж", "информацион", "доступ", "подписк", "продлен", "сертификат", "сервис", "лиценз",
+	"обновлен", "консультац", "настройк", "администрир", "облачн", "платформ", "техническ", "предоставлен",
+	"программ", "обслуживан", "абонентск", "прав", "использован", "неисключительн", "сайт", "хостинг",
+	"систем", "доработк", "технологическ", "ключ", "активаци", "электронн", "подпис", "сэд", "эдо", "эцп", "передач",
+}
+
 func softwareLikeWord(word string) bool {
-	for _, stem := range [...]string{
-		"сопровожд", "поддерж", "информацион", "доступ", "подписк", "продлен", "сертификат", "сервис", "лиценз",
-		"обновлен", "консультац", "настройк", "администрир", "облачн", "платформ", "техническ", "предоставлен",
-		"программ", "обслуживан", "абонентск", "прав", "использован", "неисключительн", "сайт", "хостинг",
-		"систем", "доработк", "технологическ", "ключ", "активаци", "электронн", "подпис", "сэд", "эдо", "эцп", "передач",
-	} {
+	for _, stem := range weakSubjectStems {
 		if strings.HasPrefix(word, stem) {
 			return true
 		}
@@ -513,12 +574,36 @@ var informationSystemWords = regexp.MustCompile(
 	`(?:^| )(?:информационн\S*(?: \S+){0,2} систем\S*|ис|еис|аис|гис)(?: |$)`,
 )
 
-// describesNonSoftwareSubject screens the quote itself: a general title or an information system
-// (the phrase "информационная система" or the words ИС, ЕИС, АИС, ГИС) does not prove a
-// non-software subject. "Информационный центр" is not a system.
-func describesNonSoftwareSubject(quote string) bool {
+// subjectSoftwareMarkers are explicit IT markers anywhere in a "no" quote (the loose form: lower
+// case, words separated by one space). One marker sends the lot to the general path: the quote
+// may name software, a licence, a server, a signature, a legal-reference system and the like.
+// Bare weak words ("подписка", "система", "ключ", "программа") are not markers.
+var subjectSoftwareMarkers = regexp.MustCompile(`(?:^| )(?:` + strings.Join([]string{
+	`программн\S*`, `программ\S* для (?:эвм|электронн\S*)`, `эвм`, `1[сc]`, `сервер\S*`, `баз\S* данн\S*`,
+	`антивирус\S*`, `антиспам\S*`, `касперск\S*`, `лиценз\S*`, `хостинг\S*`, `сайт\S*`, `эцп`, `эдо`, `сэд`,
+	`документооборот\S*`, `асу`, `облачн\S*`, `консультантплюс`, `консультант плюс`, `справочно правов\S*`,
+	`гарант(?: систем\S*)?`, `электронн\S* подпис\S*`, `подпис\S* электронн\S*`, `ключ\S* активаци\S*`,
+	`криптопро`, `доменн\S* им\S*`, `домен(?:а|ов|ы|у|ом)?`,
+}, "|") + `)(?: |$)`)
+
+// nonSoftwareSubjectRejection screens the quote itself: it returns "" when the quote may prove a
+// non-software subject, "stoplist" when it holds only general and weak words, "marker" when it
+// holds an IT marker or an information system (the phrase "информационная система" or the words
+// ИС, ЕИС, АИС, ГИС; "информационный центр" is not a system).
+func nonSoftwareSubjectRejection(quote string) string {
 	loose := subjectLoose(quote)
-	return hasSubjectWord(loose) && !informationSystemWords.MatchString(loose)
+	switch {
+	case !hasSubjectWord(loose):
+		return QuoteRejectedStoplist
+	case informationSystemWords.MatchString(loose) || subjectSoftwareMarkers.MatchString(loose):
+		return QuoteRejectedMarker
+	default:
+		return ""
+	}
+}
+
+func describesNonSoftwareSubject(quote string) bool {
+	return nonSoftwareSubjectRejection(quote) == ""
 }
 
 func subjectQuoteFits(verdict entities.QualificationVerdict, quote, line string) bool {
