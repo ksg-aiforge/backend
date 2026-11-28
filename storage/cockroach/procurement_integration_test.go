@@ -1,9 +1,11 @@
 package cockroach
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"log/slog"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -186,6 +188,201 @@ func TestStaleProcurementPollCannotAdvanceWatermark(t *testing.T) {
 	next, err := db.BeginProcurementPoll(ctx, id, entities.ProcurementPollIncremental)
 	require.NoError(t, err)
 	require.WithinDuration(t, fresh.StartedAt, *next.CompletedThrough, time.Microsecond)
+}
+
+func TestSaveProcurementListPageRollsBackAfterLeaseTakeover(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	poll, page := seedProcurementPageSave(t, store)
+	before := procurementPageSnapshot(t, store, poll.Source)
+	release, done, log := startLockedProcurementPageSave(t, store, poll, page)
+
+	claimCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err := store.db.ExecContext(claimCtx, `
+		UPDATE procurement_source_state SET lease_until=now()-INTERVAL '1 second'
+		WHERE source=$1 AND lease_token=$2
+	`, poll.Source, poll.Token)
+	require.NoError(t, err)
+	fresh, err := store.BeginProcurementPoll(claimCtx, poll.Source, entities.ProcurementPollIncremental)
+	require.NoError(t, err)
+	require.NotEqual(t, poll.Token, fresh.Token)
+	require.Equal(t, "previous", fresh.Cursor)
+	require.Equal(t, poll.CompletedThrough, fresh.CompletedThrough)
+	select {
+	case writerErr := <-done:
+		t.Fatalf("old writer finished before the row was released: %v", writerErr)
+	default:
+	}
+
+	release()
+	require.ErrorIs(t, <-done, storage.ErrStaleLease)
+	require.Contains(t, log.String(), "retried CockroachDB transaction")
+	require.Equal(t, before, procurementPageSnapshot(t, store, poll.Source))
+	var state struct {
+		Cursor           string     `db:"next_cursor"`
+		Token            string     `db:"lease_token"`
+		CompletedThrough *time.Time `db:"completed_through"`
+	}
+	require.NoError(t, store.db.GetContext(ctx, &state, `
+		SELECT next_cursor,lease_token,completed_through FROM procurement_source_state WHERE source=$1
+	`, poll.Source))
+	require.Equal(t, "previous", state.Cursor)
+	require.Equal(t, fresh.Token, state.Token)
+	require.Equal(t, poll.CompletedThrough, state.CompletedThrough)
+
+	for range 2 {
+		require.NoError(t, store.SaveProcurementListPage(ctx, fresh, page))
+	}
+	after := procurementPageSnapshot(t, store, poll.Source)
+	require.Len(t, after["procurement"], 2)
+	require.Len(t, after["procurement_list_unit"], 2)
+	require.Len(t, after["procurement_work"], 2)
+	require.Len(t, after["procurement_observation"], 1)
+	require.NoError(t, store.db.GetContext(ctx, &state, `
+		SELECT next_cursor,lease_token,completed_through FROM procurement_source_state WHERE source=$1
+	`, poll.Source))
+	require.Equal(t, page.NextCursor, state.Cursor)
+	require.Equal(t, fresh.Token, state.Token)
+	require.Equal(t, poll.CompletedThrough, state.CompletedThrough)
+}
+
+func TestSaveProcurementListPageFinishesIfLeaseExpiresWithoutTakeover(t *testing.T) {
+	store := procurementTestStore(t)
+	ctx := t.Context()
+	poll, page := seedProcurementPageSave(t, store)
+	_, err := store.db.ExecContext(ctx, `
+		UPDATE procurement_source_state SET lease_until=now()+INTERVAL '1500 milliseconds' WHERE source=$1
+	`, poll.Source)
+	require.NoError(t, err)
+	release, done, _ := startLockedProcurementPageSave(t, store, poll, page)
+	require.Eventually(t, func() bool {
+		var expired bool
+		queryErr := store.db.GetContext(ctx, &expired, `
+			SELECT lease_until <= statement_timestamp() FROM procurement_source_state WHERE source=$1
+		`, poll.Source)
+		return queryErr == nil && expired
+	}, 4*time.Second, 20*time.Millisecond, "lease should expire before releasing the held procurement")
+
+	release()
+	require.NoError(t, <-done)
+	var state pollRow
+	require.NoError(t, store.db.GetContext(ctx, &state, `
+		SELECT next_cursor,completed_through FROM procurement_source_state WHERE source=$1
+	`, poll.Source))
+	require.Equal(t, page.NextCursor, state.Cursor)
+	require.Equal(t, poll.CompletedThrough, state.CompletedThrough)
+
+	require.NoError(t, store.FinishProcurementPoll(ctx, poll, entities.ProcurementPollResult{Complete: true}))
+	require.NoError(t, store.db.GetContext(ctx, &state, `
+		SELECT COALESCE(next_cursor,'') AS next_cursor,completed_through
+		FROM procurement_source_state WHERE source=$1
+	`, poll.Source))
+	require.Empty(t, state.Cursor)
+	require.NotNil(t, state.CompletedThrough)
+	require.WithinDuration(t, poll.StartedAt, *state.CompletedThrough, time.Microsecond)
+}
+
+func seedProcurementPageSave(
+	t *testing.T, store *Storage,
+) (entities.ProcurementPoll, entities.ProcurementListObservation) {
+
+	t.Helper()
+	ctx := t.Context()
+	source := "page-save-" + rand.Text()
+	t.Cleanup(func() {
+		for _, table := range []string{
+			"procurement_observation", "procurement_work", "procurement_list_unit", "procurement", "procurement_source_state",
+		} {
+			_, err := store.db.ExecContext(context.Background(), "DELETE FROM "+table+" WHERE source=$1", source)
+			require.NoError(t, err)
+		}
+	})
+	first, err := store.BeginProcurementPoll(ctx, source, entities.ProcurementPollBootstrap)
+	require.NoError(t, err)
+	require.NoError(t, store.FinishProcurementPoll(ctx, first, entities.ProcurementPollResult{Complete: true}))
+	poll, err := store.BeginProcurementPoll(ctx, source, entities.ProcurementPollIncremental)
+	require.NoError(t, err)
+	require.NoError(t, store.RenewProcurementPoll(ctx, poll))
+	deadline := time.Now().UTC().Add(24 * time.Hour)
+	held := entities.ProcurementSummary{
+		Key:      entities.ProcurementKey{Source: source, ExternalID: "held"},
+		Number:   "original",
+		Status:   entities.ProcurementStatusOpen,
+		Deadline: &deadline,
+	}
+	require.NoError(t, store.SaveProcurementListPage(ctx, poll, entities.ProcurementListObservation{
+		Records: []entities.ProcurementSummary{held}, NextCursor: "previous",
+	}))
+	added := held
+	added.Key.ExternalID, added.Number = "new", "new"
+	held.Number = "changed"
+	return poll, entities.ProcurementListObservation{
+		Records:    []entities.ProcurementSummary{added, held},
+		NextCursor: "next",
+		Raw:        &entities.ProcurementObject{Key: "synthetic/list", SHA256: fingerprint([]byte("list"))},
+	}
+}
+
+func startLockedProcurementPageSave(
+	t *testing.T, store *Storage, poll entities.ProcurementPoll, page entities.ProcurementListObservation,
+) (func(), <-chan error, *bytes.Buffer) {
+
+	t.Helper()
+	ctx := t.Context()
+	dsn, err := url.Parse(os.Getenv("TEST_CRDB_DSN"))
+	require.NoError(t, err)
+	query := dsn.Query()
+	query.Set("application_name", poll.Source)
+	dsn.RawQuery = query.Encode()
+	writerDB, err := sqlx.ConnectContext(ctx, "pgx", dsn.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writerDB.Close() })
+	log := new(bytes.Buffer)
+	writer := New(slog.New(slog.NewTextHandler(log, nil)), writerDB)
+
+	holder, err := store.db.BeginTxx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback() })
+	_, err = holder.ExecContext(ctx, "SET TRANSACTION PRIORITY HIGH")
+	require.NoError(t, err)
+	var held string
+	require.NoError(t, holder.GetContext(ctx, &held, `
+		SELECT number FROM procurement WHERE source=$1 AND external_id='held' FOR UPDATE
+	`, poll.Source))
+
+	writerCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		done <- writer.SaveProcurementListPage(writerCtx, poll, page)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = holder.Rollback()
+		<-done
+	})
+	require.Eventually(t, func() bool {
+		var running bool
+		queryErr := store.db.GetContext(ctx, &running, `
+			SELECT EXISTS (SELECT 1 FROM [SHOW CLUSTER QUERIES]
+			WHERE application_name=$1 AND phase='executing' AND query LIKE 'INSERT INTO procurement(%')
+		`, poll.Source)
+		return queryErr == nil && running
+	}, 4*time.Second, 20*time.Millisecond, "page writer must reach the held procurement row")
+	return func() { require.NoError(t, holder.Rollback()) }, done, log
+}
+
+func procurementPageSnapshot(t *testing.T, store *Storage, source string) map[string][]string {
+	t.Helper()
+	snapshot := make(map[string][]string)
+	for _, table := range []string{"procurement", "procurement_list_unit", "procurement_work", "procurement_observation"} {
+		var rows []string
+		require.NoError(t, store.db.SelectContext(t.Context(), &rows,
+			"SELECT row_to_json(r)::STRING FROM "+table+" AS r WHERE source=$1 ORDER BY 1", source))
+		snapshot[table] = rows
+	}
+	return snapshot
 }
 
 func TestStaleClaimCannotComplete(t *testing.T) {
