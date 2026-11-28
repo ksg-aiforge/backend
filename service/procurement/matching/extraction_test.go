@@ -735,3 +735,34 @@ func TestSplitRowsAgreeWithTheCardUnitInAnySpelling(t *testing.T) {
 		require.Empty(t, l.Questions, "«шт» and «Штука» are the same unit")
 	}
 }
+
+func TestTechnicalTokenBeforeTheArticleIsNotTheProductArticle(t *testing.T) {
+	const name, description = "Kaspersky Endpoint Security Стандартный", "Поддержка AES-256, артикул KL4863RAWFR"
+	const raw = name + " " + description
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(
+		name,
+	) + `,"description":` + strconv.Quote(
+		description,
+	) +
+		`,"quantity":"5","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	answer := `{"rows":[{"anchor":"c1-1","number":"","raw":"` + raw + `","row_ref":"c1-1#1","source_ids":["c1-1"]}],"facts":[` +
+		`{"target":"c1-1#1","field":"sku","value":"KL4863RAWFR","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"KL4863RAWFR"}]}` +
+		`],"unresolved":[],"non_product_sources":[]}`
+	set, err := ExtractLines(
+		context.Background(),
+		entities.MatchClaim{},
+		in,
+		nil,
+		&scriptedModel{answers: []string{answer}},
+	)
+	require.NoError(t, err, "a specification token such as AES-256 must not make the real article a mismatch")
+	require.Equal(t, "KL4863RAWFR", set.Lines[0].Value(skuField))
+}
+
+func TestSpelledOutUnitsKeepTheirClass(t *testing.T) {
+	require.Equal(t, normalUnit("шт"), normalUnit("усл. ед."))
+	require.Equal(t, normalUnit("Штука"), normalUnit("Условная единица"))
+	require.NotEqual(t, normalUnit("шт"), normalUnit("узлов"))
+}

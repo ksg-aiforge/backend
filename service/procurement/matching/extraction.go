@@ -897,9 +897,10 @@ func flagHiddenTerms(set *RequirementSet) {
 }
 
 func normalUnit(u string) string {
-	u = strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), ".")
+	spelled := strings.ToLower(strings.TrimSpace(u))
+	u = strings.TrimRight(spelled, ".")
 	switch {
-	case slices.Contains(countUnits(), u):
+	case slices.Contains(countUnits(), u) || slices.Contains(countUnits(), spelled):
 		return "count" // шт, штука, лицензия: one spelling class
 	case metric(u) != "":
 		return metric(u) // узлов, устройств: the licensing metric
@@ -999,12 +1000,14 @@ func checkArticle(l Line, facts []Fact, first Source) error {
 	}
 	named := articleTokens(first.Name)
 	if card && len(named) == 0 {
-		// The name has no article: the product article is the first one in the whole text, a
-		// later mention (compatibility, replaced model) is not the product.
-		named = articleTokens(first.Text)
-		if len(named) > 0 {
-			named = named[:1]
+		// The name has no article: the product article may stand anywhere in the text, but an
+		// article that is only mentioned as compatible or replaced is not the product.
+		for _, v := range skus {
+			if mentionedAsCompatible(first.Text, v) {
+				return errors.New("article differs from the source article")
+			}
 		}
+		return nil
 	}
 	if !card || len(named) == 0 {
 		return nil
@@ -1057,4 +1060,28 @@ func articleTokens(text string) []string {
 		}
 	}
 	return out
+}
+
+var compatibleMarker = regexp.MustCompile(
+	`(?i)(совместим|взамен|вместо|заменя|замена|compatible|replaces)[^,;.()]{0,40}$`,
+)
+
+// mentionedAsCompatible reports that every occurrence of the article in the text follows a
+// compatibility or replacement marker, so it names another product rather than this one.
+func mentionedAsCompatible(text, article string) bool {
+	found, plain := false, false
+	lower, needle := strings.ToLower(text), strings.ToLower(strings.TrimSpace(article))
+	for from := 0; ; {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			break
+		}
+		at := from + i
+		found = true
+		if !compatibleMarker.MatchString(text[:at]) {
+			plain = true
+		}
+		from = at + len(needle)
+	}
+	return found && !plain
 }
