@@ -91,6 +91,29 @@ func TestAttachmentPDFBackfill(t *testing.T) {
 	require.NotNil(t, files[0].Original)
 }
 
+func TestTenderFileReadScope(t *testing.T) {
+	db := procurementTestStore(t)
+	key, commonKey := preparePDFTestFile(t, db)
+	ctx := t.Context()
+	lotKeys := make(map[string]string)
+	for _, lot := range []string{"a", "b"} {
+		file := entities.ProcurementFile{ID: "terms", LotID: lot, Name: "Lot terms", URL: "https://example.test/" + lot}
+		fileKey := fingerprint([]byte(procurementFileID(file)))
+		require.NoError(t, db.RunInTx(ctx, func(ctx context.Context) error {
+			return db.saveFile(ctx, key, fileKey, file, false)
+		}))
+		lotKeys[lot] = fileKey
+	}
+	files, err := db.ReadTenderFiles(ctx, key, "a", "")
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	require.ElementsMatch(t, []string{commonKey, lotKeys["a"]}, []string{files[0].FileKey, files[1].FileKey})
+
+	files, err = db.ReadTenderFiles(ctx, key, "a", lotKeys["b"])
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
 func preparePDFTestFile(t *testing.T, db *Storage) (entities.ProcurementKey, string) {
 	t.Helper()
 	key := entities.ProcurementKey{Source: "preview-" + rand.Text(), ExternalID: "request"}

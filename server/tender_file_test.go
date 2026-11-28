@@ -15,6 +15,8 @@ import (
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
+	"git.limits.run/ksg/ai_forge/backend/pkg/s3"
+	objectstorage "git.limits.run/ksg/ai_forge/backend/storage/s3"
 )
 
 func TestTenderFilesWithoutObjectReader(t *testing.T) {
@@ -104,6 +106,49 @@ func TestTenderFilePreviewRangeAndScope(t *testing.T) {
 type memoryTenderObjects struct {
 	content map[string]string
 	opened  []string
+}
+
+func TestTenderFileReadsRangeFromObjectStorage(t *testing.T) {
+	const pdf = "%PDF-1.4\npreview\n%%EOF"
+	ranges := make(chan string, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("location") {
+			_, _ = io.WriteString(w, `<LocationConstraint>us-east-1</LocationConstraint>`)
+			return
+		}
+		if r.URL.Path != "/fixture/sha256/pdf" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodGet {
+			select {
+			case ranges <- r.Header.Get("Range"):
+			default:
+				t.Error("unexpected additional object read")
+			}
+		}
+		w.Header().Set("ETag", `"fixture"`)
+		http.ServeContent(w, r, "preview.pdf", time.Unix(1, 0), strings.NewReader(pdf))
+	}))
+	defer backend.Close()
+	client, err := s3.New(&s3.Config{
+		Endpoint: backend.URL, Bucket: "fixture", AccessKeyID: "test-key", SecretAccessKey: "test-secret",
+	})
+	require.NoError(t, err)
+	reader := &tenderReader{files: map[string]entities.TenderReadFile{
+		"request/file": {OriginalHash: "version", Preview: &entities.ProcurementObject{Key: "sha256/pdf"}},
+	}}
+	handler, err := NewHandler(t.Context(), NewTenderServer(reader, objectstorage.NewProcurementReader(client), nil),
+		nil, nil, "")
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tenders/request/files/file/preview.pdf?v=version", nil)
+	req.Header.Set("Range", "bytes=1-4")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusPartialContent, rec.Code, rec.Body.String())
+	require.Equal(t, "PDF-", rec.Body.String())
+	require.Len(t, ranges, 1)
+	require.Equal(t, "bytes=1-", <-ranges)
 }
 
 func (s *memoryTenderObjects) OpenProcurementObject(_ context.Context, key string) (io.ReadSeekCloser, error) {

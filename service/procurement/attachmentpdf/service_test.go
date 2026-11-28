@@ -60,6 +60,41 @@ func TestAttachmentPDFReusesPDFObject(t *testing.T) {
 	require.Empty(t, objects.stored)
 }
 
+func TestAttachmentPDFRecoversExtensionFromMediaType(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		media string
+	}{
+		{"Document.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+		{"Document.ods", "application/vnd.oasis.opendocument.spreadsheet"},
+		{"Document.eml", "message/rfc822"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if body["file_name"] != tc.name {
+					t.Errorf("file_name=%q, want %q", body["file_name"], tc.name)
+				}
+				w.Header().Set("Content-Type", "application/pdf")
+				_, _ = w.Write([]byte("%PDF-1.4\n%%EOF"))
+			}))
+			defer srv.Close()
+			endpoint, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+			objects := &testObjects{prefix: []byte("file-")}
+			service := New(srv.Client(), endpoint, objects, objects)
+			hash := strings.Repeat("b", 64)
+			_, err = service.Render(t.Context(), entities.ProcurementFile{Name: "Document"}, entities.ProcurementObject{
+				Key: "sha256/" + hash, SHA256: hash, MediaType: tc.media,
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestAttachmentPDFClassifiesResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

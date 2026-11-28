@@ -59,7 +59,7 @@ func nameFromMetadata(name, ext, mediaExt, rawURL string, supports func(string) 
 	if originalExt != htmlExtension && supports(originalExt) {
 		mediaExt = originalExt
 	}
-	if mediaExt == "" {
+	if !supports(mediaExt) {
 		return "", errors.New("unsupported attachment format")
 	}
 	if len(ext) == len(name) {
