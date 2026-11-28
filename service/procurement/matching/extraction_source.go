@@ -65,7 +65,7 @@ func splitSourceText(row *Line, source Source, facts []Fact) string {
 		}
 		for _, evidence := range fact.Evidence {
 			if evidence.ID == source.ID && !literal(row.Raw, evidence.Quote) &&
-				sharedCitationApplies(conditions, evidence.Quote) {
+				sharedCitationApplies(source.Text, conditions, evidence.Quote) {
 
 				pieces = append(pieces, evidence.Quote)
 			}
@@ -78,7 +78,13 @@ func splitSourceText(row *Line, source Source, facts []Fact) string {
 	return text
 }
 
-func sharedCitationApplies(source conditions, quote string) bool {
+var sourceClauseSeparator = regexp.MustCompile(`[;|\n]|\.\s+`)
+var commonCondition = regexp.MustCompile(
+	`(?i)^\s*(?:общ(?:ий|ая|ее|ие)\s+(?:срок|услов|требован|тип|вид)|` +
+		`(?:для всех|по всем|для каждой)(?:\s+(?:строк|позиц|компонент)|\s*[:—–-]))`,
+)
+
+func sharedCitationApplies(text string, source conditions, quote string) bool {
 	if explicitOrder.MatchString(quote) || explicitCapacity.MatchString(quote) {
 		return false
 	}
@@ -87,7 +93,9 @@ func sharedCitationApplies(source conditions, quote string) bool {
 			return false
 		}
 	}
-	return true
+	return slices.ContainsFunc(sourceClauseSeparator.Split(text, -1), func(clause string) bool {
+		return commonCondition.MatchString(clause) && literal(clause, quote)
+	})
 }
 
 func checkSplitDocumentOrders(out *Extraction, rows []int, source Source) {
@@ -221,6 +229,7 @@ func splitArticlesAssigned(out *Extraction, rows []int, articles []string) bool 
 }
 
 func rowNamesArticle(raw, sku string) bool {
+	raw = primaryArticleText(raw)
 	return slices.ContainsFunc(append(labelledArticles(raw), articleTokens(raw)...), func(candidate string) bool {
 		return squash(candidate) == sku
 	})
@@ -254,28 +263,71 @@ func rowArticles(line Line, facts []Fact) []string {
 }
 
 var articleLabel = regexp.MustCompile(
-	`(?i)(?:^|[^\p{L}\p{N}._/-])(?:sku|артикул|парт[ -]?номер|part[ -]?number|p/n)(?:\s*[:№#=]\s*|\s+)["'«“]?([\p{L}\p{N}][\p{L}\p{N}._/-]*)`,
+	`(?i)(?:^|[^\p{L}\p{N}._/-])(?:sku|артикул(?:\s+(?:товара|модуля|модели|продукта|лицензии))?|парт[ -]?номер|part[ -]?number|p/n)` +
+		`(?:\s*[:№#=][\s:№#=]*|\s+)["'«“]?([\p{L}\p{N}][\p{L}\p{N}._/-]*)`,
 )
-var compatibilityWording = regexp.MustCompile(`(?i)(совместим|подходит\s+для|compatible\s+with)\S*[^,;.]*$`)
+var compatibilityWording = regexp.MustCompile(`(?i)(совместим|подходит\s+для|compatible\s+with)`)
+
+func primaryArticleText(text string) string {
+	var primary []string
+	for _, clause := range sourceClauseSeparator.Split(text, -1) {
+		primary = append(primary, primaryArticleParts(clause)...)
+	}
+	return strings.Join(primary, "\n")
+}
+
+func primaryArticleParts(clause string) []string {
+	var primary []string
+	inCompatibility, sawCompatibleArticle := false, false
+	for _, part := range strings.Split(clause, ",") {
+		if match := compatibilityWording.FindStringIndex(part); match != nil {
+			primary = append(primary, part[:match[0]])
+			reference := part[match[1]:]
+			inCompatibility = true
+			sawCompatibleArticle = len(labelledArticles(reference))+len(articleTokens(reference)) > 0
+			continue
+		}
+		labelled := labelledArticles(part)
+		if inCompatibility && sawCompatibleArticle && len(labelled) > 0 {
+			inCompatibility = false
+		}
+		if !inCompatibility {
+			primary = append(primary, part)
+		} else if len(labelled)+len(articleTokens(part)) > 0 {
+			sawCompatibleArticle = true
+		}
+	}
+	return primary
+}
 
 func labelledArticles(text string) []string {
 	var out []string
 	for _, loc := range articleLabel.FindAllStringSubmatchIndex(text, -1) {
 		token := strings.TrimRight(text[loc[2]:loc[3]], "./-")
-		if !compatibilityWording.MatchString(text[:loc[0]]) && token != "" {
+		if token != "" && !isArticleLabelContinuation(token) {
 			out = append(out, token)
 		}
 	}
 	return out
 }
 
+func isArticleLabelContinuation(token string) bool {
+	switch strings.ToLower(token) {
+	case "модуля", "товара", "модели", "продукта", "лицензии", "не", "отсутствует":
+		return true
+	default:
+		return false
+	}
+}
+
 func primaryArticles(source Source) []string {
-	articles := append(labelledArticles(source.Name), labelledArticles(source.Text)...)
+	name, text := primaryArticleText(source.Name), primaryArticleText(source.Text)
+	articles := append(labelledArticles(name), labelledArticles(text)...)
 	if len(articles) == 0 {
-		articles = articleTokens(source.Name)
+		articles = articleTokens(name)
 	}
 	if len(articles) == 0 {
-		articles = articleTokens(source.Text)
+		articles = articleTokens(text)
 	}
 	var unique []string
 	for _, article := range articles {

@@ -158,10 +158,7 @@ func capacityRange(p entities.CatalogProduct, want string, tier [2]int64) (int64
 func cardTiers(p entities.CatalogProduct) [][2]int64 {
 	var out [][2]int64
 	for _, kv := range p.Params {
-		label := strings.ToLower(kv.Name)
-		if strings.Contains(label, "кол") || strings.Contains(label, "к-во") || strings.Contains(label, "capacity") ||
-			strings.Contains(label, "число") {
-
+		if countedCatalogParameter(kv.Name) {
 			// Any counted range is treated as a tier: an extra refusal (cores) is safe, a missed
 			// upper bound (licences, addresses) would be a false offer.
 			if lo, hi, ok := intRange(kv.Value); ok {
@@ -170,6 +167,12 @@ func cardTiers(p entities.CatalogProduct) [][2]int64 {
 		}
 	}
 	return out
+}
+
+func countedCatalogParameter(name string) bool {
+	label := strings.ToLower(name)
+	return strings.Contains(label, "кол") || strings.Contains(label, "к-во") ||
+		strings.Contains(label, "capacity") || strings.Contains(label, "число")
 }
 
 // withinTiers reports that the count lies inside every counted range of the card and the

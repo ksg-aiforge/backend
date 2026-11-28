@@ -506,6 +506,9 @@ func consistent(l Line, o Option) bool {
 func compatibleTerms(l Line, p entities.CatalogProduct) bool {
 	want := strings.ToLower(l.Value(licenseTypeField))
 	for _, field := range catalogCard(p).Fields {
+		if catalogueReference.MatchString(field.Text) || ambiguousCatalogWording.MatchString(field.Text) {
+			continue
+		}
 		value := strings.ToLower(strings.ReplaceAll(field.Text, "ё", "е"))
 		if strings.Contains(want, "продлен") &&
 			isBaseLicenseWording(value) {
@@ -516,8 +519,11 @@ func compatibleTerms(l Line, p entities.CatalogProduct) bool {
 			return false
 		}
 	}
+	expected := expectedConditions(l)
 	for _, kv := range p.Params {
-		if strings.Contains(strings.ToLower(kv.Name), "срок") {
+		if strings.Contains(strings.ToLower(kv.Name), "срок") &&
+			durationDescribesOffer(kv.Name+": "+kv.Value, expected) {
+
 			if !validTerm(l, kv.Value) {
 				return false
 			}

@@ -795,6 +795,9 @@ func seedOneRow(line *Line, item entities.ProcurementItem) {
 	}
 	unit := strings.TrimSpace(item.Unit)
 	haveUnit := line.Value(orderUnitField)
+	if hasCardQuantity && unit == "" && !recognizedUnit(haveUnit) {
+		line.Questions = append(line.Questions, "Единица заказа не указана в карточке или строке заявки")
+	}
 	if unit != "" && (!recognizedUnit(unit) ||
 		(haveUnit != "" && (!recognizedUnit(haveUnit) || normalUnit(haveUnit) != normalUnit(unit)))) {
 

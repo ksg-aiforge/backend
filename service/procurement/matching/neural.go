@@ -180,9 +180,9 @@ func compileStages(configs map[string]StageConfig) (map[string]modelStage, strin
 			return nil, "", err
 		}
 		stageRules := map[string]string{
-			ExtractStage: "converter-markdown-v1/structural-lines-v2/evidence-v9-authoritative-row-articles-units",
+			ExtractStage: "converter-markdown-v1/structural-lines-v2/evidence-v10-local-conditions-article-markers",
 			QueryStage:   "query-validator-v1",
-			SelectStage:  "quote-and-catalog-validator-v6-typed-evidence",
+			SelectStage:  "quote-and-catalog-validator-v7-scoped-catalog-evidence",
 		}
 		version := Digest(id, stageRules[id], p.system, p.shape, c.Model, c.Reasoning, strconv.Itoa(int(c.MaxTokens)))
 		versions = append(versions, version)
