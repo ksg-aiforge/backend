@@ -47,7 +47,6 @@ func newTestSubjectClassifier(
 
 	t.Helper()
 	classifier, err := NewSubjectClassifier(testChatClient(t, handler), testKey, SubjectSettings{
-
 		Provider: ProviderOpenRouter, Model: testModel, Reasoning: "high", MaxTokens: 8192,
 	})
 	require.NoError(t, err)
@@ -159,13 +158,11 @@ func TestSubjectClassifierRequest(t *testing.T) {
 
 	// Another configuration yields another session; the same one the same session.
 	other, err := NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey, SubjectSettings{
-
 		Provider: ProviderOpenRouter, Model: testModel, Reasoning: "low", MaxTokens: 2800,
 	})
 	require.NoError(t, err)
 	require.NotEqual(t, classifier.session, other.session)
 	same, err := NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey, SubjectSettings{
-
 		Provider: ProviderOpenRouter, Model: testModel, Reasoning: "high", MaxTokens: 8192,
 	})
 	require.NoError(t, err)
@@ -658,4 +655,21 @@ func TestSubjectFirstNoQuoteChecksEveryNameLine(t *testing.T) {
 	// Only the description holds it, or the long title with a short quote.
 	require.Equal(t, entities.QualificationUnknown, verdict("e3", "Масло макадамии для испытаний"))
 	require.Equal(t, entities.QualificationUnknown, verdict("e1", "химических реактивов"))
+}
+
+// A "no" quote that reads like a service, support or rights phrase may hide software, so it is
+// not accepted; a specific non-software subject still is.
+func TestDescribesNonSoftwareSubject(t *testing.T) {
+	for _, quote := range []string{
+		"Сопровождение программ", "Сопровождение системы", "Техническое сопровождение СЭД",
+		"Абонентское обслуживание", "Предоставление права использования", "Продление права использования",
+		"Передача неисключительных прав", "Права на использование", "Хостинг", "Обслуживание сайта",
+		"Поддержка сайта", "Доработка", "Информационно-технологическое сопровождение",
+		"Электронная подпись", "Ключи активации", "Обслуживание", "Сервисное обслуживание",
+	} {
+		require.False(t, describesNonSoftwareSubject(quote), quote)
+	}
+	for _, quote := range []string{"Сопровождение автомобилей", "Обслуживание лифтов", "Ремонт кровли здания"} {
+		require.True(t, describesNonSoftwareSubject(quote), quote)
+	}
 }

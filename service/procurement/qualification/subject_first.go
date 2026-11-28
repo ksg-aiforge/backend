@@ -481,12 +481,16 @@ func genericSubjectWord(word string) bool {
 }
 
 // softwareLikeWord reports words that start a service, support or access phrase and may hide
-// software ("сопровождению", "подписка", "информационных", "сертификат"): by the prompt they are
-// not evidence of a non-software subject on their own.
+// software ("сопровождению", "подписка", "информационных", "сертификат", "обслуживание", "права"):
+// by the prompt they are not evidence of a non-software subject on their own. Stems are matched
+// by prefix on every word of a hyphenated compound, so they are deliberately broad: a miss only
+// sends the lot to the general path.
 func softwareLikeWord(word string) bool {
 	for _, stem := range [...]string{
 		"сопровожд", "поддерж", "информацион", "доступ", "подписк", "продлен", "сертификат", "сервис", "лиценз",
 		"обновлен", "консультац", "настройк", "администрир", "облачн", "платформ", "техническ", "предоставлен",
+		"программ", "обслуживан", "абонентск", "прав", "использован", "неисключительн", "сайт", "хостинг",
+		"систем", "доработк", "технологическ", "ключ", "активаци", "электронн", "подпис", "сэд", "эдо", "эцп", "передач",
 	} {
 		if strings.HasPrefix(word, stem) {
 			return true

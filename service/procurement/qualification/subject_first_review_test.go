@@ -345,7 +345,6 @@ func TestNewSubjectClassifierAllowsOnlyOpenSourceModelsThroughOpenRouter(t *test
 	require.NoError(t, err)
 	require.Equal(t, 120*time.Second, classifier.Info().CallTimeout)
 	plain, err := NewSubjectClassifier(client, testKey, SubjectSettings{
-
 		Provider: ProviderOpenRouter, Model: testModel, Reasoning: "low", MaxTokens: 2800,
 	})
 	require.NoError(t, err)

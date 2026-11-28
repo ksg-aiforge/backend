@@ -313,14 +313,10 @@ func (m *QualificationManager) assessSubject(
 		slog.Int("group", qualification.CanaryGroup(key)), slog.Int("percent", m.subjectPercent),
 		slog.Any("cost_estimate", usage.CostEstimate), slog.Bool("cost_estimated", usage.CostEstimate != nil),
 	}
-	if info, ok := m.subject.(interface {
-		Info() qualification.SubjectInfo
-	}); ok {
-		settings := info.Info()
-		attrs = append(attrs, slog.String("subject_model", settings.Model),
-			slog.String("subject_reasoning", settings.Reasoning),
-			slog.Int("subject_max_tokens", int(settings.MaxTokens)), slog.String("subject_version", settings.Version))
-	}
+	settings := m.subject.Info()
+	attrs = append(attrs, slog.String("subject_model", settings.Model),
+		slog.String("subject_reasoning", settings.Reasoning),
+		slog.Int("subject_max_tokens", int(settings.MaxTokens)), slog.String("subject_version", settings.Version))
 	if err != nil {
 		check.ReasonCode = entities.QualificationModelError
 		check.Note += " Модель не смогла проверить условие."
