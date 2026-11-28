@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
@@ -331,6 +334,11 @@ func extractBatch(
 	for _, s := range batch {
 		if s.Role == dataRole && !covered[s.ID] {
 			set.incomplete(s.ID, "Строка источника пропущена при извлечении")
+		}
+	}
+	for _, s := range batch {
+		if s.Address == "card/properties" && !covered[s.ID] {
+			set.incomplete(s.ID, "Условия закупки из карточки не разобраны")
 		}
 	}
 	*facts = append(*facts, out.Facts...)
@@ -660,6 +668,12 @@ func acceptExtraction(src []Source, out *Extraction) error {
 		if !has {
 			return errors.New("row without product facts")
 		}
+		if hasArticleToken(l.Raw) && !slices.ContainsFunc(out.Facts, func(f Fact) bool {
+			return f.Target == l.Ref && f.Field == skuField
+		}) {
+
+			return errors.New("explicit article not kept")
+		}
 	}
 	return validateExtraction(src, *out)
 }
@@ -720,38 +734,55 @@ func seedCardQuantities(set *RequirementSet, in entities.QualificationInput) {
 			items[fmt.Sprintf("c%d-%d", i+1, j+1)] = item
 		}
 	}
+	rowsOf := map[string][]int{}
+	for k, line := range set.Lines {
+		if len(line.Sources) > 0 {
+			rowsOf[line.Sources[0]] = append(rowsOf[line.Sources[0]], k)
+		}
+	}
+	for source, ix := range rowsOf {
+		if len(ix) > 1 {
+			confirmSplitQuantity(set, ix, items[source])
+		}
+	}
 	for k := range set.Lines {
 		line := &set.Lines[k]
-		if len(line.Sources) == 0 {
+		if len(line.Sources) == 0 || len(rowsOf[line.Sources[0]]) != 1 {
 			continue
 		}
-		item, ok := items[line.Sources[0]]
-		if !ok || item.Quantity == nil || strings.TrimSpace(*item.Quantity) == "" {
-			continue
+		if item, ok := items[line.Sources[0]]; ok {
+			seedOneRow(line, item)
 		}
-		qty := strings.TrimSpace(*item.Quantity)
-		fact := func(field, value, quote string) Fact {
-			return Fact{
-				Target: line.Ref, Field: field, Value: value, Qualifier: "exact", Action: "stated",
-				Evidence: []Evidence{{ID: line.Sources[0], Quote: quote}},
-			}
+	}
+}
+
+// seedOneRow applies the structured card quantity and unit to the only row of a position.
+func seedOneRow(line *Line, item entities.ProcurementItem) {
+	if item.Quantity == nil || strings.TrimSpace(*item.Quantity) == "" {
+		return
+	}
+	qty := strings.TrimSpace(*item.Quantity)
+	fact := func(field, value, quote string) Fact {
+		return Fact{
+			Target: line.Ref, Field: field, Value: value, Qualifier: "exact", Action: "stated",
+			Evidence: []Evidence{{ID: line.Sources[0], Quote: quote}},
 		}
-		switch have := line.Value(orderQuantityField); {
-		case have == "":
-			value := canonicalQuantity(qty)
-			if value == "" {
-				value = qty
-			}
-			line.Facts = append(line.Facts, fact(orderQuantityField, value, qty))
-		case !sameNumber(have, qty):
-			line.Questions = append(
-				line.Questions,
-				"Количество в карточке ("+qty+") расходится с извлечённым ("+have+")",
-			)
+	}
+	switch have := line.Value(orderQuantityField); {
+	case have == "":
+		value := canonicalQuantity(qty)
+		if value == "" {
+			value = qty
 		}
-		if unit := strings.TrimSpace(item.Unit); line.Value("order_unit") == "" && recognizedUnit(unit) {
-			line.Facts = append(line.Facts, fact("order_unit", unit, unit))
-		}
+		line.Facts = append(line.Facts, fact(orderQuantityField, value, qty))
+	case !sameNumber(have, qty):
+		line.Questions = append(
+			line.Questions,
+			"Количество в карточке ("+qty+") расходится с извлечённым ("+have+")",
+		)
+	}
+	if unit := strings.TrimSpace(item.Unit); line.Value("order_unit") == "" && recognizedUnit(unit) {
+		line.Facts = append(line.Facts, fact("order_unit", unit, unit))
 	}
 }
 
@@ -828,16 +859,84 @@ func joinQuotes(evidence []Evidence) string {
 
 var durationMarker = regexp.MustCompile(`(?i)(год|лет|мес|year|month)`)
 
-// flagHiddenTerms stops a line whose term survives only as a customer term: such a
-// condition is not compared with the catalog, and a term must be.
+var (
+	quantityMarker = regexp.MustCompile(`(?i)[0-9]\s*(шт|штук|лиценз|устройств|узл|пользоват|user|licen|device|pcs)`)
+	kindMarker     = regexp.MustCompile(
+		`(?i)(дистрибутив|носител|подписк|поддержк|продлен|новая лиценз|renewal|subscription|support|upgrade)`,
+	)
+)
+
+// flagHiddenTerms stops a line whose term, quantity or kind of delivery survives only as a
+// customer term: such a condition is not compared with the catalog, and these three must be.
 func flagHiddenTerms(set *RequirementSet) {
+	checks := []struct {
+		field, note string
+		marker      *regexp.Regexp
+	}{
+		{"term", "Срок указан только среди условий заказчика", durationMarker},
+		{orderQuantityField, "Количество указано только среди условий заказчика", quantityMarker},
+		{"license_type", "Вид поставки указан только среди условий заказчика", kindMarker},
+	}
 	for k := range set.Lines {
 		line := &set.Lines[k]
-		if line.Value("term") != "" {
-			continue
-		}
-		if slices.ContainsFunc(customerTerms(*line), durationMarker.MatchString) {
-			line.Questions = append(line.Questions, "Срок указан только среди условий заказчика")
+		for _, c := range checks {
+			if line.Value(c.field) == "" && slices.ContainsFunc(customerTerms(*line), c.marker.MatchString) {
+				line.Questions = append(line.Questions, c.note)
+			}
 		}
 	}
+}
+
+// confirmSplitQuantity handles one card position that the model split into several rows:
+// the card quantity belongs to the whole position, so it is never copied into each row;
+// the rows' own quantities must add up to it, otherwise every row is stopped.
+func confirmSplitQuantity(set *RequirementSet, rows []int, item entities.ProcurementItem) {
+	if item.Quantity == nil || strings.TrimSpace(*item.Quantity) == "" {
+		return
+	}
+	total, want := new(big.Rat), canonicalQuantity(*item.Quantity)
+	sum := true
+	for _, k := range rows {
+		v, ok := amount(canonicalQuantity(set.Lines[k].Value(orderQuantityField)))
+		if !ok {
+			sum = false
+			break
+		}
+		total.Add(total, v)
+	}
+	if sum && want != "" && sameNumber(total.FloatString(4), want) {
+		return
+	}
+	for _, k := range rows {
+		set.Lines[k].Questions = append(
+			set.Lines[k].Questions,
+			"Количество позиции карточки ("+strings.TrimSpace(
+				*item.Quantity,
+			)+") разбито на несколько строк, распределение не подтверждено",
+		)
+	}
+}
+
+var articleCandidate = regexp.MustCompile(`[\p{L}\p{N}][\p{L}\p{N}._/-]*[\p{L}\p{N}]`)
+
+// hasArticleToken reports an article-like token (KS-500, CPEBP-NGTX, KL4050RAQFR): at
+// least five characters, two capitals, and a digit or a hyphen. A row whose text
+// names such an article must keep it as a sku fact; losing it would let any product with
+// the same name become an exact candidate.
+func hasArticleToken(text string) bool {
+	for _, token := range articleCandidate.FindAllString(text, -1) {
+		capitals, digit, hyphen := 0, false, strings.Contains(token, "-")
+		for _, r := range token {
+			switch {
+			case unicode.IsUpper(r):
+				capitals++
+			case unicode.IsDigit(r):
+				digit = true
+			}
+		}
+		if utf8.RuneCountInString(token) >= 5 && capitals >= 2 && (digit || hyphen) {
+			return true
+		}
+	}
+	return false
 }

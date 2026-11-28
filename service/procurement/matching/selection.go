@@ -471,6 +471,9 @@ func validateChecks(o Option, checks []Check, raw string) error {
 				return errors.New("unverified catalog citation")
 			}
 		}
+		if ch.Verdict == "no" && !catalogConfirms(ch, fields) {
+			return errors.New("refusal without catalog evidence")
+		}
 	}
 	return nil
 }
@@ -556,23 +559,56 @@ func downgradeUnsupported(opts []Option, as []Assessment, raw string) []Assessme
 			}
 		}
 		for j, ch := range a.Checks {
-			bad := ch.Verdict != unknownVerdict && len(ch.Evidence) == 0
-			for _, e := range ch.Evidence {
-				bad = bad || !citationHolds(ch, fields, raw, e)
-			}
-			if bad {
-				as[i].Checks[j].Verdict = unknownVerdict
-				as[i].Checks[j].Evidence = nil
-			}
+			as[i].Checks[j] = vouchedCheck(ch, fields, raw)
 		}
 	}
 	return as
 }
 
+// vouchedCheck keeps a check as the model gave it only when its evidence holds; a
+// refusal needs a quote of the card, and quotes of the request are kept under their own
+// source. Anything else becomes "unknown" without evidence.
+func vouchedCheck(ch Check, fields map[string]string, raw string) Check {
+	bad := ch.Verdict != unknownVerdict && len(ch.Evidence) == 0
+	if ch.Verdict == "no" {
+		ch.Evidence = ownSourceForRequestQuotes(ch.Evidence, fields, raw)
+	}
+	for _, e := range ch.Evidence {
+		bad = bad || !citationHolds(ch, fields, raw, e)
+	}
+	bad = bad || (ch.Verdict == "no" && !catalogConfirms(ch, fields))
+	if bad {
+		ch.Verdict, ch.Evidence = unknownVerdict, nil
+	}
+	return ch
+}
+
 // citationHolds accepts a literal quote of the option's catalog field. A refusal ("no")
 // may also quote the request line itself: it can only block an offer, never create one.
 func citationHolds(ch Check, fields map[string]string, raw string, e Evidence) bool {
-	return literal(fields[e.ID], e.Quote) || (ch.Verdict == "no" && literal(raw, e.Quote))
+	return literal(fields[e.ID], e.Quote) || (ch.Verdict == "no" && e.ID == requestSource && literal(raw, e.Quote))
+}
+
+// requestSource is the source id under which a quote of the request line is kept.
+const requestSource = "request"
+
+// catalogConfirms reports that at least one quote is a literal part of the cited card field:
+// a refusal needs the product itself to contradict the request, not the request alone.
+func catalogConfirms(ch Check, fields map[string]string) bool {
+	return slices.ContainsFunc(ch.Evidence, func(e Evidence) bool { return literal(fields[e.ID], e.Quote) })
+}
+
+// ownSourceForRequestQuotes re-labels quotes that are not in the cited card field but are
+// in the request line, so a quote of the request is never stored as a catalog citation.
+func ownSourceForRequestQuotes(evidence []Evidence, fields map[string]string, raw string) []Evidence {
+	out := make([]Evidence, len(evidence))
+	for i, e := range evidence {
+		if !literal(fields[e.ID], e.Quote) && literal(raw, e.Quote) {
+			e.ID = requestSource
+		}
+		out[i] = e
+	}
+	return out
 }
 
 // isBaseLicenseWording matches a base (non-renewal) licence, not marketing words such as

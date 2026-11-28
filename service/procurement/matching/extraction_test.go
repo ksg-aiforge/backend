@@ -320,3 +320,191 @@ func TestDeliverableKindIsExtractedAndCrossChecked(t *testing.T) {
 	require.Contains(t, reqs[0].Value, "дистрибутив")
 	require.Contains(t, reqs[0].Value, "разные объекты")
 }
+
+const splitText = "Лицензия Kaspersky KL4050RAQFR партии 20 шт, 30 шт, 25 шт"
+
+func splitInput(t *testing.T) entities.QualificationInput {
+	t.Helper()
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(splitText) +
+		`,"quantity":"50","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	return in
+}
+
+func splitRowsAnswer(qty1, qty2 string) string {
+	row := func(ref string) string {
+		return `{"anchor":"c1-1","number":"","raw":"` + splitText + `","row_ref":"` + ref + `","source_ids":["c1-1"]}`
+	}
+	fact := func(ref, field, value, quote string) string {
+		return `{"target":"` + ref + `","field":"` + field + `","value":"` + value + `","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"` + quote + `"}]}`
+	}
+	facts := []string{
+		fact("c1-1#1", "sku", "KL4050RAQFR", "KL4050RAQFR"),
+		fact("c1-1#2", "sku", "KL4050RAQFR", "KL4050RAQFR"),
+	}
+	if qty1 != "" {
+		facts = append(
+			facts,
+			fact("c1-1#1", "order_qty", qty1, qty1+" шт"),
+			fact("c1-1#2", "order_qty", qty2, qty2+" шт"),
+		)
+	}
+	return `{"rows":[` + row("c1-1#1") + `,` + row("c1-1#2") + `],"facts":[` + strings.Join(facts, ",") +
+		`],"unresolved":[],"non_product_sources":[]}`
+}
+
+func TestCardQuantityIsNotCopiedIntoEachSplitRow(t *testing.T) {
+	m := &scriptedModel{answers: []string{splitRowsAnswer("", "")}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, splitInput(t), nil, m)
+	require.NoError(t, err)
+	require.Len(t, set.Lines, 2)
+	for _, l := range set.Lines {
+		require.Empty(t, l.Value(orderQuantityField), "the card quantity belongs to the whole position")
+		require.NotEmpty(t, l.Questions, "the split of the quantity must be confirmed")
+	}
+}
+
+func TestSplitRowsMustAddUpToTheCardQuantity(t *testing.T) {
+	ok, err := ExtractLines(
+		context.Background(),
+		entities.MatchClaim{},
+		splitInput(t),
+		nil,
+		&scriptedModel{answers: []string{splitRowsAnswer("20", "30")}},
+	)
+	require.NoError(t, err)
+	require.Len(t, ok.Lines, 2)
+	for _, l := range ok.Lines {
+		require.Empty(t, l.Questions, "20 + 30 = 50 is the card quantity")
+	}
+	bad, err := ExtractLines(
+		context.Background(),
+		entities.MatchClaim{},
+		splitInput(t),
+		nil,
+		&scriptedModel{answers: []string{splitRowsAnswer("20", "25")}},
+	)
+	require.NoError(t, err)
+	for _, l := range bad.Lines {
+		require.NotEmpty(t, l.Questions, "20 + 25 differs from 50")
+	}
+}
+
+func TestArticleLikeTokens(t *testing.T) {
+	for _, s := range []string{"Suite Pro KS-500 на 1 год", "подписка CPEBP-NGTX", "Kaspersky KL4050RAQFR", "RC-С-Base-License"} {
+		require.True(t, hasArticleToken(s), s)
+	}
+	for _, s := range []string{
+		"Kaspersky Endpoint Security для бизнеса", "сертификат ФСТЭК России", "Windows 11 Pro", "50-99 Node 1 year",
+		"Рег.номер ПО: 205, 18.03.2016", "Next Generation Security Management", "SandBlast", "Check Point 9400 Plus",
+	} {
+		require.False(t, hasArticleToken(s), s)
+	}
+}
+
+func TestExplicitArticleMustSurviveExtraction(t *testing.T) {
+	const text = "Suite Pro KS-500 1 год 50 шт"
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(
+		text,
+	) + `,"quantity":"50","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	product := `{"target":"c1-1#1","field":"product","value":"Suite Pro","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"Suite Pro"}]}`
+	sku := `{"target":"c1-1#1","field":"sku","value":"KS-500","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"KS-500"}]}`
+	answer := func(facts string) string {
+		return `{"rows":[{"anchor":"c1-1","number":"","raw":"` + text + `","row_ref":"c1-1#1","source_ids":["c1-1"]}],"facts":[` + facts + `],"unresolved":[],"non_product_sources":[]}`
+	}
+	m := &scriptedModel{answers: []string{answer(product), answer(product + "," + sku)}}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, m)
+	require.NoError(t, err)
+	require.Equal(t, 2, m.calls, "an answer that dropped the explicit article is asked again")
+	require.Equal(t, "KS-500", set.Lines[0].Value(skuField))
+
+	stuck := &scriptedModel{answers: []string{answer(product)}}
+	_, err = ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, stuck)
+	var se *StageError
+	require.ErrorAs(t, err, &se)
+	require.Equal(t, 3, stuck.calls)
+}
+
+func TestQuantityOrKindHiddenInCustomerTermStopsTheLine(t *testing.T) {
+	var in entities.QualificationInput // a card item without a structured quantity
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":"Лицензия Kaspersky KL4050RAQFR дистрибутив на DVD 26 штук"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	row := `{"anchor":"c1-1","number":"","raw":"Лицензия Kaspersky KL4050RAQFR дистрибутив на DVD 26 штук","row_ref":"c1-1#1","source_ids":["c1-1"]}`
+	fact := func(field, value, quote string) string {
+		return `{"target":"c1-1#1","field":"` + field + `","value":"` + value + `","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"` + quote + `"}]}`
+	}
+	answer := func(extra ...string) string {
+		facts := append([]string{fact("sku", "KL4050RAQFR", "KL4050RAQFR")}, extra...)
+		return `{"rows":[` + row + `],"facts":[` + strings.Join(
+			facts,
+			",",
+		) + `],"unresolved":[],"non_product_sources":[]}`
+	}
+	for name, extra := range map[string][]string{
+		"kind":     {fact("customer_term", "дистрибутив на DVD", "дистрибутив на DVD")},
+		"quantity": {fact("customer_term", "26 штук", "26 штук")},
+	} {
+		set, err := ExtractLines(
+			context.Background(),
+			entities.MatchClaim{},
+			in,
+			nil,
+			&scriptedModel{answers: []string{answer(extra...)}},
+		)
+		require.NoError(t, err, name)
+		require.NotEmpty(t, set.Lines[0].Questions, name)
+	}
+	set, err := ExtractLines(
+		context.Background(),
+		entities.MatchClaim{},
+		in,
+		nil,
+		&scriptedModel{answers: []string{answer(
+			fact("license_type", "дистрибутив", "дистрибутив"), fact("order_qty", "26", "26 штук"),
+			fact("customer_term", "дистрибутив на DVD", "дистрибутив на DVD"),
+		)}},
+	)
+	require.NoError(t, err)
+	require.Empty(t, set.Lines[0].Questions, "the checked facts exist, so the customer term is only a note")
+}
+
+func TestIgnoredCardConditionsAreMarkedIncomplete(t *testing.T) {
+	var in entities.QualificationInput
+	card := `{"card":{"properties":{"Условия":"Допускается поставка эквивалента"},"lots":[{"id":"L1","items":[{"id":"i1","name":` +
+		strconv.Quote(
+			itemText,
+		) + `,"quantity":"50","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	item := `{"rows":[{"anchor":"c1-1","number":"","raw":"` + itemText + `","row_ref":"c1-1#1","source_ids":["c1-1"]}],"facts":[` +
+		`{"target":"c1-1#1","field":"sku","value":"KL4050RAQFR","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"KL4050RAQFR"}]}],` +
+		`"unresolved":[],"non_product_sources":[]}`
+	silent := `{"rows":[],"facts":[],"unresolved":[],"non_product_sources":[]}`
+	accounted := `{"rows":[],"facts":[],"unresolved":[],"non_product_sources":["conditions"]}`
+	set, err := ExtractLines(
+		context.Background(),
+		entities.MatchClaim{},
+		in,
+		nil,
+		&scriptedModel{answers: []string{item, silent}},
+	)
+	require.NoError(t, err)
+	require.False(t, set.Complete, "conditions that produced nothing and were not accounted for must be flagged")
+	set, err = ExtractLines(
+		context.Background(),
+		entities.MatchClaim{},
+		in,
+		nil,
+		&scriptedModel{answers: []string{item, accounted}},
+	)
+	require.NoError(t, err)
+	require.True(t, set.Complete)
+}
+
+func TestExtractPromptAsksToAccountForCardConditions(t *testing.T) {
+	p, err := loadPrompt(ExtractStage)
+	require.NoError(t, err)
+	require.Contains(t, p.system, "Фрагмент conditions")
+}

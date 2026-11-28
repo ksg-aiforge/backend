@@ -266,7 +266,8 @@ func TestTierWithoutOrderedQuantityIsNotGuessed(t *testing.T) {
 	require.False(t, ok, "the lower bound of a tier is not the ordered quantity")
 }
 
-func TestRefusalMayCiteTheRequestLine(t *testing.T) {
+func refusalFixture(t *testing.T, rawConsistencyEvidence string) (Line, []Option, string) {
+	t.Helper()
 	price := "100"
 	vat := false
 	p := entities.CatalogProduct{
@@ -281,7 +282,46 @@ func TestRefusalMayCiteTheRequestLine(t *testing.T) {
 	answer := `{"options":[{"option_id":"` + opts[0].ID + `","checks":[` +
 		`{"requirement_id":"r1","verdict":"yes","evidence":[{"id":"p5.name","quote":"Kaspersky Suite"}]},` +
 		`{"requirement_id":"r2","verdict":"yes","evidence":[{"id":"p5.sku","quote":"KL1"}]},` +
-		`{"requirement_id":"raw_consistency","verdict":"no","evidence":[{"id":"c1-1","quote":"Новая лицензия"}]}]}]}`
+		`{"requirement_id":"raw_consistency","verdict":"no","evidence":[` + rawConsistencyEvidence + `]}]}]}`
+	return l, opts, answer
+}
+
+func TestRefusalNeedsCatalogEvidence(t *testing.T) {
+	// Only the request is quoted, once under its own source and once under a catalog field id.
+	for _, evidence := range []string{
+		`{"id":"c1-1","quote":"Новая лицензия"}`,
+		`{"id":"p5.param0","quote":"Новая лицензия"}`,
+	} {
+		l, opts, answer := refusalFixture(t, evidence)
+		approved, decisions, err := Selector{
+			Model: &scriptedModel{answers: []string{answer}},
+		}.assess(
+			context.Background(),
+			entities.MatchClaim{},
+			l,
+			opts,
+		)
+		require.NoError(t, err)
+		require.Empty(t, approved)
+		state, _ := noOffer(l, decisions)
+		require.Equal(
+			t,
+			needsData,
+			state,
+			"a refusal the catalog does not confirm is only an open question: %s",
+			evidence,
+		)
+		for _, c := range decisions[0].Checks {
+			require.NotEqual(t, "no", c.Verdict, evidence)
+		}
+	}
+}
+
+func TestRefusalKeepsRequestQuoteUnderItsOwnSource(t *testing.T) {
+	l, opts, answer := refusalFixture(
+		t,
+		`{"id":"p5.param0","quote":"Тип лицензии: Продление"},{"id":"c1-1","quote":"Новая лицензия"}`,
+	)
 	approved, decisions, err := Selector{
 		Model: &scriptedModel{answers: []string{answer}},
 	}.assess(
@@ -293,7 +333,16 @@ func TestRefusalMayCiteTheRequestLine(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, approved)
 	state, _ := noOffer(l, decisions)
-	require.Equal(t, "no_match", state, "a refusal that quotes the request must not degrade to needs_data")
+	require.Equal(t, "no_match", state)
+	var ids []string
+	for _, c := range decisions[0].Checks {
+		if c.ID == rawConsistency {
+			for _, e := range c.Evidence {
+				ids = append(ids, e.ID)
+			}
+		}
+	}
+	require.Equal(t, []string{"p5.param0", requestSource}, ids)
 }
 
 func TestIntRangeReadsGroupedThousands(t *testing.T) {
@@ -435,4 +484,39 @@ func TestCapacityWithTermKeepsTheCapacity(t *testing.T) {
 		ok,
 		"10 devices per pack cannot cover 50 without stacking; the demand must survive the term wording",
 	)
+}
+
+func TestOrderAboveTheCardTierIsNotPricedWithoutAnExtractedRange(t *testing.T) {
+	card := []entities.CatalogProduct{tierProduct("2757.6", "от 50 до 99", 50)}
+	_, ok := quoteOption(
+		Line{Facts: []Fact{{Field: orderQuantityField, Value: "120"}, {Field: "order_unit", Value: "шт."}}},
+		card,
+	)
+	require.False(t, ok, "120 units do not fit a 50-99 tier")
+	_, ok = quoteOption(
+		Line{Facts: []Fact{{Field: orderQuantityField, Value: "30"}, {Field: "order_unit", Value: "шт."}}},
+		card,
+	)
+	require.False(t, ok, "30 units are below the tier")
+	q, ok := quoteOption(
+		Line{Facts: []Fact{{Field: orderQuantityField, Value: "50"}, {Field: "order_unit", Value: "шт."}}},
+		card,
+	)
+	require.True(t, ok)
+	require.Equal(t, "137880.00", q.Total, "the reference line stays correct")
+}
+
+func TestOrderInsideTheRangeOfTheRequestIsNotComparedWithItsLowerBound(t *testing.T) {
+	card := []entities.CatalogProduct{tierProduct("2757.6", "от 50 до 99", 50)}
+	line := Line{Facts: []Fact{
+		{Field: coverageField, Value: "50-99 Node"},
+		{Field: orderQuantityField, Value: "60"},
+		{Field: "order_unit", Value: "узлов"},
+	}}
+	q, ok := quoteOption(line, card)
+	require.True(t, ok, "60 nodes lie inside the requested 50-99 range")
+	require.Equal(t, "165456.00", q.Total)
+	line.Facts[1].Value = "120"
+	_, ok = quoteOption(line, card)
+	require.False(t, ok, "120 nodes lie outside the requested range")
 }

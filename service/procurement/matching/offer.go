@@ -150,6 +150,21 @@ func capacityRange(p entities.CatalogProduct, want string, tier [2]int64) (int64
 	}
 	return 0, 0
 }
+
+// cardTier returns the closed unit range of a card regardless of the stated metric.
+func cardTier(p entities.CatalogProduct) (int64, int64) {
+	for _, kv := range p.Params {
+		label := strings.ToLower(kv.Name)
+		if strings.Contains(label, "кол") || strings.Contains(label, "к-во") || strings.Contains(label, "capacity") ||
+			strings.Contains(label, "число") {
+
+			if lo, hi, ok := intRange(kv.Value); ok {
+				return lo, hi
+			}
+		}
+	}
+	return 0, 0
+}
 func capacity(p entities.CatalogProduct, want string) int64 {
 	// A named capacity must use the same licensing metric as the requirement.
 	for _, kv := range p.Params {
@@ -235,7 +250,17 @@ func (d licenseDemand) withOrder(l Line) (licenseDemand, bool) {
 		u := strings.ToLower(strings.TrimSpace(l.Value("order_unit")))
 		switch {
 		case metric(u) != "":
-			if (d.metric != "" && d.metric != metric(u)) || (d.minimum != 0 && d.minimum != n) {
+			if d.metric != "" && d.metric != metric(u) {
+				return d, false
+			}
+			if d.maximum > 0 { // a requested range: the order must lie inside it
+				if n < d.minimum || n > d.maximum {
+					return d, false
+				}
+				d.metric, d.ordered = metric(u), n
+				break
+			}
+			if d.minimum != 0 && d.minimum != n {
 				return d, false
 			}
 			d.metric, d.minimum, d.exact = metric(u), n, true
@@ -255,6 +280,10 @@ func (d licenseDemand) quantify(
 ) (int64, int64, bool) {
 
 	count := max(d.ordered, 1)
+	if lo, hi := cardTier(base); hi > 0 && int64(base.MinQuantity) == lo && (d.minimum == 0 && d.maximum == 0) {
+		// A per-unit tier card sells only inside its own bounds, whatever Extract kept.
+		return count, 0, len(extensions) == 0 && count >= lo && count <= hi
+	}
 	if d.minimum == 0 && d.maximum == 0 {
 		return count, 0, len(extensions) == 0
 	}

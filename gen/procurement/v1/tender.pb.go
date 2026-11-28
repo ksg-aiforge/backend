@@ -1264,15 +1264,20 @@ func (x *SavedProposal) GetSavedAt() *timestamppb.Timestamp {
 
 // A single proposal row.
 type ProposalRow struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Sku           string                 `protobuf:"bytes,2,opt,name=sku,proto3" json:"sku,omitempty"`
-	Name          string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
-	Qty           float64                `protobuf:"fixed64,4,opt,name=qty,proto3" json:"qty,omitempty"`
-	PriceRub      float64                `protobuf:"fixed64,5,opt,name=price_rub,json=priceRub,proto3" json:"price_rub,omitempty"`
-	VatRate       int32                  `protobuf:"varint,6,opt,name=vat_rate,json=vatRate,proto3" json:"vat_rate,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Id       string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Sku      string                 `protobuf:"bytes,2,opt,name=sku,proto3" json:"sku,omitempty"`
+	Name     string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	Qty      float64                `protobuf:"fixed64,4,opt,name=qty,proto3" json:"qty,omitempty"`
+	PriceRub float64                `protobuf:"fixed64,5,opt,name=price_rub,json=priceRub,proto3" json:"price_rub,omitempty"`
+	VatRate  int32                  `protobuf:"varint,6,opt,name=vat_rate,json=vatRate,proto3" json:"vat_rate,omitempty"`
+	// True when the row carries customer conditions that the catalog could not prove;
+	// a manager must check them before the proposal is sent.
+	ManualCheck bool `protobuf:"varint,7,opt,name=manual_check,json=manualCheck,proto3" json:"manual_check,omitempty"`
+	// Text of the manual-check note, present only when manual_check is true.
+	ManualCheckNote *string `protobuf:"bytes,8,opt,name=manual_check_note,json=manualCheckNote,proto3,oneof" json:"manual_check_note,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ProposalRow) Reset() {
@@ -1345,6 +1350,20 @@ func (x *ProposalRow) GetVatRate() int32 {
 		return x.VatRate
 	}
 	return 0
+}
+
+func (x *ProposalRow) GetManualCheck() bool {
+	if x != nil {
+		return x.ManualCheck
+	}
+	return false
+}
+
+func (x *ProposalRow) GetManualCheckNote() string {
+	if x != nil && x.ManualCheckNote != nil {
+		return *x.ManualCheckNote
+	}
+	return ""
 }
 
 // A comment or status transition shown in a tender feed.
@@ -1579,14 +1598,17 @@ const file_procurement_v1_tender_proto_rawDesc = "" +
 	"\f_valid_until\"\x81\x01\n" +
 	"\rSavedProposal\x129\n" +
 	"\bproposal\x18\x01 \x01(\v2\x1d.procurement.v1.ProposalDraftR\bproposal\x125\n" +
-	"\bsaved_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\asavedAt\"\x8d\x01\n" +
+	"\bsaved_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\asavedAt\"\xf7\x01\n" +
 	"\vProposalRow\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
 	"\x03sku\x18\x02 \x01(\tR\x03sku\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x10\n" +
 	"\x03qty\x18\x04 \x01(\x01R\x03qty\x12\x1b\n" +
 	"\tprice_rub\x18\x05 \x01(\x01R\bpriceRub\x12\x19\n" +
-	"\bvat_rate\x18\x06 \x01(\x05R\avatRate\"\xbe\x02\n" +
+	"\bvat_rate\x18\x06 \x01(\x05R\avatRate\x12!\n" +
+	"\fmanual_check\x18\a \x01(\bR\vmanualCheck\x12/\n" +
+	"\x11manual_check_note\x18\b \x01(\tH\x00R\x0fmanualCheckNote\x88\x01\x01B\x14\n" +
+	"\x12_manual_check_note\"\xbe\x02\n" +
 	"\tFeedEntry\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x1f\n" +
@@ -1681,6 +1703,7 @@ func file_procurement_v1_tender_proto_init() {
 	file_procurement_v1_tender_proto_msgTypes[6].OneofWrappers = []any{}
 	file_procurement_v1_tender_proto_msgTypes[7].OneofWrappers = []any{}
 	file_procurement_v1_tender_proto_msgTypes[14].OneofWrappers = []any{}
+	file_procurement_v1_tender_proto_msgTypes[16].OneofWrappers = []any{}
 	file_procurement_v1_tender_proto_msgTypes[17].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

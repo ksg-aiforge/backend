@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +35,9 @@ type DraftLine struct {
 	Qty       int64       `json:"qty"`
 	Price     json.Number `json:"priceRub"`
 	Sum       json.Number `json:"sumRub"`
+	// ManualCheck marks a line whose customer terms the catalog could not prove.
+	ManualCheck bool   `json:"manualCheck,omitempty"`
+	Note        string `json:"note,omitempty"`
 }
 type QuoteDraft struct {
 	Lines            []DraftLine `json:"lines"`
@@ -152,13 +156,15 @@ func draftFrom(items []MatchedItem, at time.Time) (*QuoteDraft, *big.Rat, error)
 			draft.Lines = append(
 				draft.Lines,
 				DraftLine{
-					item.Line.Ref,
-					item.Line.Number,
-					c.Name,
-					c.SKU,
-					c.Quantity,
-					json.Number(*c.Price),
-					json.Number(c.Sum),
+					SourceRow:   item.Line.Ref,
+					Number:      item.Line.Number,
+					Name:        c.Name,
+					SKU:         c.SKU,
+					Qty:         c.Quantity,
+					Price:       json.Number(*c.Price),
+					Sum:         json.Number(c.Sum),
+					ManualCheck: item.Match.ManualCheck,
+					Note:        item.Match.Note,
 				},
 			)
 		}
@@ -223,6 +229,9 @@ func assembleMatch(rows []entities.MatchState, ceiling *string) (MatchingResult,
 		}
 	}
 	draft.RequiresApproval = true
+	if slices.ContainsFunc(draft.Lines, func(l DraftLine) bool { return l.ManualCheck }) {
+		result.Reasons = append(result.Reasons, "Есть условия заказчика, не проверенные по каталогу")
+	}
 	result.QuoteDraft = draft
 	result.State = "draft"
 	result.Reasons = append(result.Reasons, "Требуется подтверждение поставки и срока действия цены")

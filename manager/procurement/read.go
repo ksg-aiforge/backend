@@ -200,6 +200,10 @@ type TenderProposalRow struct {
 	Qty      float64 `json:"qty"`
 	PriceRub float64 `json:"priceRub"`
 	VATRate  int     `json:"vatRate"`
+	// ManualCheck and its note tell a manager that customer conditions of the row were not
+	// proven by the catalog; the note is present only when ManualCheck is true.
+	ManualCheck     bool    `json:"manualCheck,omitempty"`
+	ManualCheckNote *string `json:"manualCheckNote,omitempty"`
 }
 
 type TenderProposalDraft struct {
@@ -1146,9 +1150,14 @@ func tenderProposal(id string, payment TenderPayment, result MatchingResult) (Te
 			if rowID == "" {
 				rowID = fmt.Sprintf("%s-%d", id, i)
 			}
-			draft.Rows = append(draft.Rows, TenderProposalRow{
+			row := TenderProposalRow{
 				ID: rowID, SKU: line.SKU, Name: line.Name, Qty: float64(line.Qty), PriceRub: price, VATRate: 22,
-			})
+			}
+			if line.ManualCheck {
+				note := line.Note
+				row.ManualCheck, row.ManualCheckNote = true, &note
+			}
+			draft.Rows = append(draft.Rows, row)
 		}
 	}
 	return TenderProposal{System: draft, Saved: nil}, nil

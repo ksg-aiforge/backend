@@ -79,3 +79,31 @@ func TestPermanentAndTransientMatchingErrors(t *testing.T) {
 	_, retry = failureDisposition(&matching.StageError{Code: "model_rpc_Unavailable", Retry: true}, 6)
 	require.True(t, retry)
 }
+
+func TestDraftLineCarriesManualCheckNote(t *testing.T) {
+	b := func(v any) json.RawMessage { out, err := json.Marshal(v); require.NoError(t, err); return out }
+	price := "100.00"
+	rows := []entities.MatchState{
+		{Done: true, Output: b(matching.RequirementSet{Complete: true})},
+		{
+			Unit: "1", Done: true,
+			Input: b(matching.Line{Ref: "r1", Number: "1", Raw: "Suite"}),
+			Output: b(matching.LineMatch{
+				State: matchedRow, ManualCheck: true,
+				Note: "Условия заказчика не проверены по каталогу, требуется ручная проверка: Рег.номер ПО: 205",
+				Quote: &matching.Quote{
+					Total: price,
+					Components: []matching.Component{
+						{Name: "Suite", SKU: "SKU", Quantity: 1, Price: &price, Sum: price},
+					},
+				},
+			}),
+		},
+	}
+	got, err := assembleMatch(rows, &price)
+	require.NoError(t, err)
+	require.NotNil(t, got.QuoteDraft)
+	require.True(t, got.QuoteDraft.Lines[0].ManualCheck)
+	require.Contains(t, got.QuoteDraft.Lines[0].Note, "Рег.номер ПО: 205")
+	require.Contains(t, got.Reasons, "Есть условия заказчика, не проверенные по каталогу")
+}
