@@ -1,0 +1,100 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
+	"git.limits.run/ksg/ai_forge/backend/storage"
+)
+
+type subjectFirstResetStub struct {
+	planned storage.SubjectFirstRequeueEntry
+	applied []storage.SubjectFirstRequeueEntry
+}
+
+func (s *subjectFirstResetStub) PreviewSubjectFirstRequeue(
+	_ context.Context, key entities.ProcurementKey, pipeline, subjectVersion string,
+) (storage.SubjectFirstRequeueEntry, storage.SubjectFirstRequeueStatus, error) {
+
+	if key == s.planned.Key && pipeline == s.planned.PipelineVersion && subjectVersion == s.planned.SubjectVersion {
+		return s.planned, storage.SubjectFirstRequeueReady, nil
+	}
+	return storage.SubjectFirstRequeueEntry{}, storage.SubjectFirstRequeueUnmarked, nil
+}
+
+func (s *subjectFirstResetStub) RequeueSubjectFirst(
+	_ context.Context, entry storage.SubjectFirstRequeueEntry,
+) (storage.SubjectFirstRequeueStatus, error) {
+
+	s.applied = append(s.applied, entry)
+	return storage.SubjectFirstRequeueApplied, nil
+}
+
+func TestSubjectFirstRequeueWritesOnlyManifestToPreviewOutput(t *testing.T) {
+	entry := subjectFirstTestEntry()
+	store := &subjectFirstResetStub{planned: entry}
+	var manifest, diagnostics bytes.Buffer
+	keys := []entities.ProcurementKey{entry.Key, {Source: "test", ExternalID: "unmarked"}}
+	require.NoError(t, previewSubjectFirstRequeue(t.Context(), store, keys, entry.PipelineVersion, entry.SubjectVersion,
+		&manifest, &diagnostics))
+	decoder := json.NewDecoder(&manifest)
+	var got storage.SubjectFirstRequeueEntry
+	require.NoError(t, decoder.Decode(&got))
+	require.Equal(t, entry, got)
+	require.ErrorIs(t, decoder.Decode(&got), io.EOF)
+	require.Contains(t, diagnostics.String(), "no_matching_subject_result")
+	require.Empty(t, store.applied)
+}
+
+func TestSubjectFirstRequeueChecksWholeManifestBeforeApply(t *testing.T) {
+	entry := subjectFirstTestEntry()
+	wrong := entry
+	wrong.PipelineVersion = "different"
+	wrong.Key.ExternalID = "2"
+	store := &subjectFirstResetStub{}
+	require.ErrorContains(
+		t,
+		applySubjectFirstRequeue(t.Context(), store, []storage.SubjectFirstRequeueEntry{entry, wrong},
+			entry.PipelineVersion, io.Discard),
+		"pipeline",
+	)
+	require.Empty(t, store.applied)
+	require.NoError(t, applySubjectFirstRequeue(t.Context(), store, []storage.SubjectFirstRequeueEntry{entry},
+		entry.PipelineVersion, io.Discard))
+	require.Equal(t, []storage.SubjectFirstRequeueEntry{entry}, store.applied)
+}
+
+func TestSubjectFirstRequeueRefusesApplyWithEnabledCanary(t *testing.T) {
+	cfg := &Config{}
+	cfg.Procurement.Qualification = &QualificationConfig{SubjectFirst: SubjectFirstConfig{Percent: 20}}
+	_, err := subjectFirstRequeuePipeline(cfg, true)
+	require.ErrorContains(t, err, "percent")
+}
+
+func TestSubjectFirstRequeueRejectsDuplicateKeys(t *testing.T) {
+	_, err := readSubjectFirstBatch(strings.NewReader(
+		"{\"source\":\"x\",\"externalId\":\"1\"}\n{\"source\":\"x\",\"externalId\":\"1\"}\n"),
+		func(key entities.ProcurementKey) entities.ProcurementKey { return key })
+	require.ErrorContains(t, err, "duplicate")
+}
+
+func subjectFirstTestEntry() storage.SubjectFirstRequeueEntry {
+	return storage.SubjectFirstRequeueEntry{
+		Key: entities.ProcurementKey{
+			Source:     "test",
+			ExternalID: "1",
+		},
+		InputVersion:         "input",
+		PipelineVersion:      "pipeline",
+		SubjectPath:          entities.QualificationSubjectFirst,
+		SubjectVersion:       "short",
+		AdmissionFingerprint: strings.Repeat("a", 64),
+	}
+}
