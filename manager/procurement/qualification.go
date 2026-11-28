@@ -30,10 +30,15 @@ type SubjectClassifier interface {
 	) ([]qualification.ModelFinding, qualification.ModelUsage, error)
 }
 
-// subjectFirstMaxLots caps the per-lot subject calls of one procurement: the lease is 10 minutes
-// (minus 20 s), a call takes about 10 s and may take up to 75 s, and an attempt is repeated at
-// most 3 times. Bigger procurements keep the common path.
-const subjectFirstMaxLots = 8
+// Lease budget of the canary. The lease is 10 minutes (work stops 20 s before it), a call takes
+// about 10 s but may take up to 75 s, and one lot can need two calls (the short one and, when it
+// does not settle the subject, the common recheck with documents). So a procurement with more
+// than subjectFirstMaxLots lots keeps the common path, and a lot gets the short call only while at
+// least two full calls (subjectFirstCallBudget) still fit before the deadline.
+const (
+	subjectFirstMaxLots    = 4
+	subjectFirstCallBudget = 2 * 75 * time.Second
+)
 
 type QualificationManager struct {
 	store     storage.ProcurementQualification
@@ -105,6 +110,11 @@ func (m *QualificationManager) qualify(
 ) ([]entities.QualificationAdmission, bool) {
 
 	scoped := qualificationInputs(input)
+	if m.subject != nil && len(scoped) > subjectFirstMaxLots && qualification.InCanary(input.Key, m.subjectPercent) {
+		m.log.InfoContext(ctx, "qualification subject skipped",
+			append(m.canaryAttrs(input.Key, ""), slog.String("reason", "lots"), slog.Int("lots", len(scoped)),
+				slog.Int("limit", subjectFirstMaxLots), slog.String("path", "common"))...)
+	}
 	decisions := make([]entities.QualificationAdmission, 0, len(scoped))
 	texts := make(map[string]qualification.DocumentText)
 	failed := false
@@ -182,15 +192,12 @@ func (m *QualificationManager) assessEvidence(
 		// A lot with no title, positions or description has nothing for the subject classifier:
 		// it takes the previous path (common model with documents).
 		if canary && check.Code == entities.QualificationSoftware {
-			subjectEvidence := qualification.SubjectEvidence(evidence, unit.Card, unit.CardVersion)
-			if qualification.HasSubjectText(subjectEvidence, facts.LotID) {
-				subjectRequest := request
-				subjectRequest.Evidence = subjectEvidence
-				ok = m.assessSubject(ctx, facts, i, key, subjectRequest, request) && ok
+			if handled, subjectOK := m.trySubject(ctx, facts, i, unit, request); handled {
+				ok = subjectOK && ok
 				continue
 			}
 		}
-		ok = m.assessCommon(ctx, facts, i, request) && ok
+		ok = m.assessCommon(ctx, facts, i, request, nil) && ok
 	}
 	return ok
 }
@@ -201,14 +208,45 @@ func needsModel(check entities.QualificationCheck, facts entities.QualificationF
 		(check.Code != entities.QualificationSoftware || !facts.MixedSubject)
 }
 
+// trySubject runs the short call for a canary lot when the lot has text to read and the lease
+// budget allows; otherwise it reports false and the lot takes the common path.
+func (m *QualificationManager) trySubject(
+	ctx context.Context, facts *entities.QualificationFacts, index int, unit entities.QualificationInput,
+	request qualification.ModelRequest,
+) (bool, bool) {
+
+	subjectEvidence := qualification.SubjectEvidence(request.Evidence, unit.Card, unit.CardVersion)
+	if !qualification.HasSubjectText(subjectEvidence, facts.LotID) {
+		return false, false
+	}
+	if deadline, has := ctx.Deadline(); has && time.Until(deadline) < subjectFirstCallBudget {
+		m.log.InfoContext(ctx, "qualification subject skipped",
+			append(m.canaryAttrs(unit.Key, facts.LotID), slog.String("reason", "budget"),
+				slog.Duration("left", time.Until(deadline)), slog.String("path", "common"))...)
+		return false, false
+	}
+	subjectRequest := request
+	subjectRequest.Evidence = subjectEvidence
+	return true, m.assessSubject(ctx, facts, index, unit.Key, subjectRequest, request)
+}
+
+func (m *QualificationManager) canaryAttrs(key entities.ProcurementKey, lot string) []any {
+	return []any{
+		slog.String("key", key.Source+":"+key.ExternalID), slog.String("lot", lot),
+		slog.Int("group", qualification.CanaryGroup(key)), slog.Int("percent", m.subjectPercent),
+	}
+}
+
+// assessCommon asks the common model; extra log attributes mark a canary recheck.
 func (m *QualificationManager) assessCommon(
 	ctx context.Context, facts *entities.QualificationFacts, index int, request qualification.ModelRequest,
+	extra []any,
 ) bool {
 
 	check := &facts.Conditions[index]
 	start := time.Now()
 	findings, usage, err := m.model.Assess(ctx, request)
-	m.logUsage(ctx, "qualification model usage", time.Since(start), usage)
+	m.logUsage(ctx, "qualification model usage", time.Since(start), usage, extra...)
 	if err != nil {
 		check.ReasonCode = entities.QualificationModelError
 		check.Note += " Модель не смогла проверить условие."
@@ -257,7 +295,7 @@ func (m *QualificationManager) assessSubject(
 	if len(findings) != 1 || findings[0].Code != check.Code {
 		m.log.InfoContext(ctx, "qualification subject usage",
 			append(attrs, slog.String("verdict", "none"), slog.Bool("fallback", true))...)
-		return m.assessCommon(ctx, facts, index, common)
+		return m.recheckSubject(ctx, facts, index, key, common)
 	}
 	finding := findings[0]
 	*facts = qualification.ApplyFindings(*facts, request.Evidence, findings)
@@ -272,9 +310,26 @@ func (m *QualificationManager) assessSubject(
 		slog.Bool("fallback", fallback),
 	)...)
 	if fallback {
-		return m.assessCommon(ctx, facts, index, common)
+		return m.recheckSubject(ctx, facts, index, key, common)
 	}
 	return true
+}
+
+// recheckSubject sends the subject back to the common model with documents. The lot is checked
+// like any other (needsModel); a "no" is not final while the lot documents are unread; the note
+// is marked so that the canary cohort stays identifiable whatever the verdict is.
+func (m *QualificationManager) recheckSubject(
+	ctx context.Context, facts *entities.QualificationFacts, index int, key entities.ProcurementKey,
+	common qualification.ModelRequest,
+) bool {
+
+	if !needsModel(facts.Conditions[index], *facts) {
+		return true
+	}
+	extra := append(m.canaryAttrs(key, facts.LotID), slog.String("path", "subject-first-fallback"))
+	ok := m.assessCommon(ctx, facts, index, common, extra)
+	qualification.FinishSubjectFallback(&facts.Conditions[index], common.Evidence, facts.LotID)
+	return ok
 }
 
 func describeUnknown(facts *entities.QualificationFacts, reason entities.QualificationReasonCode, note string) {
@@ -332,11 +387,12 @@ func (m *QualificationManager) logUsage(
 	message string,
 	elapsed time.Duration,
 	u qualification.ModelUsage,
+	extra ...any,
 ) {
 
-	m.log.InfoContext(
-		ctx,
-		message,
+	attrs := make([]any, 0, len(extra)+11)
+	attrs = append(attrs, extra...)
+	attrs = append(attrs,
 		slog.String("model", u.Model),
 		slog.String("pipeline_version", m.version),
 		slog.String("generation_id", u.GenerationID),
@@ -345,13 +401,11 @@ func (m *QualificationManager) logUsage(
 		slog.Any("prompt_tokens", u.PromptTokens),
 		slog.Any("completion_tokens", u.CompletionTokens),
 		slog.Any("cached_tokens", u.CachedTokens),
-		slog.Any(
-			"cache_write_tokens",
-			u.CacheWriteTokens,
-		),
+		slog.Any("cache_write_tokens", u.CacheWriteTokens),
 		slog.Any("cost", u.Cost),
 		slog.Any("cache_discount", u.CacheDiscount),
 	)
+	m.log.InfoContext(ctx, message, attrs...)
 }
 
 func (m *QualificationManager) GetQualification(

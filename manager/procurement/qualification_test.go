@@ -843,22 +843,221 @@ func countOf(values []string, want string) int {
 	return count
 }
 
-func TestSubjectFirstMultiLotStopsAtTheLeaseDeadlineAndRetries(t *testing.T) {
-	var calls subjectFirstCalls
-	m := subjectFirstManager(&calls, func(_ qualification.ModelRequest) ([]qualification.ModelFinding, error) {
-		time.Sleep(25 * time.Millisecond)
-		return nil, errors.New("slow")
-	})
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
-	defer cancel()
-	results, retry := m.qualify(ctx, multiLotInput("41", subjectFirstMaxLots))
-	require.True(t, retry, "the work is retried (at most 3 attempts are enforced by ProcessNext)")
-	require.Len(t, results, subjectFirstMaxLots)
-	require.Less(t, len(calls.subject), subjectFirstMaxLots, "calls stop at the deadline")
-	last := results[len(results)-1]
-	require.Equal(t, entities.QualificationModelError, last.Conditions[0].ReasonCode)
+func TestSubjectFirstBudgetOfTheLeaseDecidesPerLot(t *testing.T) {
+	for name, tc := range map[string]struct {
+		budget      time.Duration
+		wantSubject int
+	}{
+		"less than two full calls left": {subjectFirstCallBudget - time.Second, 0},
+		"enough for two full calls":     {subjectFirstCallBudget + time.Minute, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls subjectFirstCalls
+			m := subjectFirstManager(&calls, func(_ qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+				return nil, nil
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
+			defer cancel()
+			results, retry := m.qualify(ctx, multiLotInput("41", 3))
+			require.False(t, retry)
+			require.Len(t, results, 3)
+			require.Len(t, calls.subject, tc.wantSubject)
+			require.Equal(
+				t,
+				3,
+				countOf(calls.model, entities.QualificationSoftware),
+				"the common model decides the rest",
+			)
+		})
+	}
 }
 
+func TestSubjectFirstExpiredLeaseIsModelErrorAndRetry(t *testing.T) {
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(_ qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return nil, nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Nanosecond)
+	defer cancel()
+	time.Sleep(time.Millisecond)
+	results, retry := m.qualify(ctx, multiLotInput("42", 3))
+	require.True(t, retry)
+	require.Empty(t, calls.subject)
+	require.Equal(t, entities.QualificationModelError, results[2].Conditions[0].ReasonCode)
+}
+
+func logRecords(t *testing.T, out *bytes.Buffer, message string) []map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, line := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n")) {
+		var record map[string]any
+		require.NoError(t, json.Unmarshal(line, &record))
+		if record["msg"] == message {
+			found = append(found, record)
+		}
+	}
+	return found
+}
+
+func TestSubjectFirstSkippedLogsLotsAndBudget(t *testing.T) {
+	var out bytes.Buffer
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(_ qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return nil, nil
+	})
+	m.log = slog.New(slog.NewJSONHandler(&out, nil))
+	m.qualify(t.Context(), multiLotInput("43", subjectFirstMaxLots+1))
+	skipped := logRecords(t, &out, "qualification subject skipped")
+	require.Len(t, skipped, 1, "once per procurement")
+	require.Equal(t, "lots", skipped[0]["reason"])
+	require.Equal(t, "tektorg:43", skipped[0]["key"])
+	require.EqualValues(t, subjectFirstMaxLots+1, skipped[0]["lots"])
+	require.EqualValues(t, subjectFirstMaxLots, skipped[0]["limit"])
+	require.EqualValues(t, 100, skipped[0]["percent"])
+	require.Equal(t, "common", skipped[0]["path"])
+
+	out.Reset()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	m.qualify(ctx, multiLotInput("44", 2))
+	skipped = logRecords(t, &out, "qualification subject skipped")
+	require.Len(t, skipped, 2)
+	require.Equal(t, "budget", skipped[0]["reason"])
+	require.Equal(t, "tektorg:44", skipped[0]["key"])
+}
+
+func TestNeedsModelSkipsWhatTheOldPathSkips(t *testing.T) {
+	unknown := entities.QualificationCheck{Code: entities.QualificationSoftware, Verdict: entities.QualificationUnknown}
+	require.True(t, needsModel(unknown, entities.QualificationFacts{}))
+	conflict := unknown
+	conflict.Conflict = true
+	require.False(t, needsModel(conflict, entities.QualificationFacts{}))
+	require.False(t, needsModel(unknown, entities.QualificationFacts{MixedSubject: true}))
+	decided := unknown
+	decided.Verdict = entities.QualificationNo
+	require.False(t, needsModel(decided, entities.QualificationFacts{}))
+	price := entities.QualificationCheck{Code: entities.QualificationNMC, Verdict: entities.QualificationUnknown}
+	require.False(t, needsModel(price, entities.QualificationFacts{PriceAbsent: true}))
+}
+
+func subjectFirstFallbackManager(
+	subject func(qualification.ModelRequest) ([]qualification.ModelFinding, error),
+	common func(qualification.ModelRequest) []qualification.ModelFinding, docText string, limited bool,
+) (*QualificationManager, *bytes.Buffer) {
+
+	extractor := qualificationDocumentExtractor(func(
+		_ context.Context, file entities.QualificationDocument,
+	) (qualification.DocumentText, error) {
+
+		return qualification.DocumentText{File: file, Text: docText, Limited: limited}, nil
+	})
+	model := qualificationModelFunc(func(
+		_ context.Context, req qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		if req.Criteria[0] != entities.QualificationSoftware {
+			return nil, qualification.ModelUsage{}, nil
+		}
+		return common(req), qualification.ModelUsage{}, nil
+	})
+	classifier := subjectClassifierFunc(func(
+		_ context.Context, req qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		findings, err := subject(req)
+		return findings, qualification.ModelUsage{}, err
+	})
+	var out bytes.Buffer
+	return NewQualificationManager(nil, extractor, model, "test", slog.New(slog.NewJSONHandler(&out, nil)),
+		WithSubjectFirst(classifier, 100)), &out
+}
+
+func undecidedSubject(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+	return []qualification.ModelFinding{{
+		Code: entities.QualificationSoftware, Verdict: entities.QualificationUnknown, LotID: req.LotID,
+		Reason: "неясно", Origin: qualification.OriginSubjectFirst,
+	}}, nil
+}
+
+func commonNoByTitle(req qualification.ModelRequest) []qualification.ModelFinding {
+	return []qualification.ModelFinding{{
+		Code: entities.QualificationSoftware, Verdict: entities.QualificationNo, LotID: req.LotID, Reason: "общее",
+		Evidence: []qualification.ModelCitation{{ID: "e1", Quote: "Оказание услуг"}},
+	}}
+}
+
+func TestSubjectFirstFallbackNoDoesNotExcludeWithUnreadDocuments(t *testing.T) {
+	for name, tc := range map[string]struct {
+		text    string
+		limited bool
+		state   entities.QualificationState
+	}{
+		"unread specification":   {"", true, entities.QualificationAdmitted},
+		"readable specification": {"Бумага, 500 листов", false, entities.QualificationExcluded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, _ := subjectFirstFallbackManager(undecidedSubject, commonNoByTitle, tc.text, tc.limited)
+			got, retry := m.qualifyUnit(
+				t.Context(),
+				subjectFirstInputWithDocument("61"),
+				make(map[string]qualification.DocumentText),
+			)
+			require.False(t, retry)
+			require.Equal(t, tc.state, got.State)
+			require.Contains(t, got.Conditions[0].Note, "перепроверен по документам", "fallback marker on every exit")
+			if tc.state == entities.QualificationAdmitted {
+				require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
+				require.Equal(t, entities.QualificationIncompleteSource, got.Conditions[0].ReasonCode)
+			}
+		})
+	}
+}
+
+func TestSubjectFirstFallbackKeepsMarkersWhenCommonStaysSilent(t *testing.T) {
+	m, _ := subjectFirstFallbackManager(
+		undecidedSubject,
+		func(qualification.ModelRequest) []qualification.ModelFinding {
+			return nil
+		},
+		"Бумага",
+		false,
+	)
+	got, _ := m.qualifyUnit(
+		t.Context(),
+		subjectFirstInputWithDocument("62"),
+		make(map[string]qualification.DocumentText),
+	)
+	require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
+	require.Contains(t, got.Conditions[0].Note, "Предмет проверен моделью по названию и позициям")
+	require.Contains(t, got.Conditions[0].Note, "перепроверен по документам")
+}
+
+func TestSubjectFirstFallbackLogCarriesKeyGroupAndPath(t *testing.T) {
+	m, out := subjectFirstFallbackManager(
+		undecidedSubject,
+		func(qualification.ModelRequest) []qualification.ModelFinding {
+			return nil
+		},
+		"Бумага",
+		false,
+	)
+	input := subjectFirstInputWithDocument("63")
+	m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
+	subject := logRecords(t, out, "qualification subject usage")
+	require.Len(t, subject, 1)
+	require.Equal(t, "subject-first", subject[0]["path"])
+	var common []map[string]any
+	for _, record := range logRecords(t, out, "qualification model usage") {
+		if record["path"] == "subject-first-fallback" {
+			common = append(common, record)
+		}
+	}
+	require.Len(t, common, 1, "only the subject recheck carries the fallback path")
+	require.Equal(t, "tektorg:63", common[0]["key"])
+	require.Equal(t, "1", common[0]["lot"])
+	require.EqualValues(t, qualification.CanaryGroup(input.Key), common[0]["group"])
+	require.EqualValues(t, 100, common[0]["percent"])
+}
 func TestSubjectFirstLogCarriesGroupSettingsAndEstimatedCost(t *testing.T) {
 	var out bytes.Buffer
 	classifier := &infoClassifier{}
