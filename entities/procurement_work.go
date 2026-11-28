@@ -7,6 +7,7 @@ type ProcurementStage string
 const (
 	ProcurementStageCard          ProcurementStage = "card"
 	ProcurementStageAttachment    ProcurementStage = "attachment"
+	ProcurementStageAttachmentPDF ProcurementStage = "attachment_pdf"
 	ProcurementStageQualification ProcurementStage = "qualification"
 )
 
@@ -53,6 +54,11 @@ type ProcurementClaim struct {
 	File          ProcurementFile
 	ETag          string
 	LastModified  string
+	AttachmentPDF *ProcurementAttachmentPDFInput
+}
+
+type ProcurementAttachmentPDFInput struct {
+	Original ProcurementObject
 }
 
 type ProcurementAttachment struct {

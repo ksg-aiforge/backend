@@ -60,6 +60,7 @@ llmStages:
     keyFile: /var/run/ai-forge/matching/llm-key
 
 procurement:
+  attachmentPDFWorkers: 0
   matchingWorkers: 0
   qualificationWorkers: 0
   qualification:

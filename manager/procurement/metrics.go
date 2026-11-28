@@ -16,11 +16,12 @@ const (
 )
 
 type Metrics struct {
-	lastPoll  *prometheus.GaugeVec
-	discovery *prometheus.HistogramVec
-	duration  *prometheus.HistogramVec
-	failures  *prometheus.CounterVec
-	backlog   *prometheus.GaugeVec
+	lastPoll   *prometheus.GaugeVec
+	discovery  *prometheus.HistogramVec
+	duration   *prometheus.HistogramVec
+	failures   *prometheus.CounterVec
+	backlog    *prometheus.GaugeVec
+	pdfResults *prometheus.CounterVec
 }
 
 func NewMetrics(registry *prometheus.Registry) *Metrics {
@@ -47,8 +48,13 @@ func NewMetrics(registry *prometheus.Registry) *Metrics {
 			Name: "ai_forge_procurement_work_pending",
 			Help: "Number of unfinished procurement jobs, including scheduled retries.",
 		}, []string{sourceLabel, stageLabel}),
+		pdfResults: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "ai_forge_procurement_attachment_pdf_results_total",
+			Help: "Completed attachment PDF jobs by outcome and terminal failure reason.",
+		}, []string{"status", "reason"}),
 	}
-	registry.MustRegister(metrics.lastPoll, metrics.discovery, metrics.duration, metrics.failures, metrics.backlog)
+	registry.MustRegister(metrics.lastPoll, metrics.discovery, metrics.duration, metrics.failures, metrics.backlog,
+		metrics.pdfResults)
 
 	return metrics
 }
@@ -70,13 +76,25 @@ func (m *Manager) CollectMetrics(ctx context.Context) error {
 		m.metrics.backlog.WithLabelValues(id, string(entities.ProcurementStageCard)).Set(0)
 		m.metrics.backlog.WithLabelValues(id, string(entities.ProcurementStageAttachment)).Set(0)
 	}
+	pdfPending := int64(0)
 	for _, row := range backlog {
+		if row.Stage == entities.ProcurementStageAttachmentPDF {
+			pdfPending += row.Pending
+			continue
+		}
 		if _, enabled := m.sources[row.Source]; enabled {
 			m.metrics.backlog.WithLabelValues(row.Source, string(row.Stage)).Set(float64(row.Pending))
 		}
 	}
+	m.metrics.backlog.WithLabelValues("all", string(entities.ProcurementStageAttachmentPDF)).Set(float64(pdfPending))
 
 	return nil
+}
+
+func (m *Manager) observeAttachmentPDFResult(status, reason string) {
+	if m.metrics != nil {
+		m.metrics.pdfResults.WithLabelValues(status, reason).Inc()
+	}
 }
 
 func (m *Manager) observePoll(poll entities.ProcurementPoll, err error) {

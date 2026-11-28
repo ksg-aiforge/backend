@@ -238,7 +238,8 @@ func (s *Storage) updateFiles(
 		}
 	}
 	_, err = db.ExecContext(ctx, `
-		DELETE FROM procurement_work w WHERE w.source = $1 AND w.external_id = $2 AND w.stage = 'attachment'
+		DELETE FROM procurement_work w WHERE w.source = $1 AND w.external_id = $2
+		AND w.stage IN ('attachment', 'attachment_pdf')
 		AND NOT EXISTS (SELECT 1 FROM procurement_file f
 			WHERE (f.source, f.external_id, f.file_key) = (w.source, w.external_id, w.file_key) AND f.active)
 	`, key.Source, key.ExternalID)
@@ -295,6 +296,16 @@ func (s *Storage) saveFile(
 	if newFile || changed {
 		if err = s.setTenderAnalysisPending(ctx, key, true); err != nil {
 			return err
+		}
+	}
+
+	if reset || changed {
+		if _, err = db.ExecContext(ctx, `
+			UPDATE procurement_work SET lease_token = NULL, lease_until = NULL
+			WHERE (source, external_id, stage, file_key) = ($1, $2, 'attachment_pdf', $3)
+			AND lease_token IS NOT NULL
+		`, key.Source, key.ExternalID, fileKey); err != nil {
+			return fmt.Errorf("invalidating procurement PDF claim: %w", err)
 		}
 	}
 
@@ -376,6 +387,6 @@ func (s *Storage) SaveProcurementAttachment(
 			}
 		}
 
-		return nil
+		return s.enqueueAttachmentPDF(ctx, key, claim.FileKey, file.Object.SHA256)
 	})
 }

@@ -81,6 +81,35 @@ func (c *Client) PresignGet(ctx context.Context, key string, validFor time.Durat
 	return signed, nil
 }
 
+func (c *Client) ReadPrefix(ctx context.Context, key string, length int64) ([]byte, error) {
+	var options minio.GetObjectOptions
+	if err := options.SetRange(0, length-1); err != nil {
+		return nil, fmt.Errorf("setting object prefix range: %w", err)
+	}
+	object, err := c.client.GetObject(ctx, c.bucket, key, options)
+	if err != nil {
+		return nil, fmt.Errorf("opening object prefix: %w", err)
+	}
+	defer object.Close()
+	prefix, err := io.ReadAll(io.LimitReader(object, length))
+	if err != nil {
+		return nil, fmt.Errorf("reading object prefix: %w", err)
+	}
+	return prefix, nil
+}
+
+func (c *Client) Open(ctx context.Context, key string) (io.ReadSeekCloser, error) {
+	object, err := c.client.GetObject(ctx, c.bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("opening object: %w", err)
+	}
+	if _, err = object.Stat(); err != nil {
+		_ = object.Close()
+		return nil, fmt.Errorf("checking object: %w", err)
+	}
+	return object, nil
+}
+
 func keyFromFile(fallback, path string) (string, error) {
 	if path == "" {
 		return fallback, nil
