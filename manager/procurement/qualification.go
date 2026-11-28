@@ -338,7 +338,10 @@ func (m *QualificationManager) assessSubject(
 	// documents) goes back to the common path with documents, as the rollout decision says.
 	fallback := after.Verdict == entities.QualificationUnknown && !after.Conflict
 	if fallback {
-		attrs = append(attrs, slog.String("quote_rejected", qualification.SubjectNoQuoteRejection(finding, request.Evidence)))
+		attrs = append(
+			attrs,
+			slog.String("quote_rejected", qualification.SubjectNoQuoteRejection(finding, request.Evidence)),
+		)
 	}
 	m.log.InfoContext(ctx, "qualification subject usage", append(attrs,
 		slog.String("verdict", string(finding.Verdict)), slog.Bool("mixed", finding.Mixed),

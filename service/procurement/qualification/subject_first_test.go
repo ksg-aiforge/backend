@@ -725,6 +725,7 @@ func TestSubjectNoQuoteRejectionReasons(t *testing.T) {
 	require.Empty(t, SubjectNoQuoteRejection(noFinding("e3", "Ремонт кровли здания", "1")[0], clean))
 }
 
+//nolint:gochecknoglobals // Fixed read-only test fixture.
 var realSoftwareNames = []string{
 	"Подписка Microsoft 365", "Поставка Microsoft Office 2021", "Microsoft Windows 11 Pro",
 	"Продление подписки Adobe Creative Cloud", "Техническая поддержка Битрикс24", "Сопровождение СБИС",
@@ -747,6 +748,7 @@ var realSoftwareNames = []string{
 	"Электронная подпись руководителя", "Облачное хранилище", "Сопровождение Гарант", "Сопровождение Гарантом",
 }
 
+//nolint:gochecknoglobals // Fixed read-only test fixture.
 var plainSubjectNames = []string{
 	"Сопровождение автомобилей", "Обслуживание лифтов", "Система вентиляции", "Ремонт системы отопления",
 	"Ключи гаечные", "Электронные весы", "Программа обучения водителей", "Передача электроэнергии",
@@ -832,6 +834,8 @@ func TestSubjectNoQuoteRejectionMostSpecificAndExtraReasons(t *testing.T) {
 
 // Subjects of software, IT, information security and data work that a "no" must never prove,
 // whatever the wording: stem families, capital abbreviations in an all-capital title, typos.
+//
+//nolint:gochecknoglobals // Fixed read-only test fixture.
 var softwareLikeSubjectNames = []string{
 	"Автоматизация бухгалтерского учёта", "Цифровая трансформация учреждения", "Создание цифровой платформы",
 	"Разработка системы искусственного интеллекта", "Разработка чат-бота", "Нейронная сеть", "Машинное обучение",
@@ -851,6 +855,8 @@ var softwareLikeSubjectNames = []string{
 }
 
 // Plain subjects, some with a look-alike word, that a "no" may prove.
+//
+//nolint:gochecknoglobals // Fixed read-only test fixture.
 var everydaySubjectNames = []string{
 	"Сопровождение автомобилей", "Обслуживание лифтов", "Система вентиляции", "Ремонт системы отопления",
 	"Ключи гаечные", "Электронные весы", "Программа обучения водителей", "Передача электроэнергии",
@@ -912,6 +918,7 @@ func TestSubjectMarkerAnywhereInTheLotText(t *testing.T) {
 	}
 }
 
+//nolint:gochecknoglobals // Fixed read-only test fixture.
 var wideSoftwareNames = []string{
 	"Передача неисключительных прав на использование электронной системы «Госфинансы ВИП-версия»",
 	"Передача неисключительных прав на использование электронной системы \"Главная медсестра\"",
@@ -921,6 +928,7 @@ var wideSoftwareNames = []string{
 	"Подключение к ЕСИА", "Сопровождение ЕГИСЗ",
 }
 
+//nolint:gochecknoglobals // Fixed read-only test fixture.
 var wideNonSoftwareNames = []string{
 	"Поставка бумаги", "Ремонт кровли", "Поставка продуктов питания", "Поставка ПОстельного белья",
 	"Услуги ИСтории болезни", "Ремонт тепловой системы", "Поставка электронных весов",
@@ -987,7 +995,7 @@ func TestCapitalITAbbreviationUpperEndingsInTitle(t *testing.T) {
 		"ПОДКЛЮЧЕНИЕ К СМЭВУ", "РАБОТЫ В ЕГАИСЕ", "ЗАЩИТА ИСПДН", "ДОРАБОТКА СЭДОВ", "ПОСТАВКА АТСКИ"} {
 		require.True(t, subjectTokenMarker(text), text)
 	}
-	for _, text := range []string{"РЕМОНТ ОСИ", "ЗАПЧАСТИ ЭПУ", "ООО АРМА", "ПКИ", "МИСИ", "ОСА", "ЭБУ", "ПОУ", "ИСЫ", "ИИН"} {
+	for _, text := range []string{"РЕМОНТ ОСИ", "ЗАПЧАСТИ ЭПУ", "ООО АРМА", "ПКИ", "МИСИ", "ОСА", "ЭБУ", "ПОУ", "ИСЫ", "ИИН", "ПОСТАВКА МИСКИ"} {
 		require.False(t, subjectTokenMarker(text), text)
 	}
 }

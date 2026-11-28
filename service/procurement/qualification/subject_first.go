@@ -633,6 +633,8 @@ func genericSubjectWord(word string) bool {
 // (and of general title words) says nothing about the subject. The signs of software are
 // hasSoftwareClues in rules.go and subjectSoftwareMarkers below. Stems are matched by prefix on
 // every word of a hyphenated compound.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var weakSubjectStems = [...]string{
 	"сопровожд", "поддерж", "информацион", "доступ", "подписк", "продлен", "сертификат", "сервис", "лиценз",
 	"обновлен", "консультац", "настройк", "администрир", "облачн", "платформ", "техническ", "предоставлен",
@@ -704,11 +706,15 @@ func subjectMarkerLoose(text string) string {
 }
 
 // safeLatinTokens are Latin words that are not signs of software (units of measure).
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var safeLatinTokens = map[string]bool{"kg": true, "mm": true, "cm": true, "ml": true, "pcs": true}
 
 // capitalITAbbreviations are the only Cyrillic capital abbreviations read as a sign of software.
 // An abbreviation outside the list is not a sign: on a golden sample the general rule "any unknown
 // 2-5 capital letters" gave 71% false hits on non-software cards (ТЗ, ЗИП, МФУ, ОГАУЗ, МБДОУ, КП, ФЗ...).
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var capitalITAbbreviations = map[string]bool{
 	"ПО": true, "ИТ": true, "ЭП": true, "ОС": true, "СЗИ": true, "СУБД": true, "САПР": true, "ВКС": true,
 	"СКУД": true, "АСУТП": true, "ЛВС": true, "СКС": true, "ИИ": true, "ЦОД": true, "КЭП": true, "ЭЦП": true,
@@ -748,22 +754,44 @@ func subjectTokenMarker(text string) bool {
 
 // abbreviationEndings are the lower-case case endings that may follow an upper-case abbreviation
 // ("СМЭВу", "АРМов", "ЕГАИСе", "АТСки").
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var abbreviationEndings = [...]string{"ом", "ов", "ки", "у", "а", "е", "ы", "и"}
 
 // upperAbbreviationEndings are the case endings read after an abbreviation inside an all-capital
 // word ("ДОРАБОТКА АРМОВ", "ОБНОВЛЕНИЕ ГИСА"). Only a base of 3 or more letters takes them: a
 // two-letter base would turn "ОСИ", "ЭПУ", "ПКИ", "ЭБУ" into signs.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var upperAbbreviationEndings = [...]string{"ОМ", "ОВ", "КИ", "А", "У", "Е", "Ы", "И"}
 
 // upperEndingExcluded lists "base|ending" pairs that are ordinary words in capitals: "АРМА" (army,
-// ООО "АРМА"), "МИСИ", "РИСА" (rice). Only "АРМОВ" is read for the base АРМ.
+// ООО "АРМА"), "МИСИ", "МИСКИ" (dishes), "РИСА" (rice). Only "АРМОВ" is read for the base АРМ.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var upperEndingExcluded = map[string]bool{
-	"АРМ|ОМ": true, "АРМ|КИ": true, "АРМ|А": true, "АРМ|У": true, "АРМ|Е": true, "АРМ|Ы": true, "АРМ|И": true,
+	"АРМ|ОМ": true,
+	"АРМ|КИ": true,
+	"АРМ|А":  true,
+	"АРМ|У":  true,
+	"АРМ|Е":  true,
+	"АРМ|Ы":  true,
+	"АРМ|И":  true,
 	"МИС|И":  true,
-	"РИС|ОМ": true, "РИС|ОВ": true, "РИС|КИ": true, "РИС|А": true, "РИС|У": true, "РИС|Е": true, "РИС|Ы": true, "РИС|И": true,
+	"МИС|КИ": true,
+	"РИС|ОМ": true,
+	"РИС|ОВ": true,
+	"РИС|КИ": true,
+	"РИС|А":  true,
+	"РИС|У":  true,
+	"РИС|Е":  true,
+	"РИС|Ы":  true,
+	"РИС|И":  true,
 }
 
 // mixedCaseITAbbreviations are the official spellings that mix cases inside the abbreviation.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var mixedCaseITAbbreviations = map[string]bool{"ИСПДн": true}
 
 // capitalITAbbreviation reads a token of 3-7 letters that starts with two capitals: either the
