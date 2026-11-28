@@ -27,6 +27,8 @@ type Source struct {
 	Role     string `json:"role"`
 	Text     string `json:"text"`
 	Required bool   `json:"-"`
+	// Name is the name of the card position; it is never sent to the model.
+	Name string `json:"-"`
 }
 type Evidence struct {
 	ID    string `json:"id"`
@@ -283,19 +285,8 @@ func (s *RequirementSet) incomplete(id, reason string) {
 	s.Issues = append(s.Issues, Issue{id, reason})
 }
 
-func extractBatch(
-	ctx context.Context,
-	claim entities.MatchClaim,
-	batch []Source,
-	model Model,
-	set *RequirementSet,
-	facts *[]Fact,
-	refs map[string]string,
-) error {
-
-	if len(batch) == 0 {
-		return nil
-	}
+// askModel asks again while the answer is unusable or cut off.
+func askModel(ctx context.Context, claim entities.MatchClaim, batch []Source, model Model) (Extraction, error) {
 	var out Extraction
 	var err error
 	for range extractAttempts {
@@ -311,9 +302,11 @@ func extractBatch(
 			break
 		}
 	}
-	if err != nil {
-		return err
-	}
+	return out, err
+}
+
+// recordBatch puts the rows of an accepted answer into the set and notes every uncovered source.
+func recordBatch(set *RequirementSet, refs map[string]string, batch []Source, out Extraction) {
 	sources := map[string]Source{}
 	for _, s := range batch {
 		sources[s.ID] = s
@@ -335,12 +328,30 @@ func extractBatch(
 		if s.Role == dataRole && !covered[s.ID] {
 			set.incomplete(s.ID, "Строка источника пропущена при извлечении")
 		}
-	}
-	for _, s := range batch {
 		if s.Address == "card/properties" && !covered[s.ID] {
 			set.incomplete(s.ID, "Условия закупки из карточки не разобраны")
 		}
 	}
+}
+
+func extractBatch(
+	ctx context.Context,
+	claim entities.MatchClaim,
+	batch []Source,
+	model Model,
+	set *RequirementSet,
+	facts *[]Fact,
+	refs map[string]string,
+) error {
+
+	if len(batch) == 0 {
+		return nil
+	}
+	out, err := askModel(ctx, claim, batch, model)
+	if err != nil {
+		return err
+	}
+	recordBatch(set, refs, batch, out)
 	*facts = append(*facts, out.Facts...)
 	for _, i := range out.Unresolved {
 		set.incomplete(i.Source, i.Reason)
@@ -379,6 +390,7 @@ func cardSources(in entities.QualificationInput, scope string) [][]Source {
 				Role:     dataRole,
 				Text:     strings.TrimSpace(strings.Join(parts, " ")),
 				Required: true,
+				Name:     item.Name,
 			}
 			groups = append(groups, []Source{s})
 		}
@@ -668,13 +680,8 @@ func acceptExtraction(src []Source, out *Extraction) error {
 		if !has {
 			return errors.New("row without product facts")
 		}
-		if hasArticleToken(l.Raw) && !slices.ContainsFunc(out.Facts, func(f Fact) bool {
-			return f.Target == l.Ref && f.Field == skuField
-		}) {
-
-			// Rejected answers are not cached by the call journal, so the gate stays strict:
-			// a softer last attempt would be re-checked strictly when its cached answer returns.
-			return errors.New("explicit article not kept")
+		if err := checkArticle(l, out.Facts, index[l.Sources[0]]); err != nil {
+			return err
 		}
 	}
 	return validateExtraction(src, *out)
@@ -889,35 +896,55 @@ func flagHiddenTerms(set *RequirementSet) {
 	}
 }
 
+func normalUnit(u string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), ".")
+}
+
+// splitUnitsAgree reports that every row states the same unit and, when the card position has
+// a recognised unit, that it is that unit; a missing unit never agrees, because a number of
+// nodes must not be read as a number of packs.
+func splitUnitsAgree(set *RequirementSet, rows []int, item entities.ProcurementItem) bool {
+	want := normalUnit(item.Unit)
+	if !recognizedUnit(item.Unit) {
+		want = ""
+	}
+	first := normalUnit(set.Lines[rows[0]].Value("order_unit"))
+	for _, k := range rows {
+		if u := normalUnit(set.Lines[k].Value("order_unit")); u != first || (want != "" && u != want) {
+			return false
+		}
+	}
+	return want == "" || first != ""
+}
+
+// splitSumMatches reports that the rows' own quantities add up to the card quantity.
+func splitSumMatches(set *RequirementSet, rows []int, quantity string) bool {
+	want := canonicalQuantity(quantity)
+	total := new(big.Rat)
+	for _, k := range rows {
+		v, ok := amount(canonicalQuantity(set.Lines[k].Value(orderQuantityField)))
+		if !ok {
+			return false
+		}
+		total.Add(total, v)
+	}
+	return want != "" && sameNumber(total.FloatString(4), want)
+}
+
 // confirmSplitQuantity handles one card position that the model split into several rows:
 // the card quantity belongs to the whole position, so it is never copied into each row;
-// the rows' own quantities must add up to it, otherwise every row is stopped.
+// the rows' own quantities must add up to it and share the unit of the position, otherwise
+// every row is stopped. On agreement the rows get the unit of the card.
 func confirmSplitQuantity(set *RequirementSet, rows []int, item entities.ProcurementItem) {
 	if item.Quantity == nil || strings.TrimSpace(*item.Quantity) == "" {
 		return
 	}
-	total, want := new(big.Rat), canonicalQuantity(*item.Quantity)
-	sum := true
-	units := map[string]bool{}
-	for _, k := range rows {
-		u := strings.TrimRight(strings.ToLower(strings.TrimSpace(set.Lines[k].Value("order_unit"))), ".")
-		units[u] = true // a missing unit counts as a unit of its own
-	}
-	if len(units) > 1 {
-		sum = false // quantities in different units cannot be added up
-	}
-	for _, k := range rows {
-		if !sum {
-			break
+	if splitUnitsAgree(set, rows, item) && splitSumMatches(set, rows, *item.Quantity) {
+		if recognizedUnit(item.Unit) {
+			for _, k := range rows {
+				setOrderUnit(&set.Lines[k], strings.TrimSpace(item.Unit))
+			}
 		}
-		v, ok := amount(canonicalQuantity(set.Lines[k].Value(orderQuantityField)))
-		if !ok {
-			sum = false
-			break
-		}
-		total.Add(total, v)
-	}
-	if sum && want != "" && sameNumber(total.FloatString(4), want) {
 		return
 	}
 	for _, k := range rows {
@@ -925,19 +952,78 @@ func confirmSplitQuantity(set *RequirementSet, rows []int, item entities.Procure
 			set.Lines[k].Questions,
 			"Количество позиции карточки ("+strings.TrimSpace(
 				*item.Quantity,
-			)+") разбито на несколько строк, распределение не подтверждено",
+			)+") разбито на несколько строк, распределение или единицы не подтверждены",
 		)
 	}
 }
 
-var articleCandidate = regexp.MustCompile(`[\p{L}\p{N}][\p{L}\p{N}._/-]*[\p{L}\p{N}]`)
+// setOrderUnit puts the card unit into the row's order_unit fact.
+func setOrderUnit(l *Line, unit string) {
+	for i := range l.Facts {
+		if l.Facts[i].Field == "order_unit" {
+			l.Facts[i].Value = unit
+			return
+		}
+	}
+}
 
-// hasArticleToken reports an article-like token (KS-500, CPEBP-NGTX, KL4050RAQFR): at
+// checkArticle keeps an explicit article of the source: the row must carry a sku fact, and a
+// card position that names its article accepts only that article. For a card position the whole
+// source text is the first source (the row's raw is chosen by the model); a document source holds
+// many rows, so only the raw is checked.
+// Rejected answers are not cached by the call journal, so the gate stays strict:
+// a softer last attempt would be re-checked strictly when its cached answer returns.
+func checkArticle(l Line, facts []Fact, first Source) error {
+	text, card := l.Raw, strings.HasPrefix(first.Address, "card/item/")
+	if card {
+		text = first.Text
+	}
+	if !hasArticleToken(text) {
+		return nil
+	}
+	var skus []string
+	for _, f := range facts {
+		if f.Target == l.Ref && f.Field == skuField {
+			skus = append(skus, f.Value)
+		}
+	}
+	if len(skus) == 0 {
+		return errors.New("explicit article not kept")
+	}
+	named := articleTokens(first.Name)
+	if !card || len(named) == 0 {
+		return nil
+	}
+	for _, v := range skus {
+		if !slices.ContainsFunc(named, func(t string) bool { return squash(t) == squash(v) }) {
+			return errors.New("article differs from the source article")
+		}
+	}
+	return nil
+}
+
+func squash(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), ""))
+}
+
+var (
+	articleCandidate = regexp.MustCompile(`[\p{L}\p{N}][\p{L}\p{N}._/-]*[\p{L}\p{N}]`)
+	productVersion   = regexp.MustCompile(`^[A-Za-z]+-[0-9]+(?:\.[0-9]+)+[A-Za-z0-9]*$`)
+)
+
+// hasArticleToken reports an article-like token (see articleTokens).
+func hasArticleToken(text string) bool { return len(articleTokens(text)) > 0 }
+
+// articleTokens returns the article-like tokens of a text (KS-500, CPEBP-NGTX, KL4050RAQFR): at
 // least five characters, two capitals, and a digit or a hyphen. A row whose text
 // names such an article must keep it as a sku fact; losing it would let any product with
-// the same name become an exact candidate.
-func hasArticleToken(text string) bool {
+// the same name become an exact candidate. A product version (ESXi-8.0, vSphere-7.0U3) is not one.
+func articleTokens(text string) []string {
+	var out []string
 	for _, token := range articleCandidate.FindAllString(text, -1) {
+		if productVersion.MatchString(token) {
+			continue
+		}
 		latinCapitals, digit, lower, hyphen := 0, false, false, strings.Contains(token, "-")
 		for _, r := range token {
 			switch {
@@ -952,8 +1038,8 @@ func hasArticleToken(text string) bool {
 		// Latin capitals plus a digit (KS-500, KL4050RAQFR), or an all-capitals hyphenated
 		// code (CPEBP-NGTX). Words such as All-in-One, IP-адрес or 223-ФЗ are not articles.
 		if utf8.RuneCountInString(token) >= 5 && latinCapitals >= 2 && (digit || (hyphen && !lower)) {
-			return true
+			out = append(out, token)
 		}
 	}
-	return false
+	return out
 }

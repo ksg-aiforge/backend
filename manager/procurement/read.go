@@ -1137,6 +1137,28 @@ func tenderFiles(card entities.ProcurementCard, lot string) []TenderFile {
 
 const defaultManualCheckNote = "Условия заказчика не проверены по каталогу, требуется ручная проверка"
 
+func proposalRow(id string, i int, line DraftLine) (TenderProposalRow, error) {
+	price, err := line.Price.Float64()
+	if err != nil {
+		return TenderProposalRow{}, fmt.Errorf("parsing proposal price: %w", err)
+	}
+	rowID := line.SourceRow
+	if rowID == "" {
+		rowID = fmt.Sprintf("%s-%d", id, i)
+	}
+	row := TenderProposalRow{
+		ID: rowID, SKU: line.SKU, Name: line.Name, Qty: float64(line.Qty), PriceRub: price, VATRate: 22,
+	}
+	if line.ManualCheck {
+		note := line.Note
+		if note == "" {
+			note = defaultManualCheckNote
+		}
+		row.ManualCheck, row.ManualCheckNote = true, &note
+	}
+	return row, nil
+}
+
 func tenderProposal(id string, payment TenderPayment, result MatchingResult) (TenderProposal, error) {
 	draft := TenderProposalDraft{Rows: []TenderProposalRow{}, Payment: nil, DeliveryDate: nil, ValidUntil: nil}
 	if payment.Kind == "prepay" || payment.Kind == "postpay" {
@@ -1144,23 +1166,9 @@ func tenderProposal(id string, payment TenderPayment, result MatchingResult) (Te
 	}
 	if result.QuoteDraft != nil {
 		for i, line := range result.QuoteDraft.Lines {
-			price, err := line.Price.Float64()
+			row, err := proposalRow(id, i, line)
 			if err != nil {
-				return TenderProposal{}, fmt.Errorf("parsing proposal price: %w", err)
-			}
-			rowID := line.SourceRow
-			if rowID == "" {
-				rowID = fmt.Sprintf("%s-%d", id, i)
-			}
-			row := TenderProposalRow{
-				ID: rowID, SKU: line.SKU, Name: line.Name, Qty: float64(line.Qty), PriceRub: price, VATRate: 22,
-			}
-			if line.ManualCheck {
-				note := line.Note
-				if note == "" {
-					note = defaultManualCheckNote
-				}
-				row.ManualCheck, row.ManualCheckNote = true, &note
+				return TenderProposal{}, err
 			}
 			draft.Rows = append(draft.Rows, row)
 		}

@@ -332,7 +332,9 @@ func splitInput(t *testing.T) entities.QualificationInput {
 	return in
 }
 
-func splitRowsAnswer(qty1, qty2 string) string {
+func splitRowsAnswer(qty1, qty2 string) string { return splitRowsAnswerUnits(qty1, qty2, "", "") }
+
+func splitRowsAnswerUnits(qty1, qty2, unit1, unit2 string) string {
 	row := func(ref string) string {
 		return `{"anchor":"c1-1","number":"","raw":"` + splitText + `","row_ref":"` + ref + `","source_ids":["c1-1"]}`
 	}
@@ -349,6 +351,11 @@ func splitRowsAnswer(qty1, qty2 string) string {
 			fact("c1-1#1", "order_qty", qty1, qty1+" шт"),
 			fact("c1-1#2", "order_qty", qty2, qty2+" шт"),
 		)
+	}
+	for ref, unit := range map[string]string{"c1-1#1": unit1, "c1-1#2": unit2} {
+		if unit != "" {
+			facts = append(facts, fact(ref, "order_unit", unit, "шт"))
+		}
 	}
 	return `{"rows":[` + row("c1-1#1") + `,` + row("c1-1#2") + `],"facts":[` + strings.Join(facts, ",") +
 		`],"unresolved":[],"non_product_sources":[]}`
@@ -371,12 +378,13 @@ func TestSplitRowsMustAddUpToTheCardQuantity(t *testing.T) {
 		entities.MatchClaim{},
 		splitInput(t),
 		nil,
-		&scriptedModel{answers: []string{splitRowsAnswer("20", "30")}},
+		&scriptedModel{answers: []string{splitRowsAnswerUnits("20", "30", "шт", "шт")}},
 	)
 	require.NoError(t, err)
 	require.Len(t, ok.Lines, 2)
 	for _, l := range ok.Lines {
 		require.Empty(t, l.Questions, "20 + 30 = 50 is the card quantity")
+		require.Equal(t, "шт", l.Value("order_unit"))
 	}
 	bad, err := ExtractLines(
 		context.Background(),
@@ -388,6 +396,24 @@ func TestSplitRowsMustAddUpToTheCardQuantity(t *testing.T) {
 	require.NoError(t, err)
 	for _, l := range bad.Lines {
 		require.NotEmpty(t, l.Questions, "20 + 25 differs from 50")
+	}
+}
+
+func TestSplitRowsNeedTheCardUnit(t *testing.T) {
+	for name, answer := range map[string]string{
+		"no units":          splitRowsAnswer("20", "30"),
+		"one unit missing":  splitRowsAnswerUnits("20", "30", "шт", ""),
+		"units differ":      splitRowsAnswerUnits("20", "30", "шт", "лицензий"),
+		"both not the card": splitRowsAnswerUnits("20", "30", "узлов", "узлов"),
+	} {
+		set, err := ExtractLines(
+			context.Background(), entities.MatchClaim{}, splitInput(t), nil, &scriptedModel{answers: []string{answer}},
+		)
+		require.NoError(t, err, name)
+		require.Len(t, set.Lines, 2, name)
+		for _, l := range set.Lines {
+			require.NotEmpty(t, l.Questions, name)
+		}
 	}
 }
 
@@ -581,4 +607,58 @@ func TestSplitRowsWhereOnlyOneHasAUnitAreNotSummed(t *testing.T) {
 	for _, l := range set.Lines {
 		require.NotEmpty(t, l.Questions, "a row with no unit and a row in nodes cannot be added up")
 	}
+}
+
+// articleCase runs one card position through ExtractLines with the given raw and facts.
+func articleCase(t *testing.T, name, description, raw string, facts ...string) (RequirementSet, error) {
+	t.Helper()
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(name) +
+		`,"description":` + strconv.Quote(description) + `,"quantity":"50","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	fact := func(field, value string) string {
+		return `{"target":"c1-1#1","field":"` + field + `","value":"` + value +
+			`","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"` + value + `"}]}`
+	}
+	var all []string
+	for _, f := range facts {
+		field, value, _ := strings.Cut(f, "=")
+		all = append(all, fact(field, value))
+	}
+	answer := `{"rows":[{"anchor":"c1-1","number":"","raw":"` + raw + `","row_ref":"c1-1#1","source_ids":["c1-1"]}],"facts":[` +
+		strings.Join(
+			all,
+			",",
+		) + `],"unresolved":[],"non_product_sources":[]}`
+	return ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, &scriptedModel{answers: []string{answer}})
+}
+
+func TestArticleIsCheckedAgainstTheWholeCardPosition(t *testing.T) {
+	_, err := articleCase(t, "Suite Pro KS-500 1 год", "", "Suite Pro", "product=Suite Pro")
+	require.Error(t, err, "KS-500 is in the source, the chosen raw hides it")
+	set, err := articleCase(t, "Suite Pro KS-500 1 год", "", "Suite Pro", "product=Suite Pro", "sku=KS-500")
+	require.NoError(t, err)
+	require.Equal(t, "KS-500", set.Lines[0].Value(skuField))
+}
+
+func TestSkuMustBeAnArticleOfThePositionName(t *testing.T) {
+	const name, description = "Suite Pro KS-500 1 год", "совместимо с KS-301"
+	_, err := articleCase(t, name, description, "Suite Pro", "product=Suite Pro", "sku=KS-301")
+	require.Error(t, err, "KS-301 is only a compatibility mention in the description")
+	src := Source{Address: "card/item/i1", Name: name, Text: name + " " + description}
+	line := Line{Ref: "r", Raw: "Suite Pro"}
+	facts := func(v string) []Fact { return []Fact{{Target: "r", Field: skuField, Value: v}} }
+	require.NoError(t, checkArticle(line, facts(" ks-500 "), src), "case and spaces do not matter")
+	require.Error(t, checkArticle(line, facts("KS-301"), src))
+}
+
+func TestProductVersionIsNotAnArticle(t *testing.T) {
+	for _, s := range []string{"ESXi-8.0", "Windows-11.2", "vSphere-7.0U3", "Лицензия VMware ESXi-8.0 на 50 шт"} {
+		require.False(t, hasArticleToken(s), s)
+	}
+	require.True(t, hasArticleToken("Suite KS-500"))
+	_, err := articleCase(t, "Лицензия VMware ESXi-8.0 1 год", "", "VMware ESXi-8.0", "product=VMware ESXi-8.0")
+	require.NoError(t, err)
+	_, err = articleCase(t, "Лицензия Suite KS-500 1 год", "", "Suite KS-500", "product=Suite")
+	require.Error(t, err)
 }

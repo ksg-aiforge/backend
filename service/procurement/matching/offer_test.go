@@ -612,3 +612,55 @@ func TestCountedRangeWithAnyMinimumOrderNeverSkipsTheBounds(t *testing.T) {
 	_, ok = quoteOption(order("60"), card(50, nodes))
 	require.True(t, ok, "the per-node card whose minimum order equals its lower bound still prices")
 }
+
+func licenseTierCard() entities.CatalogProduct {
+	p := tierProduct("100", "от 50 до 99", 50)
+	p.Params = []entities.CatalogParam{
+		{Name: "Количество лицензий", Value: "от 50 до 99"},
+		{Name: "Количество узлов", Value: "1"},
+		{Name: "Суммирование лицензий", Value: "да"},
+	}
+	return p
+}
+
+func TestCapacityBranchKeepsTheCardTierBounds(t *testing.T) {
+	line := Line{Facts: []Fact{
+		{Field: coverageField, Value: "120 узлов", Qualifier: minimumValue},
+		{
+			Field:     stackingField,
+			Qualifier: permissionAllowed,
+			Evidence:  []Evidence{{ID: "s", Quote: "суммирование разрешено"}},
+		},
+	}}
+	_, ok := quoteOption(line, []entities.CatalogProduct{licenseTierCard()})
+	require.False(t, ok, "120 licences are above the 50-99 tier")
+	// control: the same card without the tier bound prices 120 licences
+	free := licenseTierCard()
+	free.Params = free.Params[1:]
+	free.MinQuantity = 1
+	q, ok := quoteOption(line, []entities.CatalogProduct{free})
+	require.True(t, ok)
+	require.Equal(t, "12000.00", q.Total)
+}
+
+func TestFormattedOrderQuantitiesArePriced(t *testing.T) {
+	card := []entities.CatalogProduct{tierProduct("2757.6", "от 50 до 99", 50)}
+	for _, qty := range []string{"50", "50,00", "50.00", "50 шт"} {
+		q, ok := quoteOption(tierLine("50-99 Node", qty), card)
+		require.True(t, ok, qty)
+		require.Equal(t, "137880.00", q.Total, qty)
+	}
+	big := []entities.CatalogProduct{tierProduct("1596.78", "от 1500 до 2499", 1500)}
+	for _, qty := range []string{"1 850", "1 850", "1850,00", "1850.00"} {
+		q, ok := quoteOption(tierLine("1500-2499 Node", qty), big)
+		require.True(t, ok, qty)
+		require.Equal(t, "2954043.00", q.Total, qty)
+	}
+}
+
+func TestOneIntRejectsRangesAndFractions(t *testing.T) {
+	for _, s := range []string{"50-99", "2,5", "2.5", "1 2", "", "0", "-5"} {
+		require.Zero(t, oneInt(s), s)
+	}
+	require.EqualValues(t, 1850, oneInt("1 850"))
+}

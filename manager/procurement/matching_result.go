@@ -177,6 +177,25 @@ func draftFrom(items []MatchedItem, at time.Time) (*QuoteDraft, *big.Rat, error)
 	draft.Total = json.Number(total.FloatString(2))
 	return draft, total, nil
 }
+
+// readItems reads the matched items of the item rows; ready is false while any item needs a look.
+func readItems(rows []entities.MatchState, partial bool, at time.Time) ([]MatchedItem, bool, time.Time, error) {
+	items, ready := []MatchedItem{}, true
+	for _, row := range rows[1:] {
+		item, err := readMatchedItem(row)
+		if err != nil {
+			return nil, false, at, err
+		}
+		items = append(items, item)
+		if !row.Done || row.Reason != "" || (!partial && item.Match.State != matchedRow) {
+			ready = false
+		}
+		if row.RecordedAt.After(at) {
+			at = row.RecordedAt
+		}
+	}
+	return items, ready, at, nil
+}
 func assembleMatch(rows []entities.MatchState, ceiling *string) (MatchingResult, error) {
 	result := MatchingResult{State: "needs_data", Items: []MatchedItem{}}
 	root := rows[0]
@@ -187,26 +206,15 @@ func assembleMatch(rows []entities.MatchState, ceiling *string) (MatchingResult,
 	if err := json.Unmarshal(root.Output, &result.Requirements); err != nil {
 		return result, err
 	}
-	ready := true
 	if !result.Requirements.Complete {
 		result.NeedsReview = true
 		result.Reasons = append(result.Reasons, "Состав и условия закупки подтверждены не полностью")
 	}
-	partial := partialAllowed(result.Requirements)
-	at := root.RecordedAt
-	for _, row := range rows[1:] {
-		item, err := readMatchedItem(row)
-		if err != nil {
-			return result, err
-		}
-		result.Items = append(result.Items, item)
-		if !row.Done || row.Reason != "" || (!partial && item.Match.State != matchedRow) {
-			ready = false
-		}
-		if row.RecordedAt.After(at) {
-			at = row.RecordedAt
-		}
+	items, ready, at, err := readItems(rows, partialAllowed(result.Requirements), root.RecordedAt)
+	if err != nil {
+		return result, err
 	}
+	result.Items = items
 	if !ready {
 		result.Reasons = append(result.Reasons, "Состав предложения требует проверки")
 		return result, nil

@@ -77,18 +77,21 @@ func amount(s string) (*big.Rat, bool) {
 	return r, ok && r.Sign() >= 0
 }
 
-var integer = regexp.MustCompile(`[0-9]+`)
-
+// oneInt reads exactly one whole number: thousands groups ("1 850") and a zero fraction
+// ("1850,00") are accepted, ranges, fractions and several numbers are not.
 func oneInt(s string) int64 {
-	ns := integer.FindAllString(s, 2)
-	if len(ns) != 1 || strings.Contains(s, "-") || strings.Contains(s, "−") {
+	if strings.Contains(s, "-") || strings.Contains(s, "−") {
 		return 0
 	}
-	n, err := strconv.ParseInt(ns[0], 10, 64)
-	if err != nil || n < 1 || n > 1_000_000_000 {
+	v, ok := amount(canonicalQuantity(s))
+	if !ok || !v.IsInt() {
 		return 0
 	}
-	return n
+	n := v.Num()
+	if !n.IsInt64() || n.Int64() < 1 || n.Int64() > 1_000_000_000 {
+		return 0
+	}
+	return n.Int64()
 }
 
 var groupedThousands = regexp.MustCompile(`([0-9])[ \x{00a0}\x{202f}]([0-9]{3})\b`)
@@ -167,6 +170,17 @@ func cardTiers(p entities.CatalogProduct) [][2]int64 {
 		}
 	}
 	return out
+}
+
+// withinTiers reports that the count lies inside every counted range of the card and the
+// minimum order equals the lower bound of each (a per-unit price). A card without ranges passes.
+func withinTiers(p entities.CatalogProduct, count int64) bool {
+	for _, tier := range cardTiers(p) {
+		if int64(p.MinQuantity) != tier[0] || count < tier[0] || count > tier[1] {
+			return false
+		}
+	}
+	return true
 }
 func capacity(p entities.CatalogProduct, want string) int64 {
 	// A named capacity must use the same licensing metric as the requirement.
@@ -253,20 +267,10 @@ func (d licenseDemand) withOrder(l Line) (licenseDemand, bool) {
 		u := strings.ToLower(strings.TrimSpace(l.Value("order_unit")))
 		switch {
 		case metric(u) != "":
-			if d.metric != "" && d.metric != metric(u) {
+			var ok bool
+			if d, ok = d.orderedIn(metric(u), n); !ok {
 				return d, false
 			}
-			if d.maximum > 0 { // a requested range: the order must lie inside it, and then it is the stated count
-				if n < d.minimum || n > d.maximum {
-					return d, false
-				}
-				d.metric, d.minimum, d.maximum, d.exact = metric(u), n, 0, true
-				break
-			}
-			if d.minimum != 0 && d.minimum != n {
-				return d, false
-			}
-			d.metric, d.minimum, d.exact = metric(u), n, true
 		case u == "" || slices.Contains(countUnits(), u):
 			d.ordered = n
 		default:
@@ -276,48 +280,93 @@ func (d licenseDemand) withOrder(l Line) (licenseDemand, bool) {
 	return d, d.minimum > 0 || d.ordered > 0
 }
 
+// orderedIn applies an order stated in a licensing metric ("50 узлов") to the demand.
+func (d licenseDemand) orderedIn(m string, n int64) (licenseDemand, bool) {
+	if d.metric != "" && d.metric != m {
+		return d, false
+	}
+	if d.maximum > 0 { // a requested range: the order must lie inside it, and then it is the stated count
+		if n < d.minimum || n > d.maximum {
+			return d, false
+		}
+		d.metric, d.minimum, d.maximum, d.exact = m, n, 0, true
+		return d, true
+	}
+	if d.minimum != 0 && d.minimum != n {
+		return d, false
+	}
+	d.metric, d.minimum, d.exact = m, n, true
+	return d, true
+}
+
+// quantify gives the number of units to buy and the rights they cover; ok is false when no
+// exact offer can be made. Every counted range of the card must hold for the unit count,
+// whichever way the count was found.
 func (d licenseDemand) quantify(
 	l Line,
 	base entities.CatalogProduct,
 	extensions []entities.CatalogProduct,
 ) (int64, int64, bool) {
 
+	count, covered, ok := d.units(l, base, extensions)
+	return count, covered, ok && withinTiers(base, count)
+}
+
+func (d licenseDemand) units(
+	l Line,
+	base entities.CatalogProduct,
+	extensions []entities.CatalogProduct,
+) (int64, int64, bool) {
+
 	count := max(d.ordered, 1)
-	if tiers := cardTiers(base); len(tiers) > 0 && d.minimum == 0 && d.maximum == 0 {
-		// A card with counted ranges sells only inside every one of them, and only when the
-		// minimum order equals the lower bound (a per-unit price); otherwise the price basis
-		// (per unit or per pack) is unknown and no offer is made.
-		for _, tier := range tiers {
-			if int64(base.MinQuantity) != tier[0] || count < tier[0] || count > tier[1] {
-				return 0, 0, false
-			}
-		}
+	if len(cardTiers(base)) > 0 && d.minimum == 0 && d.maximum == 0 {
+		// A card with counted ranges sells per unit (checked by withinTiers); otherwise the
+		// price basis is unknown and no offer is made.
 		return count, 0, len(extensions) == 0
 	}
 	if d.minimum == 0 && d.maximum == 0 {
 		return count, 0, len(extensions) == 0
 	}
-	if lo, hi := capacityRange(
-		base,
-		d.metric,
-		[2]int64{d.minimum, d.maximum},
-	); hi > 0 && len(extensions) == 0 && int64(base.MinQuantity) == lo {
-		switch {
-		case d.maximum > 0:
-			n := d.ordered // a tier gives only bounds; never guess the count from them
-			fits := n >= lo && n <= hi && n >= d.minimum && n <= d.maximum
-			return n, n, fits
-		case d.exact && d.minimum > 0:
-			n := d.minimum // an explicitly stated number of units
-			fits := (d.ordered == 0 || d.ordered == n) && n >= lo && n <= hi
-			return n, n, fits
-		}
+	if n, ok, found := d.perUnitTier(base, extensions); found {
+		return n, n, ok
 	}
+	return d.byCapacity(l, base, extensions)
+}
+
+// perUnitTier prices a card that sells per unit inside a closed range; found is false when the
+// card has no range for the requested metric.
+func (d licenseDemand) perUnitTier(
+	base entities.CatalogProduct,
+	extensions []entities.CatalogProduct,
+) (int64, bool, bool) {
+
+	lo, hi := capacityRange(base, d.metric, [2]int64{d.minimum, d.maximum})
+	if hi == 0 || len(extensions) != 0 || int64(base.MinQuantity) != lo {
+		return 0, false, false
+	}
+	switch {
+	case d.maximum > 0:
+		n := d.ordered // a tier gives only bounds; never guess the count from them
+		return n, n >= lo && n <= hi && n >= d.minimum && n <= d.maximum, true
+	case d.exact && d.minimum > 0:
+		n := d.minimum // an explicitly stated number of units
+		return n, (d.ordered == 0 || d.ordered == n) && n >= lo && n <= hi, true
+	}
+	return 0, false, false
+}
+
+// byCapacity buys whole packs (or a base licence with one add-on) until the demand is covered.
+func (d licenseDemand) byCapacity(
+	l Line,
+	base entities.CatalogProduct,
+	extensions []entities.CatalogProduct,
+) (int64, int64, bool) {
+
 	packSize := capacity(base, d.metric)
 	if packSize == 0 {
 		return 0, 0, false
 	}
-	covered := packSize
+	count, covered := max(d.ordered, 1), packSize
 	switch len(extensions) {
 	case 0:
 		if d.ordered == 0 {
@@ -387,7 +436,7 @@ func quoteOption(l Line, items []entities.CatalogProduct) (Quote, bool) {
 	total := new(big.Rat)
 	priced := true
 	for _, p := range items {
-		if p.RemovedAt != nil || count < int64(p.MinQuantity) {
+		if p.RemovedAt != nil || count < int64(p.MinQuantity) || !withinTiers(p, count) {
 			return Quote{}, false
 		}
 		if p.HasVAT == nil || (*p.HasVAT && (p.VATPercent == nil || *p.VATPercent < 0 || *p.VATPercent > 100)) {
