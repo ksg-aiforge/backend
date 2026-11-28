@@ -29,6 +29,7 @@ import (
 
 func NewCommand(version string) *cobra.Command {
 	flags := agent.NewFlags()
+	var s3ConfigPath string
 	command := &cobra.Command{
 		Use:   "api",
 		Short: "Serve the tender read API",
@@ -37,6 +38,12 @@ func NewCommand(version string) *cobra.Command {
 			config, err := agent.LoadConfig(flags.Config)
 			if err != nil {
 				return err
+			}
+			if s3ConfigPath != "" {
+				config.S3, err = loadSharedS3Config(s3ConfigPath)
+				if err != nil {
+					return err
+				}
 			}
 			if config.Cockroach == nil {
 				return errors.New("cockroach config is required")
@@ -47,6 +54,7 @@ func NewCommand(version string) *cobra.Command {
 		},
 	}
 	flags.Register(command.Flags())
+	command.Flags().StringVar(&s3ConfigPath, "s3-config", "", "shared application configuration for S3")
 	return command
 }
 

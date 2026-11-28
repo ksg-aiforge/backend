@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"time"
 
+	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/agent"
 	"git.limits.run/ksg/ai_forge/backend/pkg/s3"
 	transport "git.limits.run/ksg/ai_forge/backend/server"
 	s3Storage "git.limits.run/ksg/ai_forge/backend/storage/s3"
@@ -14,12 +15,29 @@ import (
 
 var tenderStorageProbeKey = regexp.MustCompile("^sha256/[0-9a-f]{64}$")
 
+func loadSharedS3Config(path string) (*s3.Config, error) {
+	root, err := agent.ReadConfigNode(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading shared S3 configuration: %w", err)
+	}
+	var config struct {
+		S3 *s3.Config `yaml:"s3"`
+	}
+	if err = root.Decode(&config); err != nil {
+		// YAML type errors can include values from the credential fields.
+		return nil, errors.New("decoding shared S3 configuration")
+	}
+	return config.S3, nil
+}
+
 func tenderFileStorage(config *s3.Config) (transport.TenderObjectReader, []func(context.Context) error, error) {
 	if config == nil {
 		return nil, nil, nil
 	}
-	if config.AccessKeyIDFile == "" || config.SecretAccessKeyFile == "" {
-		return nil, nil, errors.New("tender file storage requires S3 reader credential files")
+	if (config.AccessKeyID == "" && config.AccessKeyIDFile == "") ||
+		(config.SecretAccessKey == "" && config.SecretAccessKeyFile == "") {
+
+		return nil, nil, errors.New("tender file storage requires S3 credentials")
 	}
 	if !tenderStorageProbeKey.MatchString(config.ReadinessProbeKey) {
 		return nil, nil, errors.New("s3.readinessProbeKey must be a sha256 object key")

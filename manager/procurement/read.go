@@ -24,8 +24,12 @@ const (
 
 var errInvalidTenderID = errors.New("invalid tender ID")
 
-// TenderReadStore exposes the batch projections needed by the public read API.
+// TenderReadStore provides tender projections and comment persistence.
 type TenderReadStore interface {
+	RunInTx(context.Context, func(context.Context) error) error
+	InsertTenderComment(context.Context, entities.TenderListPageKey, string, string) error
+	ListTenderComments(context.Context, entities.TenderListPageKey) ([]entities.TenderComment, error)
+	CountTenderComments(context.Context, []entities.TenderListPageKey) (map[entities.TenderListPageKey]int, error)
 	RunInReadTx(context.Context, func(context.Context) error) error
 	ReadTenderProcedures(
 		context.Context,
@@ -278,6 +282,7 @@ func (m *TenderReadManager) List(
 	var procedures []entities.ProcurementReadProcedure
 	var states []entities.ProcurementSourceReadState
 	var listSettings entities.ProcurementFixtureSettings
+	var commentCounts map[entities.TenderListPageKey]int
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
 		var matchingScope string
 		var settingsErr error
@@ -298,7 +303,8 @@ func (m *TenderReadManager) List(
 		if err != nil {
 			return fmt.Errorf("reading tender source states: %w", err)
 		}
-		return nil
+		commentCounts, err = m.store.CountTenderComments(txCtx, page.Keys)
+		return err
 	})
 	if err != nil {
 		return TenderReadResult{}, err
@@ -309,6 +315,9 @@ func (m *TenderReadManager) List(
 	)
 	if err != nil {
 		return TenderReadResult{}, err
+	}
+	for i, key := range page.Keys {
+		items[i].CommentsCount = commentCounts[key]
 	}
 	updatedAt := page.UpdatedAt
 	sources := make([]TenderSourceStatus, 0, len(states))
@@ -427,6 +436,7 @@ func (m *TenderReadManager) Get(
 	var rows []entities.MatchState
 	var files []entities.TenderReadFile
 	var summary TenderSummary
+	var commentCount int
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
 		procedure, found, err = m.store.ReadTenderProcedure(txCtx, key, m.settings, now)
 		if err != nil || !found {
@@ -440,6 +450,12 @@ func (m *TenderReadManager) Get(
 		if err != nil {
 			return err
 		}
+		unit := entities.TenderListPageKey{ProcurementKey: key, Lot: lot}
+		counts, countErr := m.store.CountTenderComments(txCtx, []entities.TenderListPageKey{unit})
+		if countErr != nil {
+			return countErr
+		}
+		commentCount = counts[unit]
 		version, scope := "", ""
 		if m.settings.Index != "" && m.settings.MatchingPipeline != "" &&
 			m.settings.QualificationVersion != "" && procedure.InputVersion != "" {
@@ -476,6 +492,7 @@ func (m *TenderReadManager) Get(
 		return TenderDetail{}, false, nil
 	}
 
+	summary.CommentsCount = commentCount
 	match := MatchingResult{State: "not_started", Items: []MatchedItem{}}
 	if summary.Status != "processing" && len(rows) > 0 {
 		admission := admissionForLot(procedure.Admissions, lot)

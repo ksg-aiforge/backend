@@ -33,6 +33,31 @@ func (*tenderReadStore) ReadTenderFiles(
 	return nil, nil
 }
 
+func (s *tenderReadStore) RunInTx(ctx context.Context, fn func(context.Context) error) error {
+	return fn(ctx)
+}
+
+func (*tenderReadStore) CountTenderComments(
+	context.Context, []entities.TenderListPageKey,
+) (map[entities.TenderListPageKey]int, error) {
+
+	return map[entities.TenderListPageKey]int{}, nil
+}
+
+func (*tenderReadStore) InsertTenderComment(
+	context.Context, entities.TenderListPageKey, string, string,
+) error {
+
+	panic("unexpected comment insertion")
+}
+
+func (*tenderReadStore) ListTenderComments(
+	context.Context, entities.TenderListPageKey,
+) ([]entities.TenderComment, error) {
+
+	panic("unexpected comment read")
+}
+
 func (s *tenderReadStore) RunInReadTx(ctx context.Context, fn func(context.Context) error) error {
 	return fn(ctx)
 }

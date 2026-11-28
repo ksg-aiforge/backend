@@ -46,19 +46,16 @@ grep -Fqx '  passwordFile: /var/run/ai-forge/cockroach/password' "$fixture/api.y
 grep -Fqx '  caCert: /var/run/ai-forge/cockroach/ca.crt' "$fixture/api.yaml"
 grep -Fqx '  requireVersionSettings: true' "$fixture/api.yaml"
 grep -Fqx '    - https://softline.ksg.rocks' "$fixture/api.yaml"
-grep -Fqx '  endpoint: "s3.example.invalid"' "$fixture/api.yaml"
-grep -Fqx '  bucket: "ai-forge"' "$fixture/api.yaml"
-grep -Fqx '  useSsl: true' "$fixture/api.yaml"
-grep -Fqx '  readinessProbeKey: "sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' "$fixture/api.yaml"
+if grep -q '^s3:' "$fixture/api.yaml"; then
+  echo 'S3 configuration belongs to the shared agent YAML' >&2
+  exit 1
+fi
 
 sed '/readinessProbeKey:/d' "$source_config" >"$fixture/no-s3-probe.yaml"
 if bash "$script" render "$fixture/no-s3-probe.yaml" "$sha" "$fixture/no-s3-probe-output.yaml"; then
   echo 'S3 configuration without an object to probe was accepted' >&2
   exit 1
 fi
-grep -Fqx '  accessKeyIdFile: /var/run/ai-forge/procurement-s3/accessKeyId' "$fixture/api.yaml"
-grep -Fqx '  secretAccessKeyFile: /var/run/ai-forge/procurement-s3/secretAccessKey' "$fixture/api.yaml"
-
 bash "$script" render "$source_config" "$sha" "$fixture/same.yaml"
 same_name=$("$yaml_json" "$fixture/same.yaml" | jq -er '.metadata.name')
 [[ $same_name == "$name" ]]

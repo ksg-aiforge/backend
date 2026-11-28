@@ -14,14 +14,14 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/pkg/s3"
 )
 
-func TestTenderObjectReaderRequiresCredentialFiles(t *testing.T) {
+func TestTenderObjectReaderRequiresCredentials(t *testing.T) {
 	config := &s3.Config{
 		Endpoint: "s3.example.invalid",
 		Bucket:   "ai-forge",
 		UseSSL:   true,
 	}
 	reader, _, err := tenderFileStorage(config)
-	require.ErrorContains(t, err, "credential files")
+	require.ErrorContains(t, err, "S3 credentials")
 	require.Nil(t, reader)
 
 	dir := t.TempDir()
@@ -41,13 +41,14 @@ func TestTenderObjectReaderRequiresCredentialFiles(t *testing.T) {
 
 func TestTenderFileStorageReadiness(t *testing.T) {
 	key := "sha256/" + strings.Repeat("a", 64)
-	dir := t.TempDir()
-	config := &s3.Config{
-		Bucket: "private-documents", ReadinessProbeKey: key,
-		AccessKeyIDFile: filepath.Join(dir, "accessKeyId"), SecretAccessKeyFile: filepath.Join(dir, "secretAccessKey"),
-	}
-	require.NoError(t, os.WriteFile(config.AccessKeyIDFile, []byte("fixture-access"), 0o600))
-	require.NoError(t, os.WriteFile(config.SecretAccessKeyFile, []byte("fixture-secret"), 0o600))
+	configPath := filepath.Join(t.TempDir(), "agent.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(
+		"procurement: ignored\ns3:\n  bucket: private-documents\n  readinessProbeKey: "+key+
+			"\n  accessKeyId: fixture-access\n  secretAccessKey: fixture-secret\n",
+	), 0o600))
+	config, loadErr := loadSharedS3Config(configPath)
+	require.NoError(t, loadErr)
+	require.NotNil(t, config)
 
 	for _, test := range []struct {
 		name   string
