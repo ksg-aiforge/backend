@@ -31,11 +31,23 @@ type SubjectClassifier interface {
 	Info() qualification.SubjectInfo
 }
 
+// SubjectVerifier is the second subject stage: the same input and answer contract as
+// SubjectClassifier, a stricter prompt and an open-weight model of its own.
+type SubjectVerifier interface {
+	Verify(
+		context.Context, qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error)
+	Info() qualification.SubjectInfo
+}
+
+const subjectSecondDisputeNote = " Спор ступеней: первая ступень определила предмет как ПО, вторая нет."
+
 // Lease budget of the canary. The lease is 10 minutes (work stops 20 s before it), a call takes
 // about 10 s but may take as long as its timeout, and one lot can need two calls (the short one and,
 // when it does not settle the subject, the common recheck with documents). So a procurement with
 // more than subjectFirstMaxLots lots keeps the common path, and a lot gets the short call only while
-// both timeouts (short + common, from the configuration) still fit before the deadline.
+// all the timeouts it may need (short + second stage when enabled + common, from the configuration)
+// still fit before the deadline.
 const (
 	subjectFirstMaxLots = 4
 	defaultCallTimeout  = 75 * time.Second
@@ -50,6 +62,7 @@ type QualificationManager struct {
 
 	subject        SubjectClassifier
 	subjectPercent int
+	second         SubjectVerifier
 	commonTimeout  time.Duration
 }
 
@@ -65,6 +78,14 @@ func WithSubjectFirst(classifier SubjectClassifier, percent int) QualificationOp
 			m.subject, m.subjectPercent = classifier, percent
 		}
 	}
+}
+
+// WithSubjectSecondStage adds the second stage to the subject-first canary. It runs only for lots
+// the first stage accepted as software, before the common recheck, and never excludes a lot: a
+// "no" it gives (with an accepted quote) is a dispute and sends the lot to the common path with
+// documents. It works only together with WithSubjectFirst; a nil verifier changes nothing.
+func WithSubjectSecondStage(verifier SubjectVerifier) QualificationOption {
+	return func(m *QualificationManager) { m.second = verifier }
 }
 
 // WithCommonCallTimeout sets the timeout of the common model call, used to size the lease budget
@@ -255,14 +276,27 @@ func (m *QualificationManager) trySubject(
 	return true, m.assessSubject(ctx, facts, index, unit.Key, subjectRequest, request)
 }
 
-// callBudget is the lease time that must remain for the short call and the common recheck,
-// each as long as its configured timeout.
+// callBudget is the lease time that must remain for the short call, the second stage (when
+// enabled) and the common recheck, each as long as its configured timeout.
 func (m *QualificationManager) callBudget() time.Duration {
-	short := m.subject.Info().CallTimeout
-	if short <= 0 {
-		short = defaultCallTimeout
+	return callTimeout(m.subject.Info()) + m.secondBudget()
+}
+
+// secondBudget is the lease time the calls after the short one may need: the second stage (when
+// enabled) and the common recheck.
+func (m *QualificationManager) secondBudget() time.Duration {
+	budget := m.commonTimeout
+	if m.second != nil {
+		budget += callTimeout(m.second.Info())
 	}
-	return short + m.commonTimeout
+	return budget
+}
+
+func callTimeout(info qualification.SubjectInfo) time.Duration {
+	if info.CallTimeout <= 0 {
+		return defaultCallTimeout
+	}
+	return info.CallTimeout
 }
 
 func (m *QualificationManager) canaryAttrs(key entities.ProcurementKey, lot string) []any {
@@ -301,6 +335,7 @@ func (m *QualificationManager) assessSubject(
 ) bool {
 
 	check := &facts.Conditions[index]
+	before := *facts // Conditions is an array: a real copy of the state before the first stage
 	start := time.Now()
 	findings, usage, err := m.subject.Classify(ctx, request)
 	attrs := []any{
@@ -349,10 +384,82 @@ func (m *QualificationManager) assessSubject(
 		slog.Bool("veto", qualification.SubjectFirstVeto(finding, request.Evidence)),
 		slog.Bool("fallback", fallback),
 	)...)
+	// The second stage looks only at a yes the first stage accepted, before any common recheck.
+	if !fallback && m.second != nil && after.Verdict == entities.QualificationYes &&
+		m.verifySubject(ctx, facts, index, key, request, before) {
+
+		fallback = true
+	}
 	if fallback {
 		return m.recheckSubject(ctx, facts, index, key, common)
 	}
 	return true
+}
+
+// verifySubject is the second stage over a lot the first stage accepted as software. It never
+// excludes and never adds a model error: every failure keeps the first-stage yes. Its "no" is
+// accepted by the same rules as the first stage (quote in a name line, no software marker anywhere
+// in the lot text, no mixed subject); an accepted "no" disagrees with the first stage, so the
+// condition goes back to unknown and the caller sends the lot to the common path with documents.
+// A "no" that only the unread lot documents keep from being final is a dispute as well: a dispute
+// never excludes. It returns whether the lot is in dispute.
+//
+// request carries the extended evidence of the subject path: only the subject condition is taken
+// from the verdict, so other criteria never see the added lot-name fragment.
+func (m *QualificationManager) verifySubject(
+	ctx context.Context, facts *entities.QualificationFacts, index int, key entities.ProcurementKey,
+	request qualification.ModelRequest, before entities.QualificationFacts,
+) bool {
+
+	info := m.second.Info()
+	attrs := append(m.canaryAttrs(key, facts.LotID),
+		slog.String("pipeline_version", m.version), slog.String("path", "subject-second"),
+		slog.String("subject_second_model", info.Model), slog.String("subject_second_reasoning", info.Reasoning),
+		slog.Int("subject_second_max_tokens", int(info.MaxTokens)), slog.String("subject_second_version", info.Version),
+		slog.String("first_verdict", string(entities.QualificationYes)))
+	if deadline, has := ctx.Deadline(); has && time.Until(deadline) < callTimeout(info)+m.commonTimeout {
+		m.log.InfoContext(ctx, "qualification subject second stage", append(attrs,
+			slog.String("outcome", "skipped_budget"), slog.Duration("left", time.Until(deadline)))...)
+		return false
+	}
+	start := time.Now()
+	findings, usage, err := m.second.Verify(ctx, request)
+	attrs = append(attrs, slog.String("model", usage.Model), slog.Duration("elapsed", time.Since(start)),
+		slog.Any("prompt_tokens", usage.PromptTokens), slog.Any("completion_tokens", usage.CompletionTokens),
+		slog.Any("cached_tokens", usage.CachedTokens), slog.Any("cost", usage.Cost),
+		slog.String("generation_id", usage.GenerationID),
+		slog.Any("cost_estimate", usage.CostEstimate), slog.Bool("cost_estimated", usage.CostEstimate != nil))
+	check := &facts.Conditions[index]
+	if err != nil || len(findings) != 1 || findings[0].Code != check.Code {
+		verdict := "none"
+		if err != nil {
+			verdict = "error"
+		}
+		m.log.InfoContext(ctx, "qualification subject second stage", append(attrs,
+			slog.String("verdict", verdict), slog.String("outcome", "first_stage"))...)
+		return false
+	}
+	second := findings[0]
+	trial := qualification.ApplyFindings(before, request.Evidence, findings).Conditions[index]
+	rejected := qualification.SubjectNoQuoteRejection(second, request.Evidence)
+	accepted := second.Verdict == entities.QualificationNo && !second.Mixed &&
+		(trial.Verdict == entities.QualificationNo ||
+			(trial.Verdict == entities.QualificationUnknown && qualification.SubjectNoHeldForDocuments(second, request.Evidence)))
+	outcome := "first_stage"
+	if accepted {
+		*check = entities.QualificationCheck{
+			Code: check.Code, Verdict: entities.QualificationUnknown,
+			ReasonCode: entities.QualificationConflictingEvidence,
+			Note:       check.Note + subjectSecondDisputeNote, Evidence: check.Evidence,
+		}
+		outcome = "dispute"
+	}
+	m.log.InfoContext(ctx, "qualification subject second stage", append(attrs,
+		slog.String("verdict", string(second.Verdict)), slog.Bool("mixed", second.Mixed),
+		slog.Bool("accepted", accepted), slog.String("quote_rejected", rejected),
+		slog.Bool("veto", qualification.SubjectFirstVeto(second, request.Evidence)),
+		slog.String("outcome", outcome))...)
+	return accepted
 }
 
 // recheckSubject sends the subject back to the common model with documents. The lot is checked
