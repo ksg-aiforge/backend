@@ -17,6 +17,7 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -357,6 +358,130 @@ func TestTenderListSQLSwitchesMatchingScopeWithAnUnrelatedTenderLocked(t *testin
 	require.Equal(t, untouchedFingerprint, rows[0].Fingerprint)
 	require.Equal(t, 2, rows[1].PaymentRisk, "the next scope's completed match becomes current")
 	require.Equal(t, 3, rows[2].PaymentRisk, "the old scope's prepayment no longer affects the list")
+}
+
+func TestTenderListSQLReadsSourcesDuringPageSave(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	ctx := t.Context()
+	store := storecockroach.New(slog.Default(), db)
+	completed := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO procurement_source_state (source, first_completed, completed_through, last_poll_error)
+		VALUES ('clickmarket', true, $1, 'http_503');
+	`, completed)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO procurement (source, external_id, number, summary, status)
+		VALUES ('clickmarket', 'held', 'old', '{}'::JSONB, 'closed')
+	`)
+	require.NoError(t, err)
+	poll, err := store.BeginProcurementPoll(ctx, "clickmarket", entities.ProcurementPollIncremental)
+	require.NoError(t, err)
+
+	var schema string
+	require.NoError(t, db.GetContext(ctx, &schema, "SELECT current_schema()"))
+	applicationName := schema + "_page_writer"
+	writerDB := tenderListSQLSession(t, schema, url.Values{"application_name": {applicationName}})
+	var setting string
+	require.NoError(t, writerDB.GetContext(ctx, &setting, "SELECT current_setting('application_name')"))
+	require.Equal(t, applicationName, setting)
+	writer := storecockroach.New(slog.Default(), writerDB)
+	reader := tenderListSQLSession(t, schema, url.Values{
+		"default_transaction_read_only": {"on"},
+		"default_transaction_priority":  {"low"},
+		"lock_timeout":                  {"300ms"},
+	})
+	var timeoutMS int
+	require.NoError(t, reader.GetContext(ctx, &timeoutMS, "SELECT current_setting('lock_timeout')::INT"))
+	require.Equal(t, 300, timeoutMS)
+
+	holder, err := db.BeginTxx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback() })
+	_, err = holder.ExecContext(ctx, "SET TRANSACTION PRIORITY HIGH")
+	require.NoError(t, err)
+	_, err = holder.ExecContext(ctx, `
+		UPDATE procurement SET last_seen=last_seen+INTERVAL '1 second'
+		WHERE (source,external_id)=('clickmarket','held')
+	`)
+	require.NoError(t, err)
+
+	writerCtx, cancelWriter := context.WithTimeout(ctx, 12*time.Second)
+	t.Cleanup(cancelWriter)
+	done := make(chan error, 1)
+	go func() {
+		done <- writer.SaveProcurementListPage(writerCtx, poll, entities.ProcurementListObservation{
+			NextCursor: "next-page",
+			Records: []entities.ProcurementSummary{{
+				Key:    entities.ProcurementKey{Source: "clickmarket", ExternalID: "held"},
+				Number: "changed",
+				Status: entities.ProcurementStatusClosed,
+			}},
+		})
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancelWriter()
+		_ = holder.Rollback()
+		<-done
+	})
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var running bool
+		require.NoError(c, db.GetContext(ctx, &running, `
+			SELECT EXISTS (SELECT 1 FROM [SHOW CLUSTER QUERIES]
+			WHERE application_name=$1 AND phase='executing' AND query LIKE 'INSERT INTO procurement(%')
+		`, applicationName))
+		require.True(c, running, "page writer must reach the held procurement row")
+	}, 4*time.Second, 20*time.Millisecond)
+
+	readCtx, cancelRead := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelRead()
+	manager := NewTenderReadManager(storecockroach.New(slog.Default(), reader), tenderListSQLSettings())
+	deadlineFrom := "2099-01-01"
+	list, err := manager.List(readCtx, tenderListSQLFixedNow(), TenderReadQuery{
+		DeadlineFrom: &deadlineFrom,
+		Page:         1,
+		PageSize:     50,
+	})
+	require.NoError(t, err, "source state should be readable while the page waits on a procurement row")
+	require.Empty(t, list.Items)
+	require.Equal(t, completed, list.UpdatedAt)
+	storedError := "http_503"
+	require.Equal(t, []TenderSourceStatus{{Source: "click", Error: &storedError}}, list.Sources)
+	select {
+	case writerErr := <-done:
+		t.Fatalf("page writer finished before the held row was released: %v", writerErr)
+	default:
+	}
+	require.NoError(t, holder.Rollback())
+	require.NoError(t, <-done)
+	var cursor, number string
+	require.NoError(t, db.GetContext(ctx, &cursor, `
+		SELECT next_cursor FROM procurement_source_state WHERE source='clickmarket'
+	`))
+	require.NoError(t, db.GetContext(ctx, &number, `
+		SELECT number FROM procurement WHERE (source,external_id)=('clickmarket','held')
+	`))
+	require.Equal(t, "next-page", cursor)
+	require.Equal(t, "changed", number)
+}
+
+func tenderListSQLSession(t *testing.T, schema string, settings url.Values) *sqlx.DB {
+	t.Helper()
+	dsn, err := url.Parse(os.Getenv("TEST_CRDB_DSN"))
+	require.NoError(t, err)
+	require.True(t, tenderListSQLDSNAllowed(dsn))
+	query := dsn.Query()
+	query.Set("options", "-csearch_path="+schema)
+	for key, values := range settings {
+		query[key] = values
+	}
+	dsn.RawQuery = query.Encode()
+	db, err := sqlx.ConnectContext(t.Context(), "pgx", dsn.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
 }
 
 func TestTenderListSQLIgnoresOldScopeCompletionDuringIndexBuild(t *testing.T) {
