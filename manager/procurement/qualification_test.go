@@ -607,3 +607,62 @@ func TestSubjectFirstLogsOutcome(t *testing.T) {
 	require.Contains(t, found, "elapsed")
 	require.NotContains(t, out.String(), "Альфа-Учёт", "no lot text in logs")
 }
+
+func lotSubjectInput(id string) entities.QualificationInput {
+	input := subjectFirstInput("tektorg", id)
+	input.Card.Title = "Обслуживание территории комплекса"
+	input.Card.Lots[0].Subject = "Поставка программного обеспечения"
+	input.Card.Lots[0].Items = nil
+	return input
+}
+
+func lotSubjectText(set qualification.EvidenceSet) (qualification.EvidenceFragment, bool) {
+	for _, fragment := range set.Fragments {
+		if fragment.Text == "Поставка программного обеспечения" {
+			return fragment, true
+		}
+	}
+	return qualification.EvidenceFragment{}, false
+}
+
+func TestSubjectFirstSeesTheNameOfTheSingleLot(t *testing.T) {
+	var seen qualification.EvidenceSet
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		seen = req.Evidence
+		return nil, nil
+	})
+	m.qualifyUnit(t.Context(), lotSubjectInput("10"), nil)
+	fragment, found := lotSubjectText(seen)
+	require.True(t, found, "the lot name must reach the subject call")
+	require.Equal(t, "1", fragment.LotID)
+}
+
+func TestSubjectFirstLotNameVetoesNoAndOffKeepsInput(t *testing.T) {
+	input := lotSubjectInput("11")
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		findings := subjectFinding(req, entities.QualificationNo, "Обслуживание территории комплекса")
+		findings[0].Evidence[0].ID = "e1"
+		return findings, nil
+	})
+	got, _ := m.qualifyUnit(t.Context(), input, nil)
+	require.NotEqual(t, entities.QualificationExcluded, got.State, "software in the lot name vetoes no")
+	require.NotEqual(t, entities.QualificationNo, got.Conditions[0].Verdict)
+
+	// Canary off: the common model gets exactly the evidence built before this change.
+	var common qualification.EvidenceSet
+	off := NewQualificationManager(nil, nil, qualificationModelFunc(func(
+		_ context.Context, req qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		if req.Criteria[0] == entities.QualificationSoftware {
+			common = req.Evidence
+		}
+		return nil, qualification.ModelUsage{}, nil
+	}), "test", slog.New(slog.DiscardHandler))
+	off.qualifyUnit(t.Context(), input, nil)
+	require.Equal(t, qualification.BuildEvidence(input, nil), common)
+	_, found := lotSubjectText(common)
+	require.False(t, found)
+}

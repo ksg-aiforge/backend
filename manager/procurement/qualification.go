@@ -135,15 +135,16 @@ func (m *QualificationManager) qualifyUnit(
 		describeUnknown(&facts, entities.QualificationIncompleteSource,
 			" Часть источников недоступна или прочитана не полностью.")
 	}
-	modelOK := m.assessEvidence(ctx, &facts, evidence, unit.Key)
+	modelOK := m.assessEvidence(ctx, &facts, evidence, unit)
 	return qualification.Decide(facts), !ok || !modelOK
 }
 
 func (m *QualificationManager) assessEvidence(
 	ctx context.Context, facts *entities.QualificationFacts, evidence qualification.EvidenceSet,
-	key entities.ProcurementKey,
+	unit entities.QualificationInput,
 ) bool {
 
+	key := unit.Key
 	*facts = qualification.ApplyFindings(*facts, evidence, nil)
 	if m.model == nil || len(evidence.Fragments) == 0 {
 		return true
@@ -170,11 +171,14 @@ func (m *QualificationManager) assessEvidence(
 		request := qualification.ModelRequest{Evidence: evidence, Criteria: []string{check.Code}, LotID: facts.LotID}
 		// A lot with no title, positions or description has nothing for the subject classifier:
 		// it takes the previous path (common model with documents).
-		if canary && check.Code == entities.QualificationSoftware &&
-			qualification.HasSubjectText(evidence, facts.LotID) {
-
-			ok = m.assessSubject(ctx, facts, i, key, request) && ok
-			continue
+		if canary && check.Code == entities.QualificationSoftware {
+			subjectEvidence := qualification.SubjectEvidence(evidence, unit.Card, unit.CardVersion)
+			if qualification.HasSubjectText(subjectEvidence, facts.LotID) {
+				subjectRequest := request
+				subjectRequest.Evidence = subjectEvidence
+				ok = m.assessSubject(ctx, facts, i, key, subjectRequest) && ok
+				continue
+			}
 		}
 		ok = m.assessCommon(ctx, facts, i, request) && ok
 	}

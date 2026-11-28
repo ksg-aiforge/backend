@@ -44,3 +44,35 @@ func TestSubjectFirstNoKeepsNonQuantityBrackets(t *testing.T) {
 		require.Equal(t, entities.QualificationNo, check.Verdict, tail)
 	}
 }
+
+func TestSubjectEvidenceAddsOnlyTheNameOfASingleLot(t *testing.T) {
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{Title: "Оказание услуг"},
+		Lots:               []entities.ProcurementLot{{ID: "1", Subject: "Поставка программного обеспечения"}},
+	}
+	set := EvidenceSet{Fragments: []EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: "Оказание услуг"}}}
+	extended := SubjectEvidence(set, card, "v1")
+	require.Len(t, extended.Fragments, 2)
+	require.Len(t, set.Fragments, 1, "the original set is not modified")
+	require.Equal(t, EvidenceFragment{ID: "e2", Source: lotSubjectSource, Version: "v1", LotID: "1",
+		Text: "Поставка программного обеспечения"}, extended.Fragments[1])
+	text, _ := subjectText(extended, "1")
+	require.Contains(t, text, "название лота: Поставка программного обеспечения")
+
+	for name, mutate := range map[string]func(*entities.ProcurementCard){
+		"same as title":  func(c *entities.ProcurementCard) { c.Lots[0].Subject = "оказание  услуг" },
+		"location title": func(c *entities.ProcurementCard) { c.Lots[0].Subject = "Юг. Сочи" },
+		"empty":          func(c *entities.ProcurementCard) { c.Lots[0].Subject = " " },
+		"no lot id":      func(c *entities.ProcurementCard) { c.Lots[0].ID = "" },
+		"several lots": func(c *entities.ProcurementCard) {
+			c.Lots = append(c.Lots, entities.ProcurementLot{ID: "2", Subject: "Другой лот"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := card
+			changed.Lots = append([]entities.ProcurementLot(nil), card.Lots...)
+			mutate(&changed)
+			require.Len(t, SubjectEvidence(set, changed, "v1").Fragments, 1)
+		})
+	}
+}

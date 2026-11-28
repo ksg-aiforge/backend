@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -32,6 +33,7 @@ const (
 	subjectQuoteFloor       = 8
 	subjectYesMinRunes      = 4
 	lotItemsSource          = "card.lots.items"
+	lotSubjectSource        = "card.lot.subject"
 	subjectLabelDescription = "описание"
 	subjectLabelSubject     = "предмет закупки"
 	subjectStageUnknown     = "unknown"
@@ -228,6 +230,29 @@ func subjectFinding(content, lotID string, fragments []EvidenceFragment) (ModelF
 
 // ErrNoSubjectText means the lot has no title, positions or description to classify.
 var ErrNoSubjectText = errors.New("lot has no subject text")
+
+// SubjectEvidence adds the name of the single lot of the card (Lot.Subject) to the evidence of
+// the short call, tied to that lot. The common model keeps the evidence it had before: only the
+// subject path uses this set, for the prompt, the quote check and the veto. Roseltorg-style
+// location titles ("Юг. Сочи") and a name equal to the card title are not added.
+func SubjectEvidence(set EvidenceSet, card entities.ProcurementCard, version string) EvidenceSet {
+	if len(card.Lots) != 1 || card.Lots[0].ID == "" {
+		return set
+	}
+	lot := card.Lots[0]
+	subject := strings.TrimSpace(strings.ToValidUTF8(lot.Subject, " "))
+	if subject == "" || subjectLoose(subject) == subjectLoose(card.Title) || placeholderSubject(subject) ||
+		roseltorgLocationTitle(subject, lot.Items) {
+
+		return set
+	}
+	extended := set
+	extended.Fragments = append(slices.Clone(set.Fragments), EvidenceFragment{
+		ID: fmt.Sprintf("e%d", len(set.Fragments)+1), Source: lotSubjectSource, Version: version,
+		LotID: lot.ID, Text: subject,
+	})
+	return extended
+}
 
 // HasSubjectText reports whether the subject classifier has anything to read for the lot.
 func HasSubjectText(set EvidenceSet, lotID string) bool {
@@ -434,7 +459,7 @@ func isSubjectNameLine(lotID string, fragment EvidenceFragment, line string) boo
 		return false
 	case fragment.Source == cardTitleSource:
 		return true
-	case fragment.procedureSubject:
+	case fragment.procedureSubject, fragment.Source == lotSubjectSource:
 		return fragment.LotID != "" && fragment.LotID == lotID
 	case fragment.Source == lotItemsSource:
 		head, _, _ := strings.Cut(fragment.Text, "\n")
@@ -494,6 +519,8 @@ func subjectSourceLabel(source string) string {
 		return "предмет процедуры"
 	case lotItemsSource:
 		return "позиция"
+	case lotSubjectSource:
+		return "название лота"
 	}
 	if name, ok := strings.CutPrefix(source, "card."); ok {
 		switch normalized(name) {
