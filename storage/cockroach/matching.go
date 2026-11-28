@@ -36,6 +36,33 @@ func (s *Storage) MatchingCandidates(
 	}
 	return out, err
 }
+func (s *Storage) ReadyMatchingCandidates(
+	ctx context.Context,
+	qualificationVersion string,
+	after entities.ProcurementKey,
+	limit int,
+) ([]entities.ProcurementKey, error) {
+
+	var rows []qualificationKey
+	err := s.connection(ctx).SelectContext(ctx, &rows, `
+		SELECT q.source,q.external_id FROM procurement_qualification q
+		JOIN procurement p USING (source,external_id)
+		WHERE q.pipeline_version=$1 AND q.retry_at IS NULL
+		  AND q.admission @> '[{"state":"admitted"}]'::JSONB
+		  AND p.card_hash IS NOT NULL AND p.analysis_pending IS FALSE AND p.status<>'awaiting_open'
+		  AND (q.source,q.external_id)>($2,$3)
+		ORDER BY q.source,q.external_id LIMIT $4
+	`, qualificationVersion, after.Source, after.ExternalID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("listing admitted matching candidates: %w", err)
+	}
+	keys := make([]entities.ProcurementKey, len(rows))
+	for i, row := range rows {
+		keys[i] = row.domain()
+	}
+	return keys, nil
+}
+
 func (s *Storage) ScheduleMatch(ctx context.Context, k entities.MatchKey) error {
 	return s.RunInTx(ctx, func(ctx context.Context) error {
 		db := s.connection(ctx)
