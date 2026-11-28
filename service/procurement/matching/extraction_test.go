@@ -424,11 +424,10 @@ func TestExplicitArticleMustSurviveExtraction(t *testing.T) {
 	require.Equal(t, "KS-500", set.Lines[0].Value(skuField))
 
 	stuck := &scriptedModel{answers: []string{answer(product)}}
-	set, err = ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, stuck)
-	require.NoError(t, err, "one stubborn row must not fail the whole purchase")
+	_, err = ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, stuck)
+	var se *StageError
+	require.ErrorAs(t, err, &se, "an answer that keeps losing the article is a technical failure, never an offer")
 	require.Equal(t, 3, stuck.calls)
-	require.NotEmpty(t, set.Lines[0].Questions, "the row stops with a visible reason instead")
-	require.Empty(t, set.Lines[0].Value(skuField))
 }
 
 func TestQuantityOrKindHiddenInCustomerTermStopsTheLine(t *testing.T) {
@@ -546,5 +545,40 @@ func TestSplitRowsInDifferentUnitsAreNotSummed(t *testing.T) {
 	require.Len(t, set.Lines, 2)
 	for _, l := range set.Lines {
 		require.NotEmpty(t, l.Questions, "20 шт and 30 лицензий cannot be added up")
+	}
+}
+
+func TestSplitRowsWhereOnlyOneHasAUnitAreNotSummed(t *testing.T) {
+	const text = "Лицензия Kaspersky KL4050RAQFR партии 20 шт, 30 узлов"
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(
+		text,
+	) + `,"quantity":"50","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	row := func(ref string) string {
+		return `{"anchor":"c1-1","number":"","raw":"` + text + `","row_ref":"` + ref + `","source_ids":["c1-1"]}`
+	}
+	fact := func(ref, field, value, quote string) string {
+		return `{"target":"` + ref + `","field":"` + field + `","value":"` + value + `","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"` + quote + `"}]}`
+	}
+	answer := `{"rows":[` + row("c1-1#1") + `,` + row("c1-1#2") + `],"facts":[` +
+		fact(
+			"c1-1#1",
+			"sku",
+			"KL4050RAQFR",
+			"KL4050RAQFR",
+		) + `,` + fact("c1-1#2", "sku", "KL4050RAQFR", "KL4050RAQFR") + `,` +
+		fact("c1-1#1", "order_qty", "20", "20 шт") + `,` + fact("c1-1#2", "order_qty", "30", "30 узлов") + `,` +
+		fact("c1-1#2", "order_unit", "узлов", "30 узлов") + `],"unresolved":[],"non_product_sources":[]}`
+	set, err := ExtractLines(
+		context.Background(),
+		entities.MatchClaim{},
+		in,
+		nil,
+		&scriptedModel{answers: []string{answer}},
+	)
+	require.NoError(t, err)
+	for _, l := range set.Lines {
+		require.NotEmpty(t, l.Questions, "a row with no unit and a row in nodes cannot be added up")
 	}
 }

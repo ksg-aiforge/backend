@@ -547,19 +547,26 @@ func TestNodesOrderedInsideARequestedRangeAreStillPricedInPacks(t *testing.T) {
 	require.Equal(t, "500.00", q.Total)
 }
 
-func TestNonLicensingRangeIsNotATier(t *testing.T) {
+func TestTierInLicencesOrAddressesStillEnforcesItsUpperBound(t *testing.T) {
 	price := "100"
 	vat := false
-	p := entities.CatalogProduct{
-		ProductID: 1, SKU: "CPU", Name: "Suite", Price: &price, HasVAT: &vat, MinQuantity: 1,
-		Params: []entities.CatalogParam{{Name: "Число ядер", Value: "1-16"}},
+	for _, label := range []string{"Количество лицензий", "Количество IP-адресов"} {
+		p := entities.CatalogProduct{
+			ProductID: 1, SKU: "T", Name: "Tier", Price: &price, HasVAT: &vat, MinQuantity: 1,
+			Params: []entities.CatalogParam{{Name: label, Value: "от 1 до 50"}},
+		}
+		_, ok := quoteOption(
+			Line{Facts: []Fact{{Field: orderQuantityField, Value: "100"}, {Field: "order_unit", Value: "шт"}}},
+			[]entities.CatalogProduct{p},
+		)
+		require.False(t, ok, label+": 100 units do not fit a 1-50 tier")
+		q, ok := quoteOption(
+			Line{Facts: []Fact{{Field: orderQuantityField, Value: "40"}, {Field: "order_unit", Value: "шт"}}},
+			[]entities.CatalogProduct{p},
+		)
+		require.True(t, ok, label)
+		require.Equal(t, "4000.00", q.Total)
 	}
-	q, ok := quoteOption(
-		Line{Facts: []Fact{{Field: orderQuantityField, Value: "20"}, {Field: "order_unit", Value: "шт"}}},
-		[]entities.CatalogProduct{p},
-	)
-	require.True(t, ok, "a range of cores says nothing about how many licences may be ordered")
-	require.Equal(t, "2000.00", q.Total)
 }
 
 func TestRefusalQuoteMustBeMoreThanAFragment(t *testing.T) {

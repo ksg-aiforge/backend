@@ -142,7 +142,7 @@ func matchingVersions(c *Config, modelsVersion string) (procurement.MatchingVers
 	return procurement.MatchingVersions{
 		Index:         c.Search.Index,
 		Qualification: v,
-		Pipeline:      matching.Digest(modelsVersion, c.Search.SearchVersion(), "pricing-and-eligibility-v4"),
+		Pipeline:      matching.Digest(modelsVersion, c.Search.SearchVersion(), "pricing-and-eligibility-v5"),
 	}, err
 }
 func matchingReader(c *Config, db *crdb.Storage) (*procurement.MatchingManager, error) {

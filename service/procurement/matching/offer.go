@@ -158,8 +158,9 @@ func cardTier(p entities.CatalogProduct) (int64, int64) {
 		if strings.Contains(label, "кол") || strings.Contains(label, "к-во") || strings.Contains(label, "capacity") ||
 			strings.Contains(label, "число") {
 
-			// Only a licensing capacity (nodes, devices, users, servers) is a tier.
-			if lo, hi, ok := intRange(kv.Value); ok && metric(label+" "+kv.Value) != "" {
+			// Any counted range is treated as a tier: an extra refusal (cores) is safe, a missed
+			// upper bound (licences, addresses) would be a false offer.
+			if lo, hi, ok := intRange(kv.Value); ok {
 				return lo, hi
 			}
 		}

@@ -298,13 +298,13 @@ func extractBatch(
 	}
 	var out Extraction
 	var err error
-	for attempt := range extractAttempts {
+	for range extractAttempts {
 		err = model.Run(ctx, claim, ExtractStage, extractInput{claim.Lot, batch[0].ID, batch}, func(b []byte) error {
 			out = Extraction{}
 			if e := json.Unmarshal(b, &out); e != nil {
 				return e
 			}
-			return acceptExtraction(batch, &out, attempt < extractAttempts-1)
+			return acceptExtraction(batch, &out)
 		})
 		var stage *StageError
 		if !errors.As(err, &stage) || !retryableAnswer(stage.Code) {
@@ -643,7 +643,7 @@ const extractAttempts = 3
 // discards the whole answer: the fact is removed and the loss stays visible on its
 // row (Questions) or as an unresolved source. A product row that kept no
 // product, SKU or other requirement fact is an unusable answer and is retried.
-func acceptExtraction(src []Source, out *Extraction, strict bool) error {
+func acceptExtraction(src []Source, out *Extraction) error {
 	index := map[string]Source{}
 	for _, s := range src {
 		index[s.ID] = s
@@ -661,7 +661,7 @@ func acceptExtraction(src []Source, out *Extraction, strict bool) error {
 		return errors.New("required source not covered")
 	}
 	pruneFacts(src[0].ID, out, rows, index)
-	for i, l := range out.Rows {
+	for _, l := range out.Rows {
 		has := slices.ContainsFunc(out.Facts, func(f Fact) bool {
 			return f.Target == l.Ref && (f.Field == productField || f.Field == skuField || f.Field == otherField)
 		})
@@ -672,11 +672,9 @@ func acceptExtraction(src []Source, out *Extraction, strict bool) error {
 			return f.Target == l.Ref && f.Field == skuField
 		}) {
 
-			if strict {
-				return errors.New("explicit article not kept")
-			}
-			// Last try: stop only this row, with a visible reason, not the whole purchase.
-			out.Rows[i].Questions = append(out.Rows[i].Questions, "Явный артикул строки не сохранён при извлечении")
+			// Rejected answers are not cached by the call journal, so the gate stays strict:
+			// a softer last attempt would be re-checked strictly when its cached answer returns.
+			return errors.New("explicit article not kept")
 		}
 	}
 	return validateExtraction(src, *out)
@@ -902,9 +900,8 @@ func confirmSplitQuantity(set *RequirementSet, rows []int, item entities.Procure
 	sum := true
 	units := map[string]bool{}
 	for _, k := range rows {
-		if u := strings.ToLower(strings.TrimSpace(set.Lines[k].Value("order_unit"))); u != "" {
-			units[u] = true
-		}
+		u := strings.TrimRight(strings.ToLower(strings.TrimSpace(set.Lines[k].Value("order_unit"))), ".")
+		units[u] = true // a missing unit counts as a unit of its own
 	}
 	if len(units) > 1 {
 		sum = false // quantities in different units cannot be added up
