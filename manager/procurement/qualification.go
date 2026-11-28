@@ -40,6 +40,16 @@ type SubjectVerifier interface {
 	Info() qualification.SubjectInfo
 }
 
+// markerAttrs adds the kind and the place of the sign that stopped a "no" (marker_kind,
+// marker_context) to a log record; it adds nothing for another reason and never carries lot text.
+func markerAttrs(rejected string, finding qualification.ModelFinding, set qualification.EvidenceSet) []any {
+	if rejected != "marker" {
+		return nil
+	}
+	kind, place := qualification.SubjectNoMarkerDetail(finding, set)
+	return []any{slog.String("marker_kind", kind), slog.String("marker_context", place)}
+}
+
 const subjectSecondDisputeNote = "Спор ступеней: первая ступень определила предмет как ПО, вторая нет."
 
 // Lease budget of the cascade. The lease is 10 minutes (work stops 20 s before it), a call takes
@@ -369,10 +379,9 @@ func (m *QualificationManager) assessSubject(
 	// documents) goes back to the common path with documents, as the rollout decision says.
 	fallback := after.Verdict == entities.QualificationUnknown && !after.Conflict
 	if fallback {
-		attrs = append(
-			attrs,
-			slog.String("quote_rejected", qualification.SubjectNoQuoteRejection(finding, request.Evidence)),
-		)
+		rejected := qualification.SubjectNoQuoteRejection(finding, request.Evidence)
+		attrs = append(attrs, slog.String("quote_rejected", rejected))
+		attrs = append(attrs, markerAttrs(rejected, finding, request.Evidence)...)
 	}
 	m.log.InfoContext(ctx, "qualification subject usage", append(attrs,
 		slog.String("verdict", string(finding.Verdict)), slog.Bool("mixed", finding.Mixed),
@@ -453,6 +462,7 @@ func (m *QualificationManager) verifySubject(
 		}
 		outcome = "dispute"
 	}
+	attrs = append(attrs, markerAttrs(rejected, second, request.Evidence)...)
 	m.log.InfoContext(ctx, "qualification subject second stage", append(attrs,
 		slog.String("verdict", string(second.Verdict)), slog.Bool("mixed", second.Mixed),
 		slog.Bool("accepted", accepted), slog.String("quote_rejected", rejected),
