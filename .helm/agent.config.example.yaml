@@ -66,6 +66,15 @@ procurement:
   qualificationWorkers: 0
   qualification:
     converterUrl: http://service.converter.svc.cluster.local:8080
+    # Cascade (rules-v9): on by default; `enabled: false` returns to the common path alone.
+    # The first stage uses the model of llmStages.procurementQualification (an openai/gpt-oss-* model).
+    # `percent` was removed: a config that still has it does not start.
+    # Every field here is part of the pipeline version: changing one recomputes all results.
+    subjectFirst:
+      enabled: true
+      secondStage:
+        enabled: true
+        model: openai/gpt-oss-20b
   discoveryInterval: 15m
   refreshInterval: 1h
   reconcileInterval: 24h
