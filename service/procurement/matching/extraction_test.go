@@ -711,10 +711,9 @@ func TestSpelledOutUnitsKeepTheirClass(t *testing.T) {
 func TestSeveralArticlesInTheTextOfAPositionStopOnlyThatRow(t *testing.T) {
 	const name = "Kaspersky Endpoint Security Стандартный"
 	for _, description := range []string{
-		"артикул KL4863RAWFR, совместим с KS-301",
-		"совместим с KS-100, KS-301; артикул KL4863RAWFR",
-		"Поддержка AES-256, артикул KL4863RAWFR",
-		"аналог KS-301, артикул KL4863RAWFR",
+		"артикул KL4863RAWFR; артикул KS-301",
+		"KL4863RAWFR и KS-301",
+		"KL4863RAWFR / KS-301",
 	} {
 		raw := name + " " + description
 		var in entities.QualificationInput
@@ -741,7 +740,7 @@ func TestSeveralArticlesInTheTextOfAPositionStopOnlyThatRow(t *testing.T) {
 }
 
 func TestOneArticleInTheDescriptionIsAccepted(t *testing.T) {
-	const name, description = "Kaspersky Endpoint Security Стандартный", "артикул KL4863RAWFR"
+	const name, description = "Kaspersky Endpoint Security Стандартный", "артикул KL4863RAWFR, совместим с KS-301"
 	raw := name + " " + description
 	var in entities.QualificationInput
 	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(

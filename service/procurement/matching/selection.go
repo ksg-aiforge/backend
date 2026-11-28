@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"git.limits.run/ksg/ai_forge/backend/service/catalog"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
@@ -243,7 +242,7 @@ func noOffer(l Line, decisions []Assessment) (string, string) {
 	}
 	for _, a := range decisions {
 		for _, check := range a.Checks {
-			if check.Verdict == "no" {
+			if check.Verdict == noVerdict {
 				return "no_match", "Найденный товар не соответствует требованию: " + names[check.ID]
 			}
 		}
@@ -360,6 +359,10 @@ func (s Selector) assess(
 	)
 	var approved []Option
 	var decisions []Assessment
+	facts := make(map[string]Fact, len(reqs))
+	for _, requirement := range reqs {
+		facts[requirement.ID] = requirement.Fact
+	}
 	for start := 0; start < len(options); {
 		end := windowEnd(options, start)
 		group := options[start:end]
@@ -369,7 +372,7 @@ func (s Selector) assess(
 			ctx,
 			c,
 			SelectStage,
-			selectInput{l.Ref, l.Raw, selectRequirements(reqs), group},
+			selectInput{l.Ref, l.requestText(), selectRequirements(reqs), group},
 			func(b []byte) error {
 				var v struct {
 					Options []Assessment `json:"options"`
@@ -377,8 +380,8 @@ func (s Selector) assess(
 				if err := json.Unmarshal(b, &v); err != nil {
 					return err
 				}
-				v.Options = downgradeUnsupported(group, v.Options, l.Raw)
-				if err := validateAssessments(group, v.Options, l.Raw); err != nil {
+				v.Options = downgradeUnsupported(group, v.Options, l, facts)
+				if err := validateAssessments(group, v.Options, l.requestText()); err != nil {
 					return err
 				}
 				checks = v.Options
@@ -418,7 +421,7 @@ func windowEnd(options []Option, start int) int {
 func summarize(l Line, o Option, a Assessment) (Assessment, bool) {
 	good := consistent(l, o)
 	for _, ch := range a.Checks {
-		if ch.Verdict != "yes" {
+		if ch.Verdict != yesVerdict {
 			good = false
 		}
 		for _, e := range ch.Evidence {
@@ -472,7 +475,7 @@ func validateChecks(o Option, checks []Check, raw string) error {
 				return errors.New("unverified catalog citation")
 			}
 		}
-		if ch.Verdict == "no" && !catalogConfirms(ch, fields) {
+		if ch.Verdict == noVerdict && len(catalogQuotes(ch.Evidence, fields)) == 0 {
 			return errors.New("refusal without catalog evidence")
 		}
 	}
@@ -501,7 +504,7 @@ func consistent(l Line, o Option) bool {
 	return true
 }
 func compatibleTerms(l Line, p entities.CatalogProduct) bool {
-	want := strings.ToLower(l.Value("license_type"))
+	want := strings.ToLower(l.Value(licenseTypeField))
 	for _, field := range catalogCard(p).Fields {
 		value := strings.ToLower(strings.ReplaceAll(field.Text, "ё", "е"))
 		if strings.Contains(want, "продлен") &&
@@ -526,7 +529,7 @@ func validTerm(l Line, value string) bool {
 	actual := months(value)
 	for _, f := range l.Facts {
 		n := months(f.Value)
-		if f.Field == "term" && n > 0 && actual > 0 && !within(actual, n, f.Qualifier) {
+		if f.Field == termField && n > 0 && actual > 0 && !within(actual, n, f.Qualifier) {
 			return false
 		}
 	}
@@ -547,61 +550,90 @@ func within(v, n int64, mode string) bool {
 // option's own catalog fields into "unknown" instead of rejecting the whole answer.
 // Approval still needs every check to be "yes" with verified catalog quotes, so this
 // can only turn a technical failure into "not enough data", never into an offer.
-func downgradeUnsupported(opts []Option, as []Assessment, raw string) []Assessment {
+func downgradeUnsupported(opts []Option, as []Assessment, line Line, facts map[string]Fact) []Assessment {
 	for i, a := range as {
 		ix := slices.IndexFunc(opts, func(o Option) bool { return o.ID == a.ID })
-		if ix < 0 {
-			continue
-		}
-		fields := map[string]string{}
-		for _, card := range opts[ix].Cards {
-			for _, f := range card.Fields {
-				fields[f.ID] = f.Text
-			}
-		}
-		for j, ch := range a.Checks {
-			as[i].Checks[j] = vouchedCheck(ch, fields, raw)
+		if ix >= 0 {
+			verifyOptionEvidence(opts[ix], as[i].Checks, line, facts)
 		}
 	}
 	return as
 }
 
-// vouchedCheck keeps a check as the model gave it only when its evidence holds; a
-// refusal needs a quote of the card, and quotes of the request are kept under their own
-// source. Anything else becomes "unknown" without evidence.
-func vouchedCheck(ch Check, fields map[string]string, raw string) Check {
-	bad := ch.Verdict != unknownVerdict && len(ch.Evidence) == 0
-	if ch.Verdict == "no" {
+func verifyOptionEvidence(option Option, checks []Check, line Line, facts map[string]Fact) {
+	fields := map[string]string{}
+	for _, card := range option.Cards {
+		for _, field := range card.Fields {
+			fields[field.ID] = field.Text
+		}
+	}
+	var confirmed []Evidence
+	for i, ch := range checks {
+		if ch.ID == rawConsistency {
+			continue
+		}
+		checks[i] = vouchedCheck(ch, facts[ch.ID], line, option, fields, nil)
+		if checks[i].Verdict == yesVerdict {
+			confirmed = append(confirmed, checks[i].Evidence...)
+		}
+	}
+	for i, ch := range checks {
+		if ch.ID == rawConsistency {
+			checks[i] = vouchedCheck(ch, facts[ch.ID], line, option, fields, confirmed)
+		}
+	}
+}
+
+func vouchedCheck(
+	ch Check, fact Fact, line Line, option Option, fields map[string]string, confirmed []Evidence,
+) Check {
+
+	raw := line.requestText()
+	if ch.Verdict == noVerdict {
 		ch.Evidence = ownSourceForRequestQuotes(ch.Evidence, fields, raw)
 	}
-	for _, e := range ch.Evidence {
-		bad = bad || !citationHolds(ch, fields, raw, e)
-	}
-	bad = bad || (ch.Verdict == "no" && !catalogConfirms(ch, fields))
-	if bad {
+	if slices.ContainsFunc(ch.Evidence, func(e Evidence) bool { return !citationHolds(ch, fields, raw, e) }) ||
+		!checkEvidenceSupports(ch, fact, line, option, fields, confirmed) {
+
 		ch.Verdict, ch.Evidence = unknownVerdict, nil
 	}
 	return ch
 }
 
+func checkEvidenceSupports(
+	ch Check, fact Fact, line Line, option Option, fields map[string]string, confirmed []Evidence,
+) bool {
+
+	if ch.Verdict == unknownVerdict {
+		return true
+	}
+	quotes := catalogQuotes(ch.Evidence, fields)
+	if len(quotes) == 0 {
+		return false
+	}
+	if ch.Verdict == yesVerdict {
+		quotes = append(quotes, confirmed...)
+	}
+	return typedEvidenceSupports(ch, fact, line, option, quotes, fields)
+}
+
 // citationHolds accepts a literal quote of the option's catalog field. A refusal ("no")
 // may also quote the request line itself: it can only block an offer, never create one.
 func citationHolds(ch Check, fields map[string]string, raw string, e Evidence) bool {
-	return literal(fields[e.ID], e.Quote) || (ch.Verdict == "no" && e.ID == requestSource && literal(raw, e.Quote))
+	return literal(fields[e.ID], e.Quote) || (ch.Verdict == noVerdict && e.ID == requestSource && literal(raw, e.Quote))
 }
 
 // requestSource is the source id under which a quote of the request line is kept.
 const requestSource = "request"
 
-// minRefusalQuote is the shortest card quote that can confirm a refusal.
-const minRefusalQuote = 4
-
-// catalogConfirms reports that at least one quote is a literal part of the cited card field:
-// a refusal needs the product itself to contradict the request, not the request alone.
-func catalogConfirms(ch Check, fields map[string]string) bool {
-	return slices.ContainsFunc(ch.Evidence, func(e Evidence) bool {
-		return utf8.RuneCountInString(strings.TrimSpace(e.Quote)) >= minRefusalQuote && literal(fields[e.ID], e.Quote)
-	})
+func catalogQuotes(evidence []Evidence, fields map[string]string) []Evidence {
+	var quotes []Evidence
+	for _, e := range evidence {
+		if literal(fields[e.ID], e.Quote) {
+			quotes = append(quotes, e)
+		}
+	}
+	return quotes
 }
 
 // ownSourceForRequestQuotes re-labels quotes that are not in the cited card field but are

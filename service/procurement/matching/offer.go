@@ -125,11 +125,11 @@ func metric(s string) string {
 		strings.Contains(s, "device"),
 		strings.Contains(s, "узл"),
 		strings.Contains(s, "node"):
-		return "device"
+		return deviceMetric
 	case strings.Contains(s, "пользоват"), strings.Contains(s, "user"):
-		return "user"
+		return userMetric
 	case strings.Contains(s, "сервер"), strings.Contains(s, "server"):
-		return "server"
+		return serverMetric
 	}
 	return ""
 }
@@ -253,7 +253,7 @@ func demandFor(l Line) (licenseDemand, bool) {
 
 func countUnits() []string {
 	return []string{
-		"шт", "шт.", "штука", "штук", "ед", "ед.", "единица", "условная единица", "усл. ед.",
+		"шт", "штука", "штук", "ед", "единица", "условная единица", "усл. ед",
 		"лицензия", "лицензии", "лицензий", "licenses", "pcs",
 	}
 }
@@ -264,14 +264,14 @@ func (d licenseDemand) withOrder(l Line) (licenseDemand, bool) {
 		if n == 0 {
 			return d, false
 		}
-		u := strings.ToLower(strings.TrimSpace(l.Value("order_unit")))
-		switch {
-		case metric(u) != "":
+		u := normalUnit(l.Value(orderUnitField))
+		switch u {
+		case deviceMetric, userMetric, serverMetric:
 			var ok bool
-			if d, ok = d.orderedIn(metric(u), n); !ok {
+			if d, ok = d.orderedIn(u, n); !ok {
 				return d, false
 			}
-		case u == "" || slices.Contains(countUnits(), u):
+		case "", countUnit:
 			d.ordered = n
 		default:
 			return d, false
@@ -422,7 +422,7 @@ func component(p entities.CatalogProduct, count int64) (Component, *big.Rat) {
 }
 func quoteOption(l Line, items []entities.CatalogProduct) (Quote, bool) {
 	d, ok := demandFor(l)
-	if !ok || len(items) == 0 {
+	if !ok || len(items) == 0 || len(l.Questions) > 0 {
 		return Quote{}, false
 	}
 	count, covered, ok := d.quantify(l, items[0], items[1:])
@@ -518,7 +518,7 @@ func requirements(l Line) []Requirement {
 			stackingField,
 			bundleField,
 			orderQuantityField,
-			"order_unit",
+			orderUnitField,
 			"delivery",
 			"payment",
 			"quote_validity",
@@ -573,7 +573,7 @@ func namedProductMismatch(l Line, p entities.CatalogProduct) bool {
 	return needle != "" && !strings.Contains(normalize(p.Name), needle)
 }
 func makeOption(l Line, items []entities.CatalogProduct) (Option, bool) {
-	o := Option{Mode: "exact", Items: items}
+	o := Option{Mode: exactValue, Items: items}
 	for _, p := range items {
 		o.Cards = append(o.Cards, catalogCard(p))
 	}

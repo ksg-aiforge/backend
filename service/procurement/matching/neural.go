@@ -180,9 +180,9 @@ func compileStages(configs map[string]StageConfig) (map[string]modelStage, strin
 			return nil, "", err
 		}
 		stageRules := map[string]string{
-			ExtractStage: "converter-markdown-v1/structural-lines-v2/evidence-v8-ambiguous-article-stops-row-unit-classes",
+			ExtractStage: "converter-markdown-v1/structural-lines-v2/evidence-v9-authoritative-row-articles-units",
 			QueryStage:   "query-validator-v1",
-			SelectStage:  "quote-and-catalog-validator-v5-tier-bounds-whole-quantity",
+			SelectStage:  "quote-and-catalog-validator-v6-typed-evidence",
 		}
 		version := Digest(id, stageRules[id], p.system, p.shape, c.Model, c.Reasoning, strconv.Itoa(int(c.MaxTokens)))
 		versions = append(versions, version)
@@ -371,11 +371,11 @@ func (n *Neural) Run(
 	if res.GetModel() != st.config.Model || res.GetFinishReason() != proxy.FinishReason_FINISH_REASON_STOP ||
 		!res.GetStructuredOutput().GetValid() {
 
-		return &StageError{Code: "model_response_incomplete"}
+		return &StageError{Code: modelIncompleteCode}
 	}
 	raw := []byte(res.GetContent())
 	if validationErr := validate(raw); validationErr != nil {
-		return &StageError{Code: "model_response_invalid"}
+		return &StageError{Code: modelInvalidCode}
 	}
 	if saveErr := n.journal.SaveCall(ctx, c, key, raw); saveErr != nil {
 		return saveErr

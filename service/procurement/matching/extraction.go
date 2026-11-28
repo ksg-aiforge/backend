@@ -43,15 +43,16 @@ type Fact struct {
 	Evidence  []Evidence `json:"evidence"`
 }
 type Line struct {
-	Ref       string   `json:"row_ref"`
-	Anchor    string   `json:"anchor"`
-	Number    string   `json:"number"`
-	Raw       string   `json:"raw"`
-	Sources   []string `json:"source_ids"`
-	Facts     []Fact   `json:"facts,omitempty"`
-	History   []Fact   `json:"history,omitempty"`
-	Questions []string `json:"questions,omitempty"`
-	Lot       string   `json:"lot_id,omitempty"`
+	Ref        string   `json:"row_ref"`
+	Anchor     string   `json:"anchor"`
+	Number     string   `json:"number"`
+	Raw        string   `json:"raw"`
+	SourceText string   `json:"sourceText,omitempty"`
+	Sources    []string `json:"source_ids"`
+	Facts      []Fact   `json:"facts,omitempty"`
+	History    []Fact   `json:"history,omitempty"`
+	Questions  []string `json:"questions,omitempty"`
+	Lot        string   `json:"lot_id,omitempty"`
 }
 
 func (l Line) Value(key string) string {
@@ -126,7 +127,7 @@ func verifyRow(line Line, index map[string]Source, ordinal map[string]int) error
 func verifyFact(f Fact, rows map[string]Line, index map[string]Source) error {
 	line, linked := rows[f.Target]
 	num, named := strings.CutPrefix(f.Target, "number:")
-	if !linked && f.Target != "lot" && (!named || num == "") {
+	if !linked && f.Target != lotTarget && (!named || num == "") {
 		return errors.New("invalid fact target")
 	}
 	if len(f.Evidence) == 0 || strings.TrimSpace(f.Value) == "" {
@@ -444,6 +445,7 @@ func mergeRows(set *RequirementSet, refs map[string]string) {
 			other := set.Lines[i]
 			refs[other.Ref] = first.Ref
 			first.Sources = append(first.Sources, other.Sources...)
+			first.SourceText = first.requestText() + "\n" + other.requestText()
 			first.Raw += "\n" + other.Raw
 			first.Questions = append(first.Questions, other.Questions...)
 			drop[i] = true
@@ -500,17 +502,15 @@ func applyFacts(set *RequirementSet, facts []Fact, refs map[string]string) {
 		}
 	}
 	for _, f := range ordered {
-		if f.Target == "lot" {
+		if f.Target == lotTarget {
 			set.LotFacts = append(set.LotFacts, f)
+			for i := range set.Lines {
+				applyFact(&set.Lines[i], f)
+			}
 			continue
 		}
 		ix := factTargets(f.Target, refs, byNumber, byRef)
 		applyToTargets(set, f, ix)
-	}
-	for i := range set.Lines {
-		for _, f := range set.LotFacts {
-			applyFact(&set.Lines[i], f)
-		}
 	}
 }
 func applyToTargets(set *RequirementSet, f Fact, ix []int) {
@@ -542,7 +542,7 @@ func applyFact(l *Line, f Fact) {
 				l.Facts[i] = f
 				return
 			}
-			if compact(old.Value) != compact(f.Value) || old.Qualifier != f.Qualifier {
+			if !equivalentFactValue(old, f) || old.Qualifier != f.Qualifier {
 				l.Questions = append(l.Questions, "Противоречие: "+f.Field)
 			} else {
 				l.Facts[i].Evidence = append(l.Facts[i].Evidence, f.Evidence...)
@@ -551,6 +551,20 @@ func applyFact(l *Line, f Fact) {
 		}
 	}
 	l.Facts = append(l.Facts, f)
+}
+
+func equivalentFactValue(a, b Fact) bool {
+	if compact(a.Value) == compact(b.Value) {
+		return true
+	}
+	switch a.Field {
+	case orderQuantityField:
+		return sameNumber(a.Value, b.Value)
+	case orderUnitField:
+		return recognizedUnit(a.Value) && recognizedUnit(b.Value) && normalUnit(a.Value) == normalUnit(b.Value)
+	default:
+		return false
+	}
 }
 
 var lotNumber = regexp.MustCompile(`(?i)лот(?:а|у|ом|е)?\s*№?\s*([0-9]+)`)
@@ -674,23 +688,18 @@ func acceptExtraction(src []Source, out *Extraction) error {
 		return errors.New("required source not covered")
 	}
 	pruneFacts(src[0].ID, out, rows, index)
-	for i, l := range out.Rows {
+	for _, l := range out.Rows {
 		has := slices.ContainsFunc(out.Facts, func(f Fact) bool {
 			return f.Target == l.Ref && (f.Field == productField || f.Field == skuField || f.Field == otherField)
 		})
 		if !has {
 			return errors.New("row without product facts")
 		}
-		switch err := checkArticle(l, out.Facts, index[l.Sources[0]]); {
-		case errors.Is(err, errAmbiguousArticle):
-			out.Rows[i].Questions = append(
-				out.Rows[i].Questions,
-				"В тексте позиции несколько артикулов, выбор не подтверждён",
-			)
-		case err != nil:
-			return err
-		}
 	}
+	if err := keepSourceRows(out, index); err != nil {
+		return err
+	}
+
 	return validateExtraction(src, *out)
 }
 
@@ -757,8 +766,8 @@ func seedCardQuantities(set *RequirementSet, in entities.QualificationInput) {
 		}
 	}
 	for source, ix := range rowsOf {
-		if len(ix) > 1 {
-			confirmSplitQuantity(set, ix, items[source])
+		if item, ok := items[source]; ok && len(ix) > 1 {
+			confirmSplitQuantity(set, ix, item)
 		}
 	}
 	for k := range set.Lines {
@@ -774,16 +783,27 @@ func seedCardQuantities(set *RequirementSet, in entities.QualificationInput) {
 
 // seedOneRow applies the structured card quantity and unit to the only row of a position.
 func seedOneRow(line *Line, item entities.ProcurementItem) {
-	if item.Quantity == nil || strings.TrimSpace(*item.Quantity) == "" {
+	hasCardQuantity := item.Quantity != nil && strings.TrimSpace(*item.Quantity) != ""
+	if !hasCardQuantity && line.Value(orderQuantityField) == "" {
 		return
 	}
-	qty := strings.TrimSpace(*item.Quantity)
 	fact := func(field, value, quote string) Fact {
 		return Fact{
-			Target: line.Ref, Field: field, Value: value, Qualifier: "exact", Action: "stated",
+			Target: line.Ref, Field: field, Value: value, Qualifier: exactValue, Action: statedFact,
 			Evidence: []Evidence{{ID: line.Sources[0], Quote: quote}},
 		}
 	}
+	unit := strings.TrimSpace(item.Unit)
+	haveUnit := line.Value(orderUnitField)
+	if unit != "" && (!recognizedUnit(unit) ||
+		(haveUnit != "" && (!recognizedUnit(haveUnit) || normalUnit(haveUnit) != normalUnit(unit)))) {
+
+		line.Questions = append(line.Questions, "Единица заказа не подтверждена карточкой: "+unit)
+	}
+	if !hasCardQuantity {
+		return
+	}
+	qty := strings.TrimSpace(*item.Quantity)
 	switch have := line.Value(orderQuantityField); {
 	case have == "":
 		value := canonicalQuantity(qty)
@@ -797,8 +817,8 @@ func seedOneRow(line *Line, item entities.ProcurementItem) {
 			"Количество в карточке ("+qty+") расходится с извлечённым ("+have+")",
 		)
 	}
-	if unit := strings.TrimSpace(item.Unit); line.Value("order_unit") == "" && recognizedUnit(unit) {
-		line.Facts = append(line.Facts, fact("order_unit", unit, unit))
+	if haveUnit == "" && recognizedUnit(unit) {
+		line.Facts = append(line.Facts, fact(orderUnitField, unit, unit))
 	}
 }
 
@@ -834,7 +854,7 @@ func sameNumber(a, b string) bool {
 
 // retryableAnswer marks answers worth asking again: unusable or cut-off model output.
 func retryableAnswer(code string) bool {
-	return code == "model_response_invalid" || code == "model_response_incomplete"
+	return code == modelInvalidCode || code == modelIncompleteCode
 }
 
 var (
@@ -858,11 +878,9 @@ func normalizeTargets(out *Extraction, rows map[string]Line) {
 	}
 }
 
-// recognizedUnit limits seeding to units the pricing layer understands, so a card unit
-// such as "Упаковка" cannot turn a line that used to price into one that is refused.
 func recognizedUnit(unit string) bool {
-	u := strings.ToLower(strings.TrimSpace(unit))
-	return u != "" && (slices.Contains(countUnits(), u) || metric(u) != "")
+	u := normalUnit(unit)
+	return u == countUnit || u == deviceMetric || u == userMetric || u == serverMetric
 }
 
 func joinQuotes(evidence []Evidence) string {
@@ -889,9 +907,9 @@ func flagHiddenTerms(set *RequirementSet) {
 		field, note string
 		marker      *regexp.Regexp
 	}{
-		{"term", "Срок указан только среди условий заказчика", durationMarker},
+		{termField, "Срок указан только среди условий заказчика", durationMarker},
 		{orderQuantityField, "Количество указано только среди условий заказчика", quantityMarker},
-		{"license_type", "Вид поставки указан только среди условий заказчика", kindMarker},
+		{licenseTypeField, "Вид поставки указан только среди условий заказчика", kindMarker},
 	}
 	for k := range set.Lines {
 		line := &set.Lines[k]
@@ -904,11 +922,12 @@ func flagHiddenTerms(set *RequirementSet) {
 }
 
 func normalUnit(u string) string {
-	spelled := strings.ToLower(strings.TrimSpace(u))
-	u = strings.TrimRight(spelled, ".")
+	u = strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), ".")
 	switch {
-	case slices.Contains(countUnits(), u) || slices.Contains(countUnits(), spelled):
-		return "count" // шт, штука, лицензия: one spelling class
+	case catalogPackWording.MatchString(u):
+		return u
+	case slices.Contains(countUnits(), u):
+		return countUnit
 	case metric(u) != "":
 		return metric(u) // узлов, устройств: the licensing metric
 	}
@@ -921,15 +940,14 @@ func normalUnit(u string) string {
 func splitUnitsAgree(set *RequirementSet, rows []int, item entities.ProcurementItem) bool {
 	want := normalUnit(item.Unit)
 	if !recognizedUnit(item.Unit) {
-		want = ""
+		return false
 	}
-	first := normalUnit(set.Lines[rows[0]].Value("order_unit"))
 	for _, k := range rows {
-		if u := normalUnit(set.Lines[k].Value("order_unit")); u != first || (want != "" && u != want) {
+		if u := set.Lines[k].Value(orderUnitField); !recognizedUnit(u) || normalUnit(u) != want {
 			return false
 		}
 	}
-	return want == "" || first != ""
+	return true
 }
 
 // splitSumMatches reports that the rows' own quantities add up to the card quantity.
@@ -949,17 +967,12 @@ func splitSumMatches(set *RequirementSet, rows []int, quantity string) bool {
 // confirmSplitQuantity handles one card position that the model split into several rows:
 // the card quantity belongs to the whole position, so it is never copied into each row;
 // the rows' own quantities must add up to it and share the unit of the position, otherwise
-// every row is stopped. On agreement the rows get the unit of the card.
+// every row is stopped. On agreement each row keeps its cited spelling.
 func confirmSplitQuantity(set *RequirementSet, rows []int, item entities.ProcurementItem) {
 	if item.Quantity == nil || strings.TrimSpace(*item.Quantity) == "" {
 		return
 	}
 	if splitUnitsAgree(set, rows, item) && splitSumMatches(set, rows, *item.Quantity) {
-		if recognizedUnit(item.Unit) {
-			for _, k := range rows {
-				setOrderUnit(&set.Lines[k], strings.TrimSpace(item.Unit))
-			}
-		}
 		return
 	}
 	for _, k := range rows {
@@ -970,59 +983,6 @@ func confirmSplitQuantity(set *RequirementSet, rows []int, item entities.Procure
 			)+") разбито на несколько строк, распределение или единицы не подтверждены",
 		)
 	}
-}
-
-// setOrderUnit puts the card unit into the row's order_unit fact.
-func setOrderUnit(l *Line, unit string) {
-	for i := range l.Facts {
-		if l.Facts[i].Field == "order_unit" {
-			l.Facts[i].Value = unit
-			return
-		}
-	}
-}
-
-// checkArticle keeps an explicit article of the source: the row must carry a sku fact, and a
-// card position that names its article accepts only that article. For a card position the whole
-// source text is the first source (the row's raw is chosen by the model); a document source holds
-// many rows, so only the raw is checked.
-// Rejected answers are not cached by the call journal, so the gate stays strict:
-// a softer last attempt would be re-checked strictly when its cached answer returns.
-func checkArticle(l Line, facts []Fact, first Source) error {
-	text, card := l.Raw, strings.HasPrefix(first.Address, "card/item/")
-	if card {
-		text = first.Text
-	}
-	if !hasArticleToken(text) {
-		return nil
-	}
-	var skus []string
-	for _, f := range facts {
-		if f.Target == l.Ref && f.Field == skuField {
-			skus = append(skus, f.Value)
-		}
-	}
-	if len(skus) == 0 {
-		return errors.New("explicit article not kept")
-	}
-	named := articleTokens(first.Name)
-	if card && len(named) == 0 {
-		// The name has no article: if the whole text names several different articles, which one
-		// is the product is not confirmed, so only this row stops with a question.
-		if distinctArticles(first.Text) > 1 {
-			return errAmbiguousArticle
-		}
-		return nil
-	}
-	if !card || len(named) == 0 {
-		return nil
-	}
-	for _, v := range skus {
-		if !slices.ContainsFunc(named, func(t string) bool { return squash(t) == squash(v) }) {
-			return errors.New("article differs from the source article")
-		}
-	}
-	return nil
 }
 
 func squash(s string) string {
@@ -1065,16 +1025,4 @@ func articleTokens(text string) []string {
 		}
 	}
 	return out
-}
-
-// errAmbiguousArticle marks a position whose text names several different articles while
-// its name names none: which one is the product is not confirmed, so only that row stops.
-var errAmbiguousArticle = errors.New("several articles in the position text")
-
-func distinctArticles(text string) int {
-	seen := map[string]bool{}
-	for _, token := range articleTokens(text) {
-		seen[squash(token)] = true
-	}
-	return len(seen)
 }

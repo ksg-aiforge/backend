@@ -28,6 +28,7 @@ type MatchedItem struct {
 	CatalogMatch *CatalogMatch      `json:"catalogMatch,omitempty"`
 }
 type DraftLine struct {
+	productID int64
 	SourceRow string      `json:"sourceRow"`
 	Number    string      `json:"number"`
 	Name      string      `json:"name"`
@@ -156,6 +157,7 @@ func draftFrom(items []MatchedItem, at time.Time) (*QuoteDraft, *big.Rat, error)
 			draft.Lines = append(
 				draft.Lines,
 				DraftLine{
+					productID:   c.ProductID,
 					SourceRow:   item.Line.Ref,
 					Number:      item.Line.Number,
 					Name:        c.Name,
