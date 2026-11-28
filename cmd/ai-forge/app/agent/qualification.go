@@ -29,19 +29,20 @@ type QualificationConfig struct {
 }
 
 const (
-	subjectFirstMaxPercent       = 99
 	subjectFirstDefaultReasoning = "low"
 	subjectFirstDefaultMaxTokens = 2800
 	subjectFirstHighMaxTokens    = 8192
 	reasoningHigh                = "high"
 	secondStagePath              = "procurement.qualification.subjectFirst.secondStage"
+	subjectFirstPath             = "procurement.qualification.subjectFirst"
 )
 
-// SubjectFirstConfig enables the software-subject-first canary: Percent per cent of
-// procurements (by hash of source and external id) get the subject criterion from a
-// dedicated call on the short lot text. The model comes from llmStages.procurementQualification.
+// SubjectFirstConfig configures the cascade that qualifies every procurement: a short first call decides
+// the software_subject criterion from the lot text (the model comes from llmStages.procurementQualification),
+// an optional second call checks the lots the first one accepted. It is on by default; Enabled false returns
+// to the common path alone. Both choices are part of the pipeline version.
 type SubjectFirstConfig struct {
-	Percent   int    `yaml:"percent"`
+	Enabled   *bool  `yaml:"enabled"`
 	Reasoning string `yaml:"reasoning"`
 	MaxTokens int32  `yaml:"maxTokens"`
 	// Optional prices per 1M tokens for the cost estimate in the log ("estimate", not the bill).
@@ -49,13 +50,19 @@ type SubjectFirstConfig struct {
 	PriceOutputPer1M float64 `yaml:"priceOutputPer1M"`
 
 	SecondStage SecondStageConfig `yaml:"secondStage"`
+
+	// Percent only catches the removed canary key: a config that still has it is refused, not ignored.
+	Percent *int `yaml:"percent"`
 }
+
+// IsEnabled reports whether the cascade is on; the default is on.
+func (c *SubjectFirstConfig) IsEnabled() bool { return c.Enabled == nil || *c.Enabled }
 
 // SecondStageConfig is the second short call over lots the first stage accepted as software: it
 // weeds out lots that are not software. Provider and key are those of llmStages.procurementQualification
 // (openrouter); the model, reasoning and token limit are its own. The model has no default: it is
 // required when enabled and must be one of the verified open-weight models.
-// Off by default; works only with subjectFirst.percent > 0.
+// Off by default; works only with subjectFirst enabled.
 type SecondStageConfig struct {
 	Enabled   bool   `yaml:"enabled"`
 	Model     string `yaml:"model"`
@@ -66,7 +73,7 @@ type SecondStageConfig struct {
 	PriceOutputPer1M float64 `yaml:"priceOutputPer1M"`
 }
 
-func (c *SecondStageConfig) applyDefaults(percent int) error {
+func (c *SecondStageConfig) applyDefaults(firstStageEnabled bool) error {
 	if c.MaxTokens < 0 {
 		return errors.New(secondStagePath + ".maxTokens cannot be negative")
 	}
@@ -79,8 +86,8 @@ func (c *SecondStageConfig) applyDefaults(percent int) error {
 	if !c.Enabled {
 		return nil
 	}
-	if percent <= 0 {
-		return errors.New(secondStagePath + ".enabled requires procurement.qualification.subjectFirst.percent > 0")
+	if !firstStageEnabled {
+		return errors.New(secondStagePath + ".enabled requires " + subjectFirstPath + ".enabled")
 	}
 	c.Model = strings.TrimSpace(c.Model)
 	if c.Model == "" {
@@ -112,22 +119,20 @@ func validReasoning(value string) bool {
 }
 
 func (c *SubjectFirstConfig) applyDefaults() error {
-	// 100 per cent is not a canary but a change of the pipeline: it needs its own MR with a new rules
-	// version that includes the subject prompt, shared by the API and matching readers.
-	if c.Percent < 0 || c.Percent > subjectFirstMaxPercent {
-		return errors.New("procurement.qualification.subjectFirst.percent must be between 0 and 99")
+	if c.Percent != nil {
+		return errors.New(subjectFirstPath + ".percent removed in rules-v9; use subjectFirst.enabled")
 	}
 	if c.PriceInputPer1M < 0 || c.PriceOutputPer1M < 0 {
-		return errors.New("procurement.qualification.subjectFirst prices cannot be negative")
+		return errors.New(subjectFirstPath + " prices cannot be negative")
 	}
 	if c.MaxTokens < 0 {
-		return errors.New("procurement.qualification.subjectFirst.maxTokens cannot be negative")
+		return errors.New(subjectFirstPath + ".maxTokens cannot be negative")
 	}
 	if c.Reasoning == "" {
 		c.Reasoning = subjectFirstDefaultReasoning
 	}
 	if !validReasoning(c.Reasoning) {
-		return errors.New("procurement.qualification.subjectFirst.reasoning must be off, minimal, low, medium or high")
+		return errors.New(subjectFirstPath + ".reasoning must be off, minimal, low, medium or high")
 	}
 	if c.MaxTokens == 0 {
 		c.MaxTokens = subjectFirstDefaultMaxTokens
@@ -135,7 +140,55 @@ func (c *SubjectFirstConfig) applyDefaults() error {
 			c.MaxTokens = subjectFirstHighMaxTokens
 		}
 	}
-	return c.SecondStage.applyDefaults(c.Percent)
+	enabled := c.IsEnabled()
+	c.Enabled = &enabled
+	return c.SecondStage.applyDefaults(enabled)
+}
+
+// cascadeSettings is the one place where the stages are described: the agent builds its models from
+// it and every reader (and the agent itself) computes the version from it. The stage settings must
+// already carry the defaults (SubjectFirstConfig.applyDefaults).
+func cascadeSettings(
+	stage LLMStageConfig, callTimeout time.Duration, subjectFirst SubjectFirstConfig,
+) qualification.CascadeSettings {
+
+	settings := qualification.CascadeSettings{Common: qualification.NeuralSettings{
+		Provider: stage.Provider, Model: stage.Model, Reasoning: stage.Reasoning, MaxTokens: stage.MaxTokens,
+		CallTimeout: callTimeout,
+	}}
+	if !subjectFirst.IsEnabled() {
+		return settings
+	}
+	settings.Subject = &qualification.SubjectSettings{
+		Provider: stage.Provider, Model: stage.Model, Reasoning: subjectFirst.Reasoning,
+		MaxTokens: subjectFirst.MaxTokens, CallTimeout: callTimeout,
+		PriceInputPer1M: subjectFirst.PriceInputPer1M, PriceOutputPer1M: subjectFirst.PriceOutputPer1M,
+	}
+	if sc := subjectFirst.SecondStage; sc.Enabled {
+		settings.Second = &qualification.SubjectSettings{
+			Provider: stage.Provider, Model: sc.Model, Reasoning: sc.Reasoning, MaxTokens: sc.MaxTokens,
+			CallTimeout: callTimeout, PriceInputPer1M: sc.PriceInputPer1M, PriceOutputPer1M: sc.PriceOutputPer1M,
+		}
+	}
+	return settings
+}
+
+// QualificationPipelineVersion is the version of qualification results for this config. The agent, the API,
+// the matching, reconcile-tender-state and fixture export all call it, so one config gives one version.
+// It applies the subjectFirst defaults itself: it does not depend on the converter, the keys, the
+// worker count or on qualificationServices having run.
+func QualificationPipelineVersion(config *Config) (string, error) {
+	if config == nil {
+		return "", errors.New("config is required")
+	}
+	var subjectFirst SubjectFirstConfig
+	if config.Procurement.Qualification != nil {
+		subjectFirst = config.Procurement.Qualification.SubjectFirst
+	}
+	if err := subjectFirst.applyDefaults(); err != nil {
+		return "", err
+	}
+	return qualification.PipelineVersion(cascadeSettings(config.LLMStages[qualificationLLMStage], 0, subjectFirst))
 }
 
 func qualificationServices(
@@ -165,18 +218,23 @@ func qualificationServices(
 	if err != nil {
 		return nil, nil, fmt.Errorf("configuring qualification model: %w", err)
 	}
+	version, err := QualificationPipelineVersion(config)
+	if err != nil {
+		closeModel()
+		return nil, nil, fmt.Errorf("computing qualification pipeline version: %w", err)
+	}
 
 	client := converterHTTPClient(75 * time.Second)
 	var options []procurement.QualificationOption
 	if subject != nil {
-		options = append(options, procurement.WithSubjectFirst(subject, subjectSettings.Percent),
+		options = append(options, procurement.WithSubjectFirst(subject),
 			procurement.WithCommonCallTimeout(config.NeuralProxy.CallTimeout))
 	}
 	if second != nil {
 		options = append(options, procurement.WithSubjectSecondStage(second))
 	}
 	handler := procurement.NewQualificationManager(
-		db, qualification.NewConverter(client, converterURL, signer), model, model.Version(), log, options...,
+		db, qualification.NewConverter(client, converterURL, signer), model, version, log, options...,
 	)
 	services := []runtime.Service{
 		worker.NewScheduler(log, "scheduling qualification", handler.Schedule, 15*time.Second),
@@ -196,8 +254,9 @@ func converterHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// qualificationModel builds the qualification model and, when the subject-first canary is on,
-// the subject classifier sharing its connection and key. The classifier is nil at percent 0.
+// qualificationModel builds the qualification model and, when the cascade is on, the subject classifier
+// (and the second stage when enabled) sharing its connection and key. The stages are nil when the
+// cascade is off. subjectFirst must already carry its defaults.
 func qualificationModel(
 	proxy *NeuralProxyConfig, stages map[string]LLMStageConfig, subjectFirst SubjectFirstConfig,
 ) (*qualification.NeuralProxy, *qualification.SubjectClassifier, *qualification.SubjectVerifier, func(), error) {
@@ -219,41 +278,23 @@ func qualificationModel(
 	}
 	closeModel := func() { _ = connection.Close() }
 	client := proxyv1.NewNeuralProxyAPIClient(connection)
-	model, err := qualification.NewNeuralProxy(
-		client, key, qualification.NeuralSettings{
-			Provider:    stage.Provider,
-			Model:       stage.Model,
-			Reasoning:   stage.Reasoning,
-			MaxTokens:   stage.MaxTokens,
-			CallTimeout: proxy.CallTimeout,
-		},
-	)
+	settings := cascadeSettings(stage, proxy.CallTimeout, subjectFirst)
+	model, err := qualification.NewNeuralProxy(client, key, settings.Common)
 	if err != nil {
 		closeModel()
 		return nil, nil, nil, nil, err
 	}
-	if subjectFirst.Percent == 0 {
+	if settings.Subject == nil {
 		return model, nil, nil, closeModel, nil
 	}
-	subject, err := qualification.NewSubjectClassifier(client, key, qualification.SubjectSettings{
-		Provider:    stage.Provider,
-		Model:       stage.Model,
-		Reasoning:   subjectFirst.Reasoning,
-		MaxTokens:   subjectFirst.MaxTokens,
-		CallTimeout: proxy.CallTimeout, PriceInputPer1M: subjectFirst.PriceInputPer1M,
-		PriceOutputPer1M: subjectFirst.PriceOutputPer1M,
-	})
+	subject, err := qualification.NewSubjectClassifier(client, key, *settings.Subject)
 	if err != nil {
 		closeModel()
 		return nil, nil, nil, nil, err
 	}
-
 	var second *qualification.SubjectVerifier
-	if sc := subjectFirst.SecondStage; sc.Enabled {
-		second, err = qualification.NewSubjectVerifier(client, key, qualification.SubjectSettings{
-			Provider: stage.Provider, Model: sc.Model, Reasoning: sc.Reasoning, MaxTokens: sc.MaxTokens,
-			CallTimeout: proxy.CallTimeout, PriceInputPer1M: sc.PriceInputPer1M, PriceOutputPer1M: sc.PriceOutputPer1M,
-		})
+	if settings.Second != nil {
+		second, err = qualification.NewSubjectVerifier(client, key, *settings.Second)
 		if err != nil {
 			closeModel()
 			return nil, nil, nil, nil, err

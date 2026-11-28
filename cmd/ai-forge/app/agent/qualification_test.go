@@ -110,51 +110,34 @@ func subjectFirstTestConfig(subject SubjectFirstConfig) *Config {
 	}
 }
 
-func TestQualificationSubjectFirstKeepsPipelineVersion(t *testing.T) {
-	stage := subjectFirstTestConfig(SubjectFirstConfig{}).LLMStages[qualificationLLMStage]
-	want, err := qualification.PipelineVersion(qualification.NeuralSettings{
-		Provider: stage.Provider, Model: stage.Model, Reasoning: stage.Reasoning, MaxTokens: stage.MaxTokens,
-	})
-	require.NoError(t, err)
-	for _, subject := range []SubjectFirstConfig{
-		{},
-		{Percent: 20, Reasoning: "high", MaxTokens: 8192},
-	} {
-		cfg := subjectFirstTestConfig(subject)
-		model, classifier, second, closeModel, buildErr := qualificationModel(cfg.NeuralProxy, cfg.LLMStages, subject)
-		require.NoError(t, buildErr)
-		t.Cleanup(closeModel)
-		require.Equal(t, want, model.Version())
-		require.Equal(t, subject.Percent != 0, classifier != nil)
-		require.Nil(t, second, "the second stage is off by default")
-	}
-}
-
 func TestQualificationSubjectFirstBuildsAndValidates(t *testing.T) {
-	cfg := subjectFirstTestConfig(SubjectFirstConfig{Percent: 20})
+	cfg := subjectFirstTestConfig(SubjectFirstConfig{})
 	services, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(closeModel)
 	require.Len(t, services, 2)
 
 	_, _, err = qualificationServices(
-		subjectFirstTestConfig(SubjectFirstConfig{Percent: 100}), slog.Default(), nil, nil)
-	require.ErrorContains(t, err, "subjectFirst.percent")
-	_, _, err = qualificationServices(
-		subjectFirstTestConfig(SubjectFirstConfig{Percent: 10, Reasoning: "extreme"}), slog.Default(), nil, nil)
+		subjectFirstTestConfig(SubjectFirstConfig{Reasoning: "extreme"}), slog.Default(), nil, nil)
 	require.ErrorContains(t, err, "subjectFirst.reasoning")
+
+	percent := 20
+	_, _, err = qualificationServices(
+		subjectFirstTestConfig(SubjectFirstConfig{Percent: &percent}), slog.Default(), nil, nil)
+	require.ErrorContains(t, err, "percent removed in rules-v9")
 }
 
-func TestQualificationSubjectFirstNeedsAnOpenSourceModelThroughOpenRouter(t *testing.T) {
-	cfg := subjectFirstTestConfig(SubjectFirstConfig{Percent: 20})
+func TestQualificationCascadeNeedsAnOpenSourceModelThroughOpenRouter(t *testing.T) {
+	cfg := subjectFirstTestConfig(SubjectFirstConfig{})
 	stage := cfg.LLMStages[qualificationLLMStage]
 	stage.Model = "anthropic/claude-opus"
 	cfg.LLMStages[qualificationLLMStage] = stage
 	_, _, err := qualificationServices(cfg, slog.Default(), nil, nil)
 	require.ErrorContains(t, err, "gpt-oss")
 
-	// Percent 0 builds no classifier, so the common model alone decides what is allowed.
-	cfg = subjectFirstTestConfig(SubjectFirstConfig{})
+	// Switched off, the common model alone decides what is allowed.
+	disabled := false
+	cfg = subjectFirstTestConfig(SubjectFirstConfig{Enabled: &disabled})
 	stage = cfg.LLMStages[qualificationLLMStage]
 	stage.Model = "anthropic/claude-opus"
 	cfg.LLMStages[qualificationLLMStage] = stage
@@ -178,29 +161,30 @@ func TestQualificationSecondStageBuildsOnlyWhenEnabledThroughOpenRouter(t *testi
 		}
 		return second, err
 	}
-	second, err := build(SubjectFirstConfig{Percent: 20}, nil)
+	second, err := build(SubjectFirstConfig{}, nil)
 	require.NoError(t, err)
 	require.Nil(t, second)
 
 	enabled := SecondStageConfig{Enabled: true, Model: "deepseek/deepseek-v4-flash"}
-	second, err = build(SubjectFirstConfig{Percent: 20, SecondStage: enabled}, nil)
+	second, err = build(SubjectFirstConfig{SecondStage: enabled}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, second)
 	require.Equal(t, "deepseek/deepseek-v4-flash", second.Info().Model)
 	require.Equal(t, "low", second.Info().Reasoning)
 
-	// percent 0 builds neither stage
-	second, err = build(SubjectFirstConfig{}, nil)
+	// the cascade switched off builds neither stage
+	disabled := false
+	second, err = build(SubjectFirstConfig{Enabled: &disabled}, nil)
 	require.NoError(t, err)
 	require.Nil(t, second)
 
 	// the provider of the stage must be openrouter
-	_, err = build(SubjectFirstConfig{Percent: 20, SecondStage: enabled},
+	_, err = build(SubjectFirstConfig{SecondStage: enabled},
 		func(stage *LLMStageConfig) { stage.Provider = "anthropic" })
 	require.Error(t, err)
 
 	services, closeModel, err := qualificationServices(subjectFirstTestConfig(SubjectFirstConfig{
-		Percent: 20, SecondStage: SecondStageConfig{Enabled: true, Model: "openai/gpt-oss-120b", Reasoning: "low"},
+		SecondStage: SecondStageConfig{Enabled: true, Model: "openai/gpt-oss-120b", Reasoning: "low"},
 	}), slog.Default(), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(closeModel)

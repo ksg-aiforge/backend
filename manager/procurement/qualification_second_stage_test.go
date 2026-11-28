@@ -57,7 +57,6 @@ func (c *secondCalls) count(name string) int {
 func (c *secondCalls) index(name string) int { return slices.Index(c.order, name) }
 
 type secondOptions struct {
-	percent    int
 	extractor  DocumentExtractor
 	common     func(qualification.ModelRequest) []qualification.ModelFinding
 	withSecond bool
@@ -84,7 +83,7 @@ func newSecondStage(calls *secondCalls, first, second stageAnswer, o secondOptio
 		findings, err := first(req)
 		return findings, qualification.ModelUsage{}, err
 	})
-	options := []QualificationOption{WithSubjectFirst(classifier, o.percent)}
+	options := []QualificationOption{WithSubjectFirst(classifier)}
 	if o.withSecond {
 		options = append(options, WithSubjectSecondStage(subjectVerifierFunc(func(
 			_ context.Context, req qualification.ModelRequest,
@@ -99,7 +98,7 @@ func newSecondStage(calls *secondCalls, first, second stageAnswer, o secondOptio
 }
 
 func secondStageManager(calls *secondCalls, first, second stageAnswer) *QualificationManager {
-	return newSecondStage(calls, first, second, secondOptions{percent: 100, withSecond: true})
+	return newSecondStage(calls, first, second, secondOptions{withSecond: true})
 }
 
 func TestSubjectSecondStageRules(t *testing.T) {
@@ -199,22 +198,11 @@ func mixedFirst(req qualification.ModelRequest) ([]qualification.ModelFinding, e
 	return findings, nil
 }
 
-func TestSubjectSecondStageNeverRunsOutsideTheCanary(t *testing.T) {
-	var outside entities.ProcurementKey
-	for i := range 200 {
-		key := entities.ProcurementKey{Source: "tektorg", ExternalID: string(rune('a'+i%26)) + string(rune('a'+i/26))}
-		if !qualification.InCanary(key, 50) {
-			outside = key
-			break
-		}
-	}
-	require.NotEmpty(t, outside.Source)
+func TestSubjectSecondStageNeverRunsForProcurementsOverTheLotLimit(t *testing.T) {
 	var calls secondCalls
 	m := newSecondStage(&calls, answerWith(entities.QualificationYes, roofingName),
-		answerWith(entities.QualificationNo, roofingName), secondOptions{percent: 50, withSecond: true})
-	input := roofingInput(outside.ExternalID)
-	input.Key = outside
-	_, _ = m.qualifyUnit(t.Context(), input, nil)
+		answerWith(entities.QualificationNo, roofingName), secondOptions{withSecond: true})
+	_, _ = m.qualify(t.Context(), multiLotInput("90", subjectFirstMaxLots+1))
 	require.Zero(t, calls.count("first"))
 	require.Zero(t, calls.count("second"))
 }
@@ -249,7 +237,7 @@ func TestSubjectSecondStageDisputeExcludesOnlyThroughACommonNo(t *testing.T) {
 	var calls secondCalls
 	m := newSecondStage(&calls, answerWith(entities.QualificationYes, roofingName),
 		answerWith(entities.QualificationNo, roofingName),
-		secondOptions{percent: 100, withSecond: true, extractor: extractor, common: commonNoByTitle})
+		secondOptions{withSecond: true, extractor: extractor, common: commonNoByTitle})
 	got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
 	require.False(t, retry)
 	require.Equal(t, []string{"first", "second", "common"}, calls.order[:3])
@@ -260,7 +248,7 @@ func TestSubjectSecondStageDisputeExcludesOnlyThroughACommonNo(t *testing.T) {
 	var other secondCalls
 	m = newSecondStage(&other, answerWith(entities.QualificationYes, roofingName),
 		answerWith(entities.QualificationNo, roofingName),
-		secondOptions{percent: 100, withSecond: true, extractor: extractor})
+		secondOptions{withSecond: true, extractor: extractor})
 	got, _ = m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
 	require.NotEqual(t, entities.QualificationExcluded, got.State)
 }
@@ -285,7 +273,7 @@ func TestSubjectSecondStageDisputeStaysUnknownWithUnreadDocuments(t *testing.T) 
 			var calls secondCalls
 			m := newSecondStage(&calls, answerWith(entities.QualificationYes, roofingName),
 				answerWith(entities.QualificationNo, roofingName),
-				secondOptions{percent: 100, withSecond: true, extractor: extractor})
+				secondOptions{withSecond: true, extractor: extractor})
 			got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
 			require.False(t, retry)
 			require.Equal(t, 1, calls.count("second"))
@@ -325,7 +313,7 @@ func TestSubjectSecondStageTakesOnlyTheSubjectCondition(t *testing.T) {
 		var calls secondCalls
 		m := newSecondStage(&calls, answerWith(entities.QualificationYes, roofingName),
 			answerWith(entities.QualificationNo, "Кровельные работы по адресу Ленина 1"),
-			secondOptions{percent: 100, withSecond: withSecond})
+			secondOptions{withSecond: withSecond})
 		got, _ := m.qualifyUnit(t.Context(), input, nil)
 		return got, &calls
 	}
@@ -347,10 +335,10 @@ func TestSubjectSecondStageOffIsIdenticalToFirstStage(t *testing.T) {
 		answerWith(entities.QualificationNo, roofingName),
 	} {
 		var calls secondCalls
-		want, wantRetry := newSecondStage(&calls, first, nil, secondOptions{percent: 100}).
+		want, wantRetry := newSecondStage(&calls, first, nil, secondOptions{}).
 			qualifyUnit(t.Context(), roofingInput("7"), nil)
 		var nilCalls secondCalls
-		m := newSecondStage(&nilCalls, first, nil, secondOptions{percent: 100})
+		m := newSecondStage(&nilCalls, first, nil, secondOptions{})
 		WithSubjectSecondStage(nil)(m)
 		got, retry := m.qualifyUnit(t.Context(), roofingInput("7"), nil)
 		require.Equal(t, want, got)
@@ -359,7 +347,7 @@ func TestSubjectSecondStageOffIsIdenticalToFirstStage(t *testing.T) {
 	}
 }
 
-func TestSubjectSecondStageNeedsTheSubjectFirstCanary(t *testing.T) {
+func TestSubjectSecondStageNeedsTheSubjectFirstStage(t *testing.T) {
 	var spy int
 	verifier := subjectVerifierFunc(func(
 		context.Context, qualification.ModelRequest,
@@ -395,7 +383,7 @@ func TestSubjectSecondStageBudgetCountsItsTimeout(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var calls secondCalls
 			m := newSecondStage(&calls, answerWith(entities.QualificationYes, roofingName),
-				answerWith(entities.QualificationYes, roofingName), secondOptions{percent: 100, withSecond: true})
+				answerWith(entities.QualificationYes, roofingName), secondOptions{withSecond: true})
 			m.subject = timedClassifier{m.subject.(subjectClassifierFunc), 120 * time.Second}
 			m.second = timedVerifier{m.second.(subjectVerifierFunc), 120 * time.Second}
 			m.commonTimeout = 120 * time.Second
@@ -422,7 +410,7 @@ func TestSubjectSecondStageIsSkippedWhenTheLeaseNoLongerFitsTheRecheck(t *testin
 	const timeout = 100 * time.Millisecond
 	var calls secondCalls
 	m := newSecondStage(&calls, nil, answerWith(entities.QualificationNo, roofingName),
-		secondOptions{percent: 100, withSecond: true})
+		secondOptions{withSecond: true})
 	m.subject = timedClassifier{subjectClassifierFunc(func(
 		_ context.Context, req qualification.ModelRequest,
 	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {

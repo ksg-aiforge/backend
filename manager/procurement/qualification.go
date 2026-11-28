@@ -42,14 +42,14 @@ type SubjectVerifier interface {
 
 const subjectSecondDisputeNote = "Спор ступеней: первая ступень определила предмет как ПО, вторая нет."
 
-// Lease budget of the canary. The lease is 10 minutes (work stops 20 s before it), a call takes
+// Lease budget of the cascade. The lease is 10 minutes (work stops 20 s before it), a call takes
 // about 10 s but may take as long as its timeout, and one lot can need two calls (the short one and,
 // when it does not settle the subject, the common recheck with documents). So a procurement with
 // more than subjectFirstMaxLots lots keeps the common path, and a lot gets the short call only while
 // all the timeouts it may need (short + second stage when enabled + common, from the configuration)
 // still fit before the deadline.
 const (
-	subjectFirstMaxLots = 4
+	subjectFirstMaxLots = qualification.CascadeMaxLots
 	defaultCallTimeout  = 75 * time.Second
 )
 
@@ -60,27 +60,25 @@ type QualificationManager struct {
 	version   string
 	log       *slog.Logger
 
-	subject        SubjectClassifier
-	subjectPercent int
-	second         SubjectVerifier
-	commonTimeout  time.Duration
+	subject       SubjectClassifier
+	second        SubjectVerifier
+	commonTimeout time.Duration
 }
 
 // QualificationOption configures optional manager behaviour.
 type QualificationOption func(*QualificationManager)
 
-// WithSubjectFirst sends the software_subject criterion of percent per cent of procurements
-// (by hash of source and external id) to the subject classifier instead of the common model.
-// Zero percent or a nil classifier leaves the previous path untouched.
-func WithSubjectFirst(classifier SubjectClassifier, percent int) QualificationOption {
+// WithSubjectFirst sends the software_subject criterion of every procurement to the subject classifier
+// before the common model. A nil classifier leaves the common path alone.
+func WithSubjectFirst(classifier SubjectClassifier) QualificationOption {
 	return func(m *QualificationManager) {
-		if classifier != nil && percent > 0 {
-			m.subject, m.subjectPercent = classifier, percent
+		if classifier != nil {
+			m.subject = classifier
 		}
 	}
 }
 
-// WithSubjectSecondStage adds the second stage to the subject-first canary. It runs only for lots
+// WithSubjectSecondStage adds the second stage to the subject-first cascade. It runs only for lots
 // the first stage accepted as software, before the common recheck, and never excludes a lot: a
 // "no" it gives (with an accepted quote) is a dispute and sends the lot to the common path with
 // documents. It works only together with WithSubjectFirst; a nil verifier changes nothing.
@@ -89,7 +87,7 @@ func WithSubjectSecondStage(verifier SubjectVerifier) QualificationOption {
 }
 
 // WithCommonCallTimeout sets the timeout of the common model call, used to size the lease budget
-// of the canary; it defaults to 75 s like the NeuralProxy default.
+// of the cascade; it defaults to 75 s like the NeuralProxy default.
 func WithCommonCallTimeout(timeout time.Duration) QualificationOption {
 	return func(m *QualificationManager) {
 		if timeout > 0 {
@@ -148,7 +146,7 @@ func (m *QualificationManager) qualify(
 	decisions := make([]entities.QualificationAdmission, 0, len(scoped))
 	texts := make(map[string]qualification.DocumentText)
 	failed := false
-	var skip *lotsSkip // reported once per procurement, by the first lot that reaches the canary check
+	var skip *lotsSkip // reported once per procurement, by the first lot that reaches the cascade check
 	if len(scoped) > subjectFirstMaxLots {
 		skip = &lotsSkip{lots: len(scoped)}
 	}
@@ -184,10 +182,10 @@ func (m *QualificationManager) qualifyScoped(
 	if len(unit.Documents) == 0 && initial.State == entities.QualificationExcluded {
 		return initial, false
 	}
-	if skip != nil && !skip.logged && m.subject != nil && qualification.InCanary(unit.Key, m.subjectPercent) {
+	if skip != nil && !skip.logged && m.subject != nil {
 		skip.logged = true
 		m.log.InfoContext(ctx, "qualification subject skipped",
-			append(m.canaryAttrs(unit.Key, ""), slog.String("reason", "lots"), slog.Int("lots", skip.lots),
+			append(m.cascadeAttrs(unit.Key, ""), slog.String("reason", "lots"), slog.Int("lots", skip.lots),
 				slog.Int("limit", subjectFirstMaxLots), slog.String("path", "common"))...)
 	}
 	docs, ok := m.extractDocuments(ctx, unit, texts)
@@ -211,7 +209,7 @@ func (m *QualificationManager) assessEvidence(
 		return true
 	}
 	ok := true
-	canary := subjectAllowed && m.subject != nil && qualification.InCanary(key, m.subjectPercent)
+	cascade := subjectAllowed && m.subject != nil
 	for i := range facts.Conditions {
 		if ctx.Err() != nil {
 			describeUnknown(facts, entities.QualificationModelError, " Истёкло время на проверку закупки.")
@@ -229,17 +227,17 @@ func (m *QualificationManager) assessEvidence(
 		request := qualification.ModelRequest{Evidence: evidence, Criteria: []string{check.Code}, LotID: facts.LotID}
 		// A lot with no title, positions or description has nothing for the subject classifier:
 		// it takes the previous path (common model with documents).
-		if canary && check.Code == entities.QualificationSoftware {
+		if cascade && check.Code == entities.QualificationSoftware {
 			if handled, subjectOK := m.trySubject(ctx, facts, i, unit, request); handled {
 				ok = subjectOK && ok
 				continue
 			}
 		}
-		path := "control"
-		if canary {
-			path = "canary-common"
+		path := "common"
+		if cascade {
+			path = "cascade-common"
 		}
-		ok = m.assessCommon(ctx, facts, i, request, append(m.canaryAttrs(key, facts.LotID),
+		ok = m.assessCommon(ctx, facts, i, request, append(m.cascadeAttrs(key, facts.LotID),
 			slog.String("path", path), slog.String("criterion", check.Code))) && ok
 	}
 	return ok
@@ -251,7 +249,7 @@ func needsModel(check entities.QualificationCheck, facts entities.QualificationF
 		(check.Code != entities.QualificationSoftware || !facts.MixedSubject)
 }
 
-// trySubject runs the short call for a canary lot when the lot has text to read and the lease
+// trySubject runs the short call for a cascade lot when the lot has text to read and the lease
 // budget allows; otherwise it reports false and the lot takes the common path.
 func (m *QualificationManager) trySubject(
 	ctx context.Context, facts *entities.QualificationFacts, index int, unit entities.QualificationInput,
@@ -261,13 +259,13 @@ func (m *QualificationManager) trySubject(
 	subjectEvidence := qualification.SubjectEvidence(request.Evidence, unit.Card, unit.CardVersion)
 	if !qualification.HasSubjectText(subjectEvidence, facts.LotID) {
 		m.log.InfoContext(ctx, "qualification subject skipped",
-			append(m.canaryAttrs(unit.Key, facts.LotID), slog.String("reason", "no_subject_text"),
+			append(m.cascadeAttrs(unit.Key, facts.LotID), slog.String("reason", "no_subject_text"),
 				slog.String("path", "common"))...)
 		return false, false
 	}
 	if deadline, has := ctx.Deadline(); has && time.Until(deadline) < m.callBudget() {
 		m.log.InfoContext(ctx, "qualification subject skipped",
-			append(m.canaryAttrs(unit.Key, facts.LotID), slog.String("reason", "budget"),
+			append(m.cascadeAttrs(unit.Key, facts.LotID), slog.String("reason", "budget"),
 				slog.Duration("left", time.Until(deadline)), slog.String("path", "common"))...)
 		return false, false
 	}
@@ -299,14 +297,13 @@ func callTimeout(info qualification.SubjectInfo) time.Duration {
 	return info.CallTimeout
 }
 
-func (m *QualificationManager) canaryAttrs(key entities.ProcurementKey, lot string) []any {
+func (m *QualificationManager) cascadeAttrs(key entities.ProcurementKey, lot string) []any {
 	return []any{
 		slog.String("key", key.Source+":"+key.ExternalID), slog.String("lot", lot),
-		slog.Int("group", qualification.CanaryGroup(key)), slog.Int("percent", m.subjectPercent),
 	}
 }
 
-// assessCommon asks the common model; extra log attributes mark a canary recheck.
+// assessCommon asks the common model; extra log attributes mark a cascade recheck.
 func (m *QualificationManager) assessCommon(
 	ctx context.Context, facts *entities.QualificationFacts, index int, request qualification.ModelRequest,
 	extra []any,
@@ -327,7 +324,7 @@ func (m *QualificationManager) assessCommon(
 	return true
 }
 
-// assessSubject runs the subject-first call for the canary and logs its outcome:
+// assessSubject runs the subject-first call of the cascade and logs its outcome:
 // verdict, mixed, accepted (the quote passed verification), veto (signs of software in sources).
 func (m *QualificationManager) assessSubject(
 	ctx context.Context, facts *entities.QualificationFacts, index int, key entities.ProcurementKey,
@@ -345,7 +342,6 @@ func (m *QualificationManager) assessSubject(
 		slog.Any("prompt_tokens", usage.PromptTokens), slog.Any("completion_tokens", usage.CompletionTokens),
 		slog.Any("cached_tokens", usage.CachedTokens), slog.Any("cost", usage.Cost),
 		slog.String("generation_id", usage.GenerationID), slog.String("path", "subject-first"),
-		slog.Int("group", qualification.CanaryGroup(key)), slog.Int("percent", m.subjectPercent),
 		slog.Any("cost_estimate", usage.CostEstimate), slog.Bool("cost_estimated", usage.CostEstimate != nil),
 	}
 	settings := m.subject.Info()
@@ -415,7 +411,7 @@ func (m *QualificationManager) verifySubject(
 ) bool {
 
 	info := m.second.Info()
-	attrs := append(m.canaryAttrs(key, facts.LotID),
+	attrs := append(m.cascadeAttrs(key, facts.LotID),
 		slog.String("pipeline_version", m.version), slog.String("path", "subject-second"),
 		slog.String("subject_second_model", info.Model), slog.String("subject_second_reasoning", info.Reasoning),
 		slog.Int("subject_second_max_tokens", int(info.MaxTokens)), slog.String("subject_second_version", info.Version),
@@ -467,7 +463,7 @@ func (m *QualificationManager) verifySubject(
 
 // recheckSubject sends the subject back to the common model with documents. The lot is checked
 // like any other (needsModel); a "no" is not final while the lot documents are unread; the note
-// is marked so that the canary cohort stays identifiable whatever the verdict is.
+// is marked so that cascade results stay identifiable whatever the verdict is.
 func (m *QualificationManager) recheckSubject(
 	ctx context.Context, facts *entities.QualificationFacts, index int, key entities.ProcurementKey,
 	common qualification.ModelRequest,
@@ -476,7 +472,7 @@ func (m *QualificationManager) recheckSubject(
 	if !needsModel(facts.Conditions[index], *facts) {
 		return true
 	}
-	extra := append(m.canaryAttrs(key, facts.LotID),
+	extra := append(m.cascadeAttrs(key, facts.LotID),
 		slog.String("path", "subject-first-fallback"), slog.String("criterion", entities.QualificationSoftware))
 	ok := m.assessCommon(ctx, facts, index, common, extra)
 	qualification.FinishSubjectFallback(&facts.Conditions[index], common.Evidence, facts.LotID)
