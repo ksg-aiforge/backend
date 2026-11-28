@@ -2,6 +2,7 @@ package qualification
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -155,4 +156,80 @@ func TestSubjectClassifierEstimatesCostFromTokens(t *testing.T) {
 	_, err = NewSubjectClassifier(testChatClient(t, reply), testKey,
 		SubjectSettings{Model: testModel, Reasoning: "low", MaxTokens: 1, PriceInputPer1M: -1})
 	require.Error(t, err)
+}
+
+func TestSubjectFirstInformationSystemIsCheckedInTheQuote(t *testing.T) {
+	for line, want := range map[string]entities.QualificationVerdict{
+		"Услуги по уборке информационного центра":    entities.QualificationNo,
+		"Сопровождение ЕИС":                          entities.QualificationUnknown,
+		"Администрирование АИС закупок":              entities.QualificationUnknown,
+		"Поддержка ГИС и ИС заказчика":               entities.QualificationUnknown,
+		"Сопровождение информационной системы кадры": entities.QualificationUnknown,
+		"Уборка помещений, информационная служба":    entities.QualificationNo,
+	} {
+		check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: line}}, line)
+		require.Equal(t, want, check.Verdict, line)
+	}
+}
+
+func TestSubjectFirstGenericWordsInAllCases(t *testing.T) {
+	for _, title := range []string{
+		"Оказания услуг", "Выполнения работ", "Приобретения товаров", "Услугами и работами", "Работам и услугам",
+		"Закупки товаров", "Поставке продукции",
+	} {
+		check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: title}}, title)
+		require.Equal(t, entities.QualificationUnknown, check.Verdict, title)
+	}
+	// Organisation words are not generic: they are not removed from the subject.
+	for _, title := range []string{"Поставка для нужд учреждения", "Закупка для предприятия", "Услуги организации"} {
+		check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: title}}, title)
+		require.Equal(t, entities.QualificationNo, check.Verdict, title)
+	}
+}
+
+func TestSubjectQuoteTailDropsOnlyQuantityUnits(t *testing.T) {
+	for _, tail := range []string{"(60 шт.)", "(2 т)", "(5 м2)", "(1 пог. м)", "(100 г)", "(3 экз.)", "(1 компл.)", "( 2 л )"} {
+		require.Equal(t, "бумага", cleanSubjectQuote("Бумага "+tail), tail)
+	}
+	for tail, rest := range map[string]string{
+		"(100 лицензий)": "100лицензий", "(12 месяцев)": "12месяцев", "(2 года)": "2года", "(3 тарифа)": "3тарифа",
+		"(шт)": "шт", "(2 штуки)": "2штуки",
+	} {
+		require.Contains(t, cleanSubjectQuote("Подписка "+tail), rest, tail)
+	}
+}
+
+func TestSubjectFirstHeldNoKeepsTheOriginalNote(t *testing.T) {
+	card := entities.ProcurementCard{Lots: []entities.ProcurementLot{{ID: "1"}}}
+	doc := DocumentText{
+		File: entities.QualificationDocument{
+			File:   entities.ProcurementFile{ID: "d", Name: "tz.docx", LotID: "1"},
+			Object: &entities.ProcurementObject{SHA256: "x"},
+		},
+		Limited: true,
+	}
+	set := BuildEvidence(entities.QualificationInput{Card: card, CardVersion: "v"}, []DocumentText{doc})
+	set.Fragments = append(
+		set.Fragments,
+		EvidenceFragment{ID: "e9", Source: cardTitleSource, Text: "Кровельные работы"},
+	)
+	facts := ApplyFindings(unknownSoftware("1"), set, noFinding("e9", "Кровельные работы", "1"))
+	note := facts.Conditions[softwareIndex].Note
+	require.Contains(t, note, subjectFirstNoNote)
+	require.Contains(t, note, "недоступны или прочитаны не полностью")
+	require.Contains(t, note, subjectFirstCohortNote)
+}
+
+func TestSubjectEvidenceSplitsALongLotName(t *testing.T) {
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{Title: "Оказание услуг"},
+		Lots:               []entities.ProcurementLot{{ID: "1", Subject: strings.Repeat("слово ", 600)}},
+	}
+	extended := SubjectEvidence(EvidenceSet{}, card, "v1")
+	require.Greater(t, len(extended.Fragments), 2)
+	for _, fragment := range extended.Fragments {
+		require.LessOrEqual(t, len(fragment.Text), fragmentMaxBytes)
+		require.Equal(t, "1", fragment.LotID)
+		require.Equal(t, lotSubjectSource, fragment.Source)
+	}
 }

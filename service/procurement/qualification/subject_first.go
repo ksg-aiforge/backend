@@ -286,12 +286,23 @@ func SubjectEvidence(set EvidenceSet, card entities.ProcurementCard, version str
 
 		return set
 	}
-	extended := set
-	extended.Fragments = append(slices.Clone(set.Fragments), EvidenceFragment{
-		ID: fmt.Sprintf("e%d", len(set.Fragments)+1), Source: lotSubjectSource, Version: version,
-		LotID: lot.ID, Text: subject,
-	})
+	builder := evidenceBuilder{result: EvidenceSet{
+		Fragments: slices.Clone(set.Fragments), Complete: set.Complete,
+		incompleteDocumentLots: slices.Clone(set.incompleteDocumentLots),
+	}}
+	builder.add(lotSubjectSource, version, lot.ID, subject)
+	extended := builder.result
 	return extended
+}
+
+// FinishSubjectFallback closes the common-path recheck of a canary procurement: a "no" that the
+// common model gave while the lot documents are unread stays unknown, and the note carries the
+// fallback marker so that the cohort can be told from the control whatever the verdict is.
+func FinishSubjectFallback(check *entities.QualificationCheck, evidence EvidenceSet, lotID string) {
+	holdNoForUnreadDocuments(check, evidence, lotID)
+	if !strings.Contains(check.Note, subjectFirstFallbackNote) {
+		check.Note += subjectFirstFallbackNote
+	}
 }
 
 // HasSubjectText reports whether the subject classifier has anything to read for the lot.
@@ -310,12 +321,13 @@ var (
 	subjectQuoteLabel = regexp.MustCompile(
 		`(?i)^[\s\x{00A0}\x{2007}\x{202F}]*(?:название|позиция|лот|предмет процедуры)` +
 			`[\s\x{00A0}\x{2007}\x{202F}]*:[\s\x{00A0}\x{2007}\x{202F}]*`)
-	// Only a recognised quantity suffix is dropped: "(60 шт)", "(2 ед.)", "(1 компл.)";
-	// other brackets, like "(ЕИС Закупки)", name the subject and stay.
+	// Only a recognised quantity suffix is dropped: "(60 шт.)", "(2 ед.)", "(1 компл.)", "(5 м2)";
+	// other brackets, like "(ЕИС Закупки)", "(12 месяцев)", "(100 лицензий)", name the subject and stay.
+	// A unit is matched whole and must stand right before the closing bracket.
 	subjectQuoteTail = regexp.MustCompile(
 		`(?i)[\s\x{00A0}\x{2007}\x{202F}]*\([\s\x{00A0}\x{2007}\x{202F}]*[0-9]+(?:[.,][0-9]+)?` +
-			`[\s\x{00A0}\x{2007}\x{202F}]*(?:шт|ед|компл|комплект|упак|уп|л|мл|кг|г|т|м|м2|м3|пог\.?\s*м|рул|пар|` +
-			`набор|лист|тыс|экз|бут|пач|кор)[а-я]*\.?[\s\x{00A0}\x{2007}\x{202F}]*\)` +
+			`[\s\x{00A0}\x{2007}\x{202F}]*(?:шт|ед|компл|комплект|упак|уп|л|мл|кг|г|т|м|м2|м3|пог\.?\s*м|рул|пар|пара|` +
+			`набор|лист|тыс|экз|бут|пач|кор)\.?[\s\x{00A0}\x{2007}\x{202F}]*\)` +
 			`[\s\x{00A0}\x{2007}\x{202F}]*$`)
 	subjectQuoteSkip = regexp.MustCompile(`[\s\x{00A0}\x{2007}\x{202F}"'«»“”„‘’]+`)
 )
@@ -423,7 +435,7 @@ func matchSubjectLine(
 		compact, usable := prepareLine(fragment, line)
 		if usable && subjectQuoteFits(finding.Verdict, quote, compact) &&
 			(finding.Verdict != entities.QualificationNo ||
-				describesNonSoftwareSubject(stripSubjectQuote(rawQuote), line)) &&
+				describesNonSoftwareSubject(stripSubjectQuote(rawQuote))) &&
 			!subjectNegated(line, quoteText(finding.Verdict, rawQuote)) {
 
 			return line, true
@@ -444,48 +456,14 @@ func quoteText(verdict entities.QualificationVerdict, quote string) string {
 // A "no" quote needs at least one word that is not among them (and not a bare number).
 func genericSubjectWord(word string) bool {
 	switch word {
-	case "оказание",
-		"оказанию",
-		"услуг",
-		"услуги",
-		"услуга",
-		"услугу",
-		"выполнение",
-		"выполнению",
-		"работ",
-		"работы",
-		"работа",
-		"поставка",
-		"поставки",
-		"поставку",
-		"товар",
-		"товара",
-		"товаров",
-		"товары",
-		"продукции",
-		"продукция",
-		"закупка",
-		"закупки",
-		"приобретение",
-		"для",
-		"нужд",
-		"нужды",
-		"по",
-		"на",
-		"и",
-		"в",
-		"из",
-		"года",
-		"год",
-		"г",
-		"лот",
-		"лота",
-		"заказчика",
-		"организации",
-		"учреждения",
-		"предприятия",
-		"разовая",
-		"разовой":
+	case "оказание", "оказания", "оказанию", "оказанием", "услуг", "услуги", "услуга", "услугу", "услуге",
+		"услугам", "услугами", "услугах", "выполнение", "выполнения", "выполнению", "выполнением",
+		"работ", "работы", "работа", "работу", "работам", "работами", "работах", "поставка", "поставки",
+		"поставку", "поставке", "поставкой", "товар", "товара", "товаров", "товары", "товару", "товарам",
+		"товарами", "товарах", "продукции", "продукция", "продукцию", "продукцией", "закупка", "закупки",
+		"закупку", "закупке", "закупок", "приобретение", "приобретения", "приобретению", "приобретением",
+		"для", "нужд", "нужды", "по", "на", "и", "в", "из", "года", "год", "г", "лот", "лота", "заказчика",
+		"разовая", "разовой":
 		return true
 	default:
 		return false
@@ -502,10 +480,14 @@ func hasSubjectWord(loose string) bool {
 	return false
 }
 
-// describesNonSoftwareSubject screens the quoted line: a general title or an information
-// system (support of "информационной системы" is software) does not prove a non-software subject.
-func describesNonSoftwareSubject(quote, line string) bool {
-	return hasSubjectWord(subjectLoose(quote)) && !strings.Contains(subjectLoose(line), "информационн")
+var informationSystemWords = regexp.MustCompile(`(?:^| )(?:информационн\S* систем\S*|ис|еис|аис|гис)(?: |$)`)
+
+// describesNonSoftwareSubject screens the quote itself: a general title or an information system
+// (the phrase "информационная система" or the words ИС, ЕИС, АИС, ГИС) does not prove a
+// non-software subject. "Информационный центр" is not a system.
+func describesNonSoftwareSubject(quote string) bool {
+	loose := subjectLoose(quote)
+	return hasSubjectWord(loose) && !informationSystemWords.MatchString(loose)
 }
 
 func subjectQuoteFits(verdict entities.QualificationVerdict, quote, line string) bool {

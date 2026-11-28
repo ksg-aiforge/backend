@@ -108,8 +108,7 @@ func holdNoForUnreadDocuments(check *entities.QualificationCheck, evidence Evide
 	}
 	check.Verdict = entities.QualificationUnknown
 	check.ReasonCode = entities.QualificationIncompleteSource
-	check.Note = "Название и позиции лота указывают на предмет вне категории ПО. " +
-		"Документы лота недоступны или прочитаны не полностью, ответ требует проверки."
+	check.Note += " Документы лота недоступны или прочитаны не полностью, ответ требует проверки."
 }
 
 func incompleteDocumentsFor(evidence EvidenceSet, lotID string) bool {
@@ -321,8 +320,10 @@ const (
 	// subjectFirstCohortNote marks every unaccepted subject-first outcome so that the canary
 	// cohort can be told from the control by note.
 	subjectFirstCohortNote = " Предмет проверен моделью по названию и позициям."
-	subjectFirstYesNote    = "Модель определила предмет как ПО по названию и позициям."
-	subjectFirstNoNote     = "Модель определила предмет вне категории ПО по названию и позициям."
+	// subjectFirstFallbackNote marks a canary procurement rechecked by the common model with documents.
+	subjectFirstFallbackNote = " Предмет перепроверен по документам после короткого вызова."
+	subjectFirstYesNote      = "Модель определила предмет как ПО по названию и позициям."
+	subjectFirstNoNote       = "Модель определила предмет вне категории ПО по названию и позициям."
 )
 
 func subjectFirstNote(verdict entities.QualificationVerdict) string {
