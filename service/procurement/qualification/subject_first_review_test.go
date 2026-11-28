@@ -160,12 +160,15 @@ func TestSubjectClassifierEstimatesCostFromTokens(t *testing.T) {
 
 func TestSubjectFirstInformationSystemIsCheckedInTheQuote(t *testing.T) {
 	for line, want := range map[string]entities.QualificationVerdict{
-		"Услуги по уборке информационного центра":    entities.QualificationNo,
-		"Сопровождение ЕИС":                          entities.QualificationUnknown,
-		"Администрирование АИС закупок":              entities.QualificationUnknown,
-		"Поддержка ГИС и ИС заказчика":               entities.QualificationUnknown,
-		"Сопровождение информационной системы кадры": entities.QualificationUnknown,
-		"Уборка помещений, информационная служба":    entities.QualificationNo,
+		"Услуги по уборке информационного центра":           entities.QualificationNo,
+		"Сопровождение ЕИС":                                 entities.QualificationUnknown,
+		"Администрирование АИС закупок":                     entities.QualificationUnknown,
+		"Поддержка ГИС и ИС заказчика":                      entities.QualificationUnknown,
+		"Сопровождение информационной системы кадры":        entities.QualificationUnknown,
+		"Уборка помещений, информационная служба":           entities.QualificationNo,
+		"Сопровождение информационно-аналитической системы": entities.QualificationUnknown,
+		"Эксплуатация информационно-справочные системы":     entities.QualificationUnknown,
+		"Развитие информационной аналитической системы":     entities.QualificationUnknown,
 	} {
 		check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: line}}, line)
 		require.Equal(t, want, check.Verdict, line)
@@ -180,11 +183,16 @@ func TestSubjectFirstGenericWordsInAllCases(t *testing.T) {
 		check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: title}}, title)
 		require.Equal(t, entities.QualificationUnknown, check.Verdict, title)
 	}
-	// Organisation words are not generic: they are not removed from the subject.
+	// "для нужд X" names no subject: organisation words are general (recall first, round 10).
 	for _, title := range []string{"Поставка для нужд учреждения", "Закупка для предприятия", "Услуги организации"} {
 		check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: title}}, title)
-		require.Equal(t, entities.QualificationNo, check.Verdict, title)
+		require.Equal(t, entities.QualificationUnknown, check.Verdict, title)
 	}
+	check := noVerdictFor(
+		[]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: "Поставка бумаги для нужд учреждения"}},
+		"Поставка бумаги для нужд учреждения",
+	)
+	require.Equal(t, entities.QualificationNo, check.Verdict)
 }
 
 func TestSubjectQuoteTailDropsOnlyQuantityUnits(t *testing.T) {

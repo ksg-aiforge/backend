@@ -463,7 +463,7 @@ func genericSubjectWord(word string) bool {
 		"товарами", "товарах", "продукции", "продукция", "продукцию", "продукцией", "закупка", "закупки",
 		"закупку", "закупке", "закупок", "приобретение", "приобретения", "приобретению", "приобретением",
 		"для", "нужд", "нужды", "по", "на", "и", "в", "из", "года", "год", "г", "лот", "лота", "заказчика",
-		"разовая", "разовой":
+		"организации", "учреждения", "предприятия", "разовая", "разовой":
 		return true
 	default:
 		return false
@@ -480,7 +480,9 @@ func hasSubjectWord(loose string) bool {
 	return false
 }
 
-var informationSystemWords = regexp.MustCompile(`(?:^| )(?:информационн\S* систем\S*|ис|еис|аис|гис)(?: |$)`)
+var informationSystemWords = regexp.MustCompile(
+	`(?:^| )(?:информационн\S*(?: \S+){0,2} систем\S*|ис|еис|аис|гис)(?: |$)`,
+)
 
 // describesNonSoftwareSubject screens the quote itself: a general title or an information system
 // (the phrase "информационная система" or the words ИС, ЕИС, АИС, ГИС) does not prove a
