@@ -23,6 +23,7 @@ type Config struct {
 	SecretAccessKeyFile string `yaml:"secretAccessKeyFile"`
 	Bucket              string `yaml:"bucket"`
 	UseSSL              bool   `yaml:"useSsl"`
+	ReadinessProbeKey   string `yaml:"readinessProbeKey"`
 }
 
 type Client struct {

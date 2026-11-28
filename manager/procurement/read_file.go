@@ -2,13 +2,14 @@ package procurement
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 )
 
 func (m *TenderReadManager) GetFile(
-	ctx context.Context, now time.Time, id, fileID string,
+	ctx context.Context, _ time.Time, id, fileID string,
 ) (entities.TenderReadFile, bool, error) {
 
 	key, lot, err := tenderID(id)
@@ -19,11 +20,15 @@ func (m *TenderReadManager) GetFile(
 	var files []entities.TenderReadFile
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
 		files = nil
-		procedure, found, readErr := m.store.ReadTenderProcedure(txCtx, key, m.settings, now)
+		procedure, found, readErr := m.store.ReadTenderFileAccess(txCtx, key, m.settings)
 		if readErr != nil || !found {
 			return readErr
 		}
-		if _, visible := tenderSummaryForLot(procedure, m.settings.QualificationVersion, lot, now); !visible {
+		admissions := tenderVisibleAdmissions(procedure, m.settings.QualificationVersion)
+		visible := slices.ContainsFunc(admissions, func(admission entities.QualificationAdmission) bool {
+			return admission.LotID == lot
+		})
+		if !visible {
 			return nil
 		}
 		files, readErr = m.store.ReadTenderFiles(txCtx, key, lot, fileID)
@@ -37,21 +42,39 @@ func (m *TenderReadManager) GetFile(
 
 func tenderFiles(card entities.ProcurementCard, lot string, rows []entities.TenderReadFile) []TenderFile {
 	files := make([]TenderFile, 0, max(len(rows), len(card.Files)))
-	if len(rows) == 0 {
-		for _, file := range fixtureFiles(card, lot) {
-			files = append(files, TenderFile{Name: file.Name, URL: file.URL})
-		}
-		return files
+	byIdentity := make(map[string]int, len(rows))
+	for i, row := range rows {
+		byIdentity[entities.ProcurementFileIdentity(row.File)] = i
 	}
-	for _, row := range rows {
-		file := TenderFile{
-			ID: row.FileKey, Name: row.File.Name, URL: row.File.URL, OriginalHash: row.OriginalHash,
-			PreviewState: row.PreviewState, HasOriginal: row.Original != nil,
+	used := make([]bool, len(rows))
+	for _, file := range card.Files {
+		if file.LotID != "" && file.LotID != lot {
+			continue
 		}
-		if row.Original != nil && row.Original.DownloadName != "" {
-			file.Name = row.Original.DownloadName
+		i, found := byIdentity[entities.ProcurementFileIdentity(file)]
+		if !found {
+			files = append(files, TenderFile{Name: file.Name, URL: file.URL})
+		} else if !used[i] {
+			files = append(files, projectTenderFile(rows[i]))
+			used[i] = true
 		}
-		files = append(files, file)
+	}
+	// Partial source snapshots can retain active files absent from the latest card.
+	for i, row := range rows {
+		if !used[i] {
+			files = append(files, projectTenderFile(row))
+		}
 	}
 	return files
+}
+
+func projectTenderFile(row entities.TenderReadFile) TenderFile {
+	file := TenderFile{
+		ID: row.FileKey, Name: row.File.Name, URL: row.File.URL, OriginalHash: row.OriginalHash,
+		PreviewState: row.PreviewState, HasOriginal: row.Original != nil,
+	}
+	if row.Original != nil && row.Original.DownloadName != "" {
+		file.Name = row.Original.DownloadName
+	}
+	return file
 }

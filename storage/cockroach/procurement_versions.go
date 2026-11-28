@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
-	"strings"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/storage"
@@ -100,7 +98,7 @@ func encodeCard(card entities.ProcurementCard) (string, []byte, error) {
 	version.UpdatedAt = nil
 	version.Files = slices.Clone(card.Files)
 	for i := range version.Files {
-		version.Files[i].URL = unsignedURL(version.Files[i].URL)
+		version.Files[i].URL = entities.UnsignedProcurementURL(version.Files[i].URL)
 	}
 
 	canonical, err := json.Marshal(version)
@@ -113,27 +111,6 @@ func encodeCard(card entities.ProcurementCard) (string, []byte, error) {
 	}
 
 	return fingerprint(canonical), data, nil
-}
-
-func unsignedURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	values := u.Query()
-	for key := range values {
-		normalized := strings.ToLower(key)
-		switch {
-		case strings.HasPrefix(normalized, "x-amz-"),
-			strings.HasPrefix(normalized, "x-goog-"),
-			normalized == "signature", normalized == "expires", normalized == "token":
-			values.Del(key)
-		}
-	}
-	u.RawQuery = values.Encode()
-	u.Fragment = ""
-
-	return u.String()
 }
 
 func (s *Storage) saveCardVersion(
@@ -277,7 +254,8 @@ func (s *Storage) saveFile(
 		if err = json.Unmarshal(stored.File, &previous); err != nil {
 			return fmt.Errorf("decoding stored procurement attachment: %w", err)
 		}
-		changed = !stored.Active || file.Name != previous.Name || unsignedURL(file.URL) != unsignedURL(previous.URL) ||
+		urlChanged := entities.UnsignedProcurementURL(file.URL) != entities.UnsignedProcurementURL(previous.URL)
+		changed = !stored.Active || file.Name != previous.Name || urlChanged ||
 			!samePublication(file, previous)
 	}
 

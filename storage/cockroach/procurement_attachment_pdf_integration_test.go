@@ -91,6 +91,30 @@ func TestAttachmentPDFBackfill(t *testing.T) {
 	require.NotNil(t, files[0].Original)
 }
 
+func TestAttachmentPDFBackfillRemovesInactiveWork(t *testing.T) {
+	db := procurementTestStore(t)
+	inactiveKey, inactiveFile := preparePDFTestFile(t, db)
+	activeKey, activeFile := preparePDFTestFile(t, db)
+	savePDFTestOriginal(t, db, inactiveKey, inactiveFile, "a")
+	savePDFTestOriginal(t, db, activeKey, activeFile, "b")
+	ctx := t.Context()
+
+	// The old writer deactivated the file without clearing the PDF stage.
+	_, err := db.db.ExecContext(ctx, `
+		UPDATE procurement_file SET active=false WHERE (source,external_id,file_key)=($1,$2,$3)
+	`, inactiveKey.Source, inactiveKey.ExternalID, inactiveFile)
+	require.NoError(t, err)
+	for range 2 {
+		_, err = db.EnqueueMissingProcurementAttachmentPDFs(ctx, 100)
+		require.NoError(t, err)
+	}
+	var remaining []string
+	require.NoError(t, db.db.SelectContext(ctx, &remaining, `
+		SELECT source FROM procurement_work WHERE stage='attachment_pdf' AND source IN ($1,$2)
+	`, inactiveKey.Source, activeKey.Source))
+	require.Equal(t, []string{activeKey.Source}, remaining)
+}
+
 func TestTenderFileReadScope(t *testing.T) {
 	db := procurementTestStore(t)
 	key, commonKey := preparePDFTestFile(t, db)

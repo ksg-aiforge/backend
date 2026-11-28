@@ -43,6 +43,9 @@ func (s *Storage) enqueueAttachmentPDF(ctx context.Context, key entities.Procure
 func (s *Storage) EnqueueMissingProcurementAttachmentPDFs(ctx context.Context, limit int) (int, error) {
 	var count int64
 	err := s.RunInTx(ctx, func(ctx context.Context) error {
+		if err := s.removeInactiveAttachmentPDFWork(ctx, limit); err != nil {
+			return err
+		}
 		result, err := s.connection(ctx).ExecContext(ctx, `
 			INSERT INTO procurement_work (source,external_id,stage,file_key,pdf_source_hash,retry_at)
 			SELECT f.source,f.external_id,'attachment_pdf',f.file_key,v.hash,now()
@@ -61,6 +64,26 @@ func (s *Storage) EnqueueMissingProcurementAttachmentPDFs(ctx context.Context, l
 		return err
 	})
 	return int(count), err
+}
+
+func (s *Storage) removeInactiveAttachmentPDFWork(ctx context.Context, limit int) error {
+	_, err := s.connection(ctx).ExecContext(ctx, `
+		WITH inactive AS (
+			SELECT w.source,w.external_id,w.file_key
+			FROM procurement_work w
+			WHERE w.stage='attachment_pdf' AND NOT EXISTS (
+				SELECT 1 FROM procurement_file f
+				WHERE (f.source,f.external_id,f.file_key)=(w.source,w.external_id,w.file_key) AND f.active
+			)
+			ORDER BY w.source,w.external_id,w.file_key LIMIT $1
+		)
+		DELETE FROM procurement_work w USING inactive
+		WHERE (w.source,w.external_id,w.stage,w.file_key)=(inactive.source,inactive.external_id,'attachment_pdf',inactive.file_key)
+	`, limit)
+	if err != nil {
+		return fmt.Errorf("clearing inactive attachment PDF work: %w", err)
+	}
+	return nil
 }
 
 func (s *Storage) claimAttachmentPDF(

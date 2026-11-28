@@ -21,10 +21,8 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/pkg/health"
 	"git.limits.run/ksg/ai_forge/backend/pkg/metricserver"
 	appRuntime "git.limits.run/ksg/ai_forge/backend/pkg/runtime"
-	"git.limits.run/ksg/ai_forge/backend/pkg/s3"
 	transport "git.limits.run/ksg/ai_forge/backend/server"
 	storage "git.limits.run/ksg/ai_forge/backend/storage/cockroach"
-	s3Storage "git.limits.run/ksg/ai_forge/backend/storage/s3"
 
 	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/agent"
 )
@@ -57,12 +55,9 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("loading tender read settings: %w", err)
 	}
-	var objects transport.TenderObjectReader
-	if config.S3 != nil {
-		objects, err = tenderObjectReader(config.S3)
-		if err != nil {
-			return err
-		}
+	objects, readinessChecks, err := tenderFileStorage(config.S3)
+	if err != nil {
+		return err
 	}
 	database, err := cockroach.New(ctx, config.Cockroach, log)
 	if err != nil {
@@ -115,7 +110,7 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 		appRuntime.Logger[appRuntime.Group](log),
 		appRuntime.Services[appRuntime.Group](
 			apiService,
-			health.NewServer(config.Health, log, database.DB),
+			health.NewServer(config.Health, log, database.DB, readinessChecks...),
 			metricserver.NewServer(config.Metrics, log, registry),
 		),
 	)
@@ -133,17 +128,6 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 		return fmt.Errorf("running tender API: %w", err)
 	}
 	return nil
-}
-
-func tenderObjectReader(config *s3.Config) (transport.TenderObjectReader, error) {
-	if config.AccessKeyIDFile == "" || config.SecretAccessKeyFile == "" {
-		return nil, errors.New("tender file storage requires S3 reader credential files")
-	}
-	client, err := s3.New(config)
-	if err != nil {
-		return nil, fmt.Errorf("configuring tender file storage: %w", err)
-	}
-	return s3Storage.NewProcurementReader(client), nil
 }
 
 type legacyTenderAnalysisReconciler interface {

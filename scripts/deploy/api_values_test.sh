@@ -57,6 +57,16 @@ def validate(node, path="document"):
 
 for index, document in enumerate(yaml.safe_load_all(open(sys.argv[1], encoding="utf-8"))):
     validate(document, f"document[{index}]")
+    if document and document.get("kind") == "Deployment":
+        pod = document["spec"]["template"]["spec"]
+        container = next(item for item in pod["containers"] if item["name"] == "ai-forge-api")
+        volume = next(item for item in pod["volumes"] if item["name"] == "procurement-s3-credentials")
+        assert volume["secret"]["secretName"] == "ai-forge-procurement-s3-reader"
+        assert {item["key"]: item["path"] for item in volume["secret"]["items"]} == {
+            "accessKeyId": "accessKeyId", "secretAccessKey": "secretAccessKey"
+        }
+        mount = next(item for item in container["volumeMounts"] if item["name"] == volume["name"])
+        assert mount["mountPath"] == "/var/run/ai-forge/procurement-s3" and mount["readOnly"] is True
 PYTHON
 [[ $(grep -c '^kind: Deployment$' "$fixture/all.yaml") == 1 ]]
 [[ $(grep -c '^kind: Service$' "$fixture/all.yaml") == 1 ]]

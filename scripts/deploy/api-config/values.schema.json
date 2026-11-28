@@ -12,11 +12,12 @@
     },
     "s3": {
       "type": "object",
-      "required": ["endpoint", "bucket"],
+      "required": ["endpoint", "bucket", "readinessProbeKey"],
       "properties": {
         "endpoint": {"type": "string", "minLength": 1},
         "bucket": {"type": "string", "minLength": 1},
-        "useSsl": {"type": "boolean"}
+        "useSsl": {"type": "boolean"},
+        "readinessProbeKey": {"type": "string", "pattern": "^sha256/[0-9a-f]{64}$"}
       }
     },
     "cockroach": {

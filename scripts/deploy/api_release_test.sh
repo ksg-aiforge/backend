@@ -36,6 +36,9 @@ cat >"$fixture/bin/kubectl" <<'MOCK'
 set -euo pipefail
 [[ "$1 $2" == '--namespace ai-forge' ]]
 shift 2
+for arg in "$@"; do
+  [[ $arg != --request-timeout* ]] || exit 1
+done
 printf '%s\n' "$*" >>"$API_RELEASE_TEST_FIXTURE/kubectl.calls"
 case "$1 $2" in
   'rollout status')
@@ -82,6 +85,13 @@ case "$1 $2" in
       exit 1
     fi
     ;;
+  'get --raw')
+    [[ ${HEALTH_READY:-true} != false ]] || exit 1
+    if [[ ${HEALTH_READY:-true} == retry ]]; then
+      [[ $(grep -c '^get --raw ' "$API_RELEASE_TEST_FIXTURE/kubectl.calls") == 2 ]] || exit 1
+    fi
+    printf '%s\n' "${HEALTH_BODY:-ok}"
+    ;;
   'get ingress')
     jq -n \
       --arg host "${LIVE_HOST:-api.softline.ksg.rocks}" \
@@ -96,7 +106,19 @@ case "$1 $2" in
     ;;
 esac
 MOCK
-chmod +x "$fixture/bin/git" "$fixture/bin/helm" "$fixture/bin/kubectl"
+cat >"$fixture/bin/timeout" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1 $2" == "10 kubectl" ]]
+printf '%s\n' "$*" >>"$API_RELEASE_TEST_FIXTURE/timeout.calls"
+shift
+exec "$@"
+MOCK
+cat >"$fixture/bin/sleep" <<'MOCK'
+#!/usr/bin/env bash
+[[ $1 == 10 ]]
+MOCK
+chmod +x "$fixture/bin/git" "$fixture/bin/helm" "$fixture/bin/kubectl" "$fixture/bin/sleep" "$fixture/bin/timeout"
 
 run() { (cd -- "$fixture" && bash "$script"); }
 no_helm_call() { [[ ! -s "$fixture/helm.calls" ]]; }
@@ -110,6 +132,7 @@ grep -Fq -- "--set-string image.tag=$DOCKER_TAG" "$fixture/helm.calls"
 if grep -Fq -- "--set-string image.tag=$DOCKER_TAG@" "$fixture/helm.calls"; then exit 1; fi
 grep -Fq -- "--set-string volumes[0].configMap.name=$API_CONFIG_NAME" "$fixture/helm.calls"
 grep -Fqx 'rollout status deployment/ai-forge-api --timeout=5m' "$fixture/kubectl.calls"
+grep -Fqx '10 kubectl --namespace ai-forge get --raw /api/v1/namespaces/ai-forge/services/ai-forge-api:health/proxy/health/ready' "$fixture/timeout.calls"
 
 reset_calls
 if REMOTE_SHA=ffffffffffffffffffffffffffffffffffffffff run; then exit 1; fi
@@ -130,6 +153,12 @@ if CURRENT_IMAGE_ID="$repo@sha256:ffffffffffffffffffffffffffffffffffffffffffffff
 if SERVICE_AVAILABLE=false run; then exit 1; fi
 if LIVE_HOST=wrong.example.invalid run; then exit 1; fi
 if LIVE_ISSUER=wrong-issuer run; then exit 1; fi
+if HEALTH_READY=false run; then exit 1; fi
+if HEALTH_BODY=unexpected run; then exit 1; fi
+
+reset_calls
+HEALTH_READY=retry run
+[[ $(grep -c '^get --raw ' "$fixture/kubectl.calls") == 2 ]]
 
 python3 - "$root/.gitlab-ci.yml" <<'PYTHON'
 import sys

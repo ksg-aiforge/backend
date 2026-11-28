@@ -23,9 +23,15 @@ read_image() {
   [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'invalid image digest artifact'
 }
 
+read_api_ready() {
+  # Keep kubectl's in-cluster config fallback enabled.
+  timeout 10 kubectl --namespace "$NAMESPACE" get --raw \
+    "/api/v1/namespaces/$NAMESPACE/services/ai-forge-api:health/proxy/health/ready"
+}
+
 verify_release() {
   local image=$1 digest=$2 deployment deployment_uid revision replica_sets current_rs
-  local current_rs_name current_rs_uid pods service ingress
+  local current_rs_name current_rs_uid pods service ingress ready
   kubectl --namespace "$NAMESPACE" rollout status deployment/ai-forge-api --timeout="$HELM_TIMEOUT"
   deployment=$(kubectl --namespace "$NAMESPACE" get deployment ai-forge-api -o json) ||
     fail 'API Deployment is unavailable'
@@ -87,6 +93,12 @@ verify_release() {
     any(.spec.tls[];
       .secretName == "api-softline-ksg-rocks-tls" and (.hosts | index("api.softline.ksg.rocks") != null))
   ' <<<"$ingress" >/dev/null || fail 'API Ingress identity mismatch'
+
+  if ! ready=$(read_api_ready); then
+    sleep 10
+    ready=$(read_api_ready) || fail 'API readiness check is unavailable'
+  fi
+  [[ $ready == ok ]] || fail 'API readiness response mismatch'
 }
 
 [[ ${NAMESPACE:-} == ai-forge ]] || fail 'namespace must be ai-forge'

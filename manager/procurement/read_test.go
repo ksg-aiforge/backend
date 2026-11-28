@@ -61,6 +61,13 @@ func (s *tenderReadStore) ReadTenderProcedure(
 	return entities.ProcurementReadProcedure{}, false, nil
 }
 
+func (s *tenderReadStore) ReadTenderFileAccess(
+	ctx context.Context, key entities.ProcurementKey, settings entities.ProcurementFixtureSettings,
+) (entities.ProcurementReadProcedure, bool, error) {
+
+	return s.ReadTenderProcedure(ctx, key, settings, time.Time{})
+}
+
 func (s *tenderReadStore) ReadTenderListPage(
 	_ context.Context,
 	request entities.TenderListPageRequest,

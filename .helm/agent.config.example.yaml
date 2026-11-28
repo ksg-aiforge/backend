@@ -11,6 +11,7 @@ s3:
   endpoint: s3.example.invalid
   bucket: ai-forge
   useSsl: true
+  readinessProbeKey: sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   accessKeyId: ""
   secretAccessKey: ""
 

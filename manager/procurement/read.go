@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +37,11 @@ type TenderReadStore interface {
 		entities.ProcurementKey,
 		entities.ProcurementFixtureSettings,
 		time.Time,
+	) (entities.ProcurementReadProcedure, bool, error)
+	ReadTenderFileAccess(
+		context.Context,
+		entities.ProcurementKey,
+		entities.ProcurementFixtureSettings,
 	) (entities.ProcurementReadProcedure, bool, error)
 	ReadTenderFiles(context.Context, entities.ProcurementKey, string, string) ([]entities.TenderReadFile, error)
 	ReadTenderListPage(context.Context, entities.TenderListPageRequest) (entities.TenderListPage, error)
@@ -515,6 +521,24 @@ func tenderSummaries(
 	now time.Time,
 ) []TenderSummary {
 
+	admissions := tenderVisibleAdmissions(procedure, qualificationVersion)
+	if admissions == nil {
+		return nil
+	}
+	items := make([]TenderSummary, 0, len(admissions))
+	for _, admission := range admissions {
+		item, ok := makeTenderSummary(procedure, qualificationVersion, admission, now)
+		if ok {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+func tenderVisibleAdmissions(
+	procedure entities.ProcurementReadProcedure, qualificationVersion string,
+) []entities.QualificationAdmission {
+
 	if procedure.Card.Status != entities.ProcurementStatusOpen &&
 		procedure.Card.Status != entities.ProcurementStatusUnknown {
 
@@ -533,20 +557,10 @@ func tenderSummaries(
 			Conditions:      pendingAdmissionConditions(),
 		}}
 	}
-	items := make([]TenderSummary, 0, len(admissions))
-	for _, admission := range admissions {
-		pending := procedure.QualificationPending || procedure.CardChanged || procedure.CardUnavailable ||
-			(qualificationVersion != "" && procedure.QualificationVersion != qualificationVersion) ||
-			admission.EvaluationState == entities.QualificationEvaluationPending
-		if admission.State == entities.QualificationExcluded && !pending {
-			continue
-		}
-		item, ok := makeTenderSummary(procedure, qualificationVersion, admission, now)
-		if ok {
-			items = append(items, item)
-		}
-	}
-	return items
+	return slices.DeleteFunc(slices.Clone(admissions), func(admission entities.QualificationAdmission) bool {
+		return admission.State == entities.QualificationExcluded &&
+			!tenderQualificationPending(procedure, qualificationVersion, admission)
+	})
 }
 
 func tenderSummaryForLot(
