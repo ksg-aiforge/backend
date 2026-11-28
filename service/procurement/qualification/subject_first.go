@@ -446,18 +446,56 @@ func subjectNameCitationsReason(finding ModelFinding, set EvidenceSet) ([]entiti
 // all positions and their descriptions). A line is read in its own context: a name line shows
 // every sign, a description line only the strong ones (see markerContext).
 func lotTextHasMarker(set EvidenceSet, lotID string) bool {
+	_, _, found := lotTextMarker(set, lotID)
+	return found
+}
+
+// lotTextMarker is lotTextHasMarker that also names the first sign found: its kind and the place
+// of the line (markerPlace*). It carries no text of the lot.
+func lotTextMarker(set EvidenceSet, lotID string) (string, string, bool) {
 	for _, fragment := range subjectFragments(set, lotID) {
 		for i, line := range strings.Split(fragment.Text, "\n") {
 			context := subjectLineContext(fragment, i)
 			if i == 0 {
 				line = subjectPropertyValue(fragment, line)
 			}
-			if subjectTextMarkerIn(subjectQuoteTail.ReplaceAllString(line, ""), context) {
-				return true
+			if kind := subjectMarkerKind(subjectQuoteTail.ReplaceAllString(line, ""), context); kind != "" {
+				return kind, markerPlace(fragment, context), true
 			}
 		}
 	}
-	return false
+	return "", "", false
+}
+
+func markerPlace(fragment EvidenceFragment, context markerContext) string {
+	switch {
+	case fragment.Source == lotItemsSource:
+		return markerPlacePosition
+	case context == markerInName:
+		return markerPlaceName
+	default:
+		return markerPlaceDescription
+	}
+}
+
+// SubjectNoMarkerDetail says which sign stopped a subject-first "no" with the reason "marker": its
+// kind (strong_stem, name_stem, latin_long, latin_short, abbr, quoted_product, desc_strong_latin)
+// and the place it stood in (name, description, position). Both are empty when no sign stopped it.
+// The log carries these two words and no text of the lot.
+func SubjectNoMarkerDetail(finding ModelFinding, set EvidenceSet) (string, string) {
+	if finding.Verdict != entities.QualificationNo || !finding.subjectFirst() {
+		return "", ""
+	}
+	if kind, place, found := lotTextMarker(set, finding.LotID); found {
+		return kind, place
+	}
+	// The lot text is clean: the sign sits in the quote itself, which is a name by definition.
+	for _, citation := range finding.Evidence {
+		if kind := subjectMarkerKind(stripSubjectQuote(citation.Quote), markerInName); kind != "" {
+			return kind, markerPlaceName
+		}
+	}
+	return "", ""
 }
 
 // subjectLineContext tells whether line i of a fragment is a name (title, procedure subject, lot
@@ -760,6 +798,13 @@ var subjectNameMarkerStems = []string{
 	`ис`, `аис`, `гис`, `фгис`, `мис`, `арм`, `атс`, `суфд`, `эбс`, `этп`,
 }
 
+// subjectDescriptionMarkerStems are the words of subjectNameMarkerStems that still prove software in
+// a description: a server, a cloud and a virtual machine named there are the thing that is bought
+// or hosted, while "сайт", "портал", "мониторинг" and the like are ordinary words of sale conditions.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
+var subjectDescriptionMarkerStems = []string{`сервер\S*`, `облачн\S*`, `виртуальн\S*`}
+
 func subjectMarkerRegexp(stems ...[]string) *regexp.Regexp {
 	var all []string
 	for _, list := range stems {
@@ -774,7 +819,8 @@ func subjectMarkerRegexp(stems ...[]string) *regexp.Regexp {
 //nolint:gochecknoglobals // Compiled once from the fixed lists above.
 var (
 	subjectSoftwareMarkers    = subjectMarkerRegexp(subjectStrongMarkerStems, subjectNameMarkerStems)
-	subjectDescriptionMarkers = subjectMarkerRegexp(subjectStrongMarkerStems)
+	subjectDescriptionMarkers = subjectMarkerRegexp(subjectStrongMarkerStems, subjectDescriptionMarkerStems)
+	subjectStrongMarkers      = subjectMarkerRegexp(subjectStrongMarkerStems)
 )
 
 // A quoted proper name next to a support or delivery word ("Сопровождение «Парус-Бюджет»",
@@ -809,7 +855,7 @@ const (
 //
 //nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var safeLatinTokens = map[string]bool{
-	"kg": true, "mm": true, "cm": true, "ml": true, "pcs": true,
+	"kg": true, "mm": true, "cm": true, "pcs": true,
 	"gb": true, "mb": true, "tb": true, "ghz": true, "mhz": true, "kw": true, "hz": true, "rpm": true,
 	"usb": true, "led": true, "lcd": true, "hdmi": true, "vga": true, "dvi": true, "ssd": true, "hdd": true,
 	"bnc": true, "rj": true, "utp": true, "wi": true, "fi": true, "uv": true, "ac": true, "dc": true,
@@ -833,6 +879,23 @@ var shortSoftwareTokens = map[string]bool{
 	"tls": true, "iis": true, "pgp": true, "ssh": true, "ftp": true, "lms": true, "bpm": true, "hrm": true,
 	"mdm": true, "iam": true, "waf": true, "ips": true, "ids": true, "soc": true, "etl": true, "apm": true,
 	"cms": true, "dwh": true, "ide": true, "jdk": true, "dns": true, "vdi": true, "vps": true, "rdp": true,
+	"wps": true, "git": true, "aws": true, "vds": true, "iot": true, "pdf": true,
+}
+
+// descriptionStrongLatin are the Latin words that still mean software in a description, where
+// other Latin words are makers, models and codes. "office" alone is not listed: it is an ordinary
+// word of paper and stationery orders ("office paper"); Microsoft Office is caught by "microsoft".
+// "1С" is a stem (subjectStrongMarkerStems), not a token: the splitter cuts it at the digit.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
+var descriptionStrongLatin = map[string]bool{
+	"microsoft": true, "windows": true, "vmware": true, "veeam": true, "oracle": true, "sap": true,
+	"adobe": true, "autocad": true, "eset": true, "trueconf": true, "jira": true, "confluence": true,
+	"postgres": true, "linux": true, "ubuntu": true, "server": true, "cloud": true, "license": true,
+	"software": true, "saas": true, "kaspersky": true, "vipnet": true, "scada": true, "crm": true,
+	"erp": true, "sql": true, "vpn": true, "vps": true, "vds": true, "zoom": true, "android": true,
+	"aws": true, "git": true, "docker": true, "kubernetes": true,
+	"secret": true, // Secret Net Studio
 }
 
 // capitalITAbbreviations are the only Cyrillic capital abbreviations read as a sign of software.
@@ -851,13 +914,14 @@ var capitalITAbbreviations = map[string]bool{
 }
 
 // descriptionITAbbreviations are the capital abbreviations that still mean software in a
-// description. "ЭТП" (an electronic trading platform, named in the sale conditions of any lot),
+// description (state and medical information systems, library systems among them). "ЭТП" (an electronic trading platform, named in the sale conditions of any lot),
 // "ИТ", "СКУД", "ККТ", "ПК", "АТС" and the like are ordinary words of other purchases there.
 //
 //nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var descriptionITAbbreviations = map[string]bool{
 	"ПО": true, "СЗИ": true, "СКЗИ": true, "СУБД": true, "САПР": true, "ЭЦП": true, "КЭП": true, "УКЭП": true,
 	"ЭДО": true, "СЭД": true, "ЕИС": true, "ЕГАИС": true, "СМЭВ": true, "ЕСИА": true, "ИСПДН": true,
+	"АИС": true, "ГИС": true, "ФГИС": true, "МИС": true, "ЭБС": true,
 }
 
 func itAbbreviations(context markerContext) map[string]bool {
@@ -867,37 +931,75 @@ func itAbbreviations(context markerContext) map[string]bool {
 	return capitalITAbbreviations
 }
 
+// Kinds of the sign that stopped a "no" (marker_kind of the fallback log).
+const (
+	markerKindStrongStem    = "strong_stem"       // a strong stem: any place
+	markerKindNameStem      = "name_stem"         // a stem that counts only in a name
+	markerKindLatinLong     = "latin_long"        // a Latin word of 4 or more letters in a name
+	markerKindLatinShort    = "latin_short"       // a short Latin IT word of the list in a name
+	markerKindAbbr          = "abbr"              // a capital abbreviation of the list
+	markerKindQuotedProduct = "quoted_product"    // a quoted product next to a support word
+	markerKindDescLatin     = "desc_strong_latin" // a strong Latin word in a description
+)
+
+// Places of the line that held the sign (marker_context of the fallback log).
+const (
+	markerPlaceName        = "name"        // title, procedure subject, lot name
+	markerPlaceDescription = "description" // a property of the card
+	markerPlacePosition    = "position"    // a name or a description of a position of the lot
+)
+
 // subjectTokenMarker reports the signs read from the original case in a name.
 func subjectTokenMarker(text string) bool { return subjectTokenMarkerIn(text, markerInName) }
 
-// subjectTokenMarkerIn reports the signs read from the original case: a Latin word of a name (two
-// or more Latin letters; not a unit or an equipment maker, and, when it is as short as 3 letters,
-// only an IT abbreviation of the list), or a capital abbreviation of 2-5 letters from the list of
-// the context ("ПО", "ИС", "ЕИС", "СУФД"; the lower-case preposition "по" is not a sign). The same
-// list is applied to an all-capital title, where ordinary words look like abbreviations. Latin
-// words are not read in a description: they are makers, models and codes there.
+// subjectTokenMarkerIn reports the signs read from the original case, see subjectTokenMarkerKind.
 func subjectTokenMarkerIn(text string, context markerContext) bool {
+	return subjectTokenMarkerKind(text, context) != ""
+}
+
+// subjectTokenMarkerKind returns the kind of the first sign read from the original case: a Latin
+// word of a name (two or more Latin letters; not a unit or an equipment maker, and, when it is as
+// short as 3 letters, only an IT abbreviation of the list), a strong Latin word of a description
+// (descriptionStrongLatin: makers, models and codes are not read there), or a capital abbreviation
+// of 2-5 letters from the list of the context ("ПО", "ИС", "ЕИС", "СУФД"; the lower-case
+// preposition "по" is not a sign). The same list is applied to an all-capital title, where
+// ordinary words look like abbreviations. It is empty when there is no sign.
+func subjectTokenMarkerKind(text string, context markerContext) string {
 	abbreviations := itAbbreviations(context)
 	for _, token := range strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) }) {
-		latin, upper, size := 0, true, 0
-		for _, r := range token {
-			size++
-			if r < unicode.MaxASCII && unicode.IsLetter(r) {
-				latin++
-			}
-			upper = upper && unicode.IsUpper(r)
-		}
-		if latin >= 2 && context == markerInName && latinTokenMarker(token, size) {
-			return true
-		}
-		if upper && size >= 2 && size <= 5 && abbreviations[token] {
-			return true
-		}
-		if latin == 0 && capitalITAbbreviationIn(token, abbreviations) {
-			return true
+		if kind := tokenMarkerKind(token, context, abbreviations); kind != "" {
+			return kind
 		}
 	}
-	return false
+	return ""
+}
+
+// tokenMarkerKind is subjectTokenMarkerKind for one word of the text.
+func tokenMarkerKind(token string, context markerContext, abbreviations map[string]bool) string {
+	latin, upper, size := 0, true, 0
+	for _, r := range token {
+		size++
+		if r < unicode.MaxASCII && unicode.IsLetter(r) {
+			latin++
+		}
+		upper = upper && unicode.IsUpper(r)
+	}
+	switch {
+	case latin >= 2 && context == markerInName && latinTokenMarker(token, size):
+		if size > 3 {
+			return markerKindLatinLong
+		}
+		return markerKindLatinShort
+	case latin >= 2 && latin == size && context == markerInDescription &&
+		descriptionStrongLatin[strings.ToLower(token)]:
+
+		return markerKindDescLatin
+	case upper && size >= 2 && size <= 5 && abbreviations[token],
+		latin == 0 && capitalITAbbreviationIn(token, abbreviations):
+
+		return markerKindAbbr
+	}
+	return ""
 }
 
 func latinTokenMarker(token string, size int) bool {
@@ -984,13 +1086,17 @@ func capitalITAbbreviationIn(token string, abbreviations map[string]bool) bool {
 }
 
 var (
-	subjectHTMLTag    = regexp.MustCompile(`(?s)<!--.*?-->|</?[a-zA-Z][^<>]*>`)
+	subjectHTMLTag = regexp.MustCompile(
+		`(?is)<!--.*?-->|</?(?:p|br|strong|b|em|i|u|span|div|ul|ol|li|table|tr|td|th|thead|tbody|a|h[1-6]|font|sup|sub|hr|img)` +
+			`(?:[\s/][^<>]*)?>`,
+	)
 	subjectHTMLEntity = regexp.MustCompile(`&(?:#[0-9]{1,6}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z]{2,8});`)
 )
 
 // subjectMarkerPlain drops HTML tags and entities from a line before the signs are read: the
 // descriptions of some sources are stored as HTML, and "strong", "br", "span", "nbsp" and "style"
-// look like Latin words. Only the marker screen sees the cleaned line, the model text is untouched.
+// look like Latin words. Only known HTML tags are dropped: "<Microsoft Office 2021>" is a text of
+// the customer, not a tag. Only the marker screen sees the cleaned line, the model text is untouched.
 func subjectMarkerPlain(text string) string {
 	return subjectHTMLEntity.ReplaceAllString(subjectHTMLTag.ReplaceAllString(text, " "), " ")
 }
@@ -1000,16 +1106,30 @@ func subjectTextMarker(text string) bool { return subjectTextMarkerIn(text, mark
 
 // subjectTextMarkerIn reports whether a line carries a sign of software that counts in its context.
 func subjectTextMarkerIn(text string, context markerContext) bool {
+	return subjectMarkerKind(text, context) != ""
+}
+
+// subjectMarkerKind returns the kind of the first sign of software a line carries in its context,
+// or "" when there is none.
+func subjectMarkerKind(text string, context markerContext) string {
 	text = subjectMarkerPlain(text)
-	markers := subjectSoftwareMarkers
-	if context == markerInDescription {
-		markers = subjectDescriptionMarkers
+	if kind := subjectTokenMarkerKind(text, context); kind != "" {
+		return kind
 	}
-	if subjectTokenMarkerIn(text, context) || markers.MatchString(subjectMarkerLoose(text)) {
-		return true
+	loose := subjectMarkerLoose(text)
+	switch {
+	case context == markerInName && subjectStrongMarkers.MatchString(loose):
+		return markerKindStrongStem
+	case context == markerInName && subjectSoftwareMarkers.MatchString(loose):
+		return markerKindNameStem
+	case context == markerInDescription && subjectDescriptionMarkers.MatchString(loose):
+		return markerKindStrongStem
 	}
 	quoted := strings.ReplaceAll(strings.ToLower(strings.Join(strings.Fields(text), " ")), "ё", "е")
-	return subjectQuotedProduct.MatchString(quoted)
+	if subjectQuotedProduct.MatchString(quoted) {
+		return markerKindQuotedProduct
+	}
+	return ""
 }
 
 // nonSoftwareSubjectRejection screens the quote itself: it returns "" when the quote may prove a

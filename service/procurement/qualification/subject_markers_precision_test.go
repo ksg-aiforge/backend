@@ -85,7 +85,8 @@ func TestDescriptionKeepsOnlyStrongMarkers(t *testing.T) {
 	}
 }
 
-// The same word is a sign in a name and not in the description: a procedure subject, a lot name and
+// The same word is a sign in a name and not in the description ("сайт", "портал": ordinary words of
+// the sale conditions): a procedure subject, a lot name and
 // the first line of a position are names, the card description is not.
 func TestMarkerContextOfFragments(t *testing.T) {
 	for _, source := range []string{"card.title", "card.lot.subject", "card.lots.items"} {
@@ -94,15 +95,20 @@ func TestMarkerContextOfFragments(t *testing.T) {
 	}
 	set := EvidenceSet{Fragments: []EvidenceFragment{
 		{Source: "card.title", Text: "Поставка бумаги"},
-		{Source: "card.description", Text: "description: Сервер для печати, Poweredge, ЭТП"},
+		{Source: "card.description", Text: "description: Принтер для печати, Poweredge, ЭТП, сайт заказчика"},
 	}}
 	require.False(t, lotTextHasMarker(set, "1"))
 }
 
-// A laptop with a preinstalled system is not a software purchase: the description does not veto it.
-func TestPreinstalledSystemInDescriptionDoesNotVeto(t *testing.T) {
+// A laptop with a preinstalled system: the Latin name of a system in the description is a strong
+// sign (it cannot be told from a license purchase), so the "no" on the neutral name is NOT final
+// and the lot goes to the common path with its documents. A deliberate cost of the screen: it is
+// cheaper to recheck such a laptop than to lose a license written only in a description.
+func TestPreinstalledSystemInDescriptionSendsTheLotToTheCommonPath(t *testing.T) {
 	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
 		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Поставка ноутбуков\nс ОС Windows 11 Pro"}}}
-	facts := ApplyFindings(unknownSoftware("1"), set, noFinding("e1", "Поставка ноутбуков", "1"))
-	require.Equal(t, entities.QualificationNo, facts.Conditions[softwareIndex].Verdict)
+	finding := noFinding("e1", "Поставка ноутбуков", "1")
+	facts := ApplyFindings(unknownSoftware("1"), set, finding)
+	require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict)
+	require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(finding[0], set))
 }

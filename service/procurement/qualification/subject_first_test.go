@@ -870,7 +870,7 @@ func TestSubjectMarkerAnywhereInTheLotText(t *testing.T) {
 		fragments []EvidenceFragment
 	}{
 		{"description of the position", []EvidenceFragment{
-			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Поставка ноутбуков\nс лицензией Windows 11 Pro"}}},
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Поставка ноутбуков\nс ОС Windows 11 Pro"}}},
 		{"another position", []EvidenceFragment{
 			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Поставка камер"},
 			{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Камера\nПО Macroscop"}}},
