@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"git.limits.run/ksg/ai_forge/backend/entities"
 	procurementv1 "git.limits.run/ksg/ai_forge/backend/gen/procurement/v1"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
 	"git.limits.run/ksg/ai_forge/backend/storage"
@@ -22,6 +23,7 @@ type TenderReader interface {
 	ExportRows(context.Context, time.Time, manager.TenderReadQuery) ([]manager.TenderExportRow, error)
 	List(context.Context, time.Time, manager.TenderReadQuery) (manager.TenderReadResult, error)
 	Get(context.Context, time.Time, string) (manager.TenderDetail, bool, error)
+	GetFile(context.Context, time.Time, string, string) (entities.TenderReadFile, bool, error)
 	ListComments(context.Context, time.Time, string) ([]manager.TenderFeedEntry, bool, error)
 	AddComment(context.Context, time.Time, string, string, string) (manager.TenderDetail, bool, error)
 }
@@ -29,15 +31,16 @@ type TenderReader interface {
 type TenderServer struct {
 	procurementv1.UnimplementedTenderAPIServer
 
-	reader TenderReader
-	now    func() time.Time
+	reader  TenderReader
+	objects TenderObjectReader
+	now     func() time.Time
 }
 
-func NewTenderServer(reader TenderReader, now func() time.Time) *TenderServer {
+func NewTenderServer(reader TenderReader, objects TenderObjectReader, now func() time.Time) *TenderServer {
 	if now == nil {
 		now = time.Now
 	}
-	return &TenderServer{reader: reader, now: now}
+	return &TenderServer{reader: reader, objects: objects, now: now}
 }
 
 func (s *TenderServer) Ping(
@@ -99,7 +102,7 @@ func (s *TenderServer) GetTender(
 	if !found {
 		return nil, status.Error(codes.NotFound, "tender not found")
 	}
-	return tenderDetailProto(detail), nil
+	return tenderDetailProto(detail, s.objects != nil), nil
 }
 
 func (s *TenderServer) ListComments(
@@ -141,7 +144,7 @@ func (s *TenderServer) AddComment(
 	if !found {
 		return nil, status.Error(codes.NotFound, "tender not found")
 	}
-	return tenderDetailProto(detail), nil
+	return tenderDetailProto(detail, s.objects != nil), nil
 }
 
 func tenderReadQuery(request *procurementv1.ListTendersRequest) (manager.TenderReadQuery, error) {
@@ -324,7 +327,7 @@ func tenderProto(item manager.TenderSummary) *procurementv1.Tender {
 	}
 }
 
-func tenderDetailProto(detail manager.TenderDetail) *procurementv1.TenderDetail {
+func tenderDetailProto(detail manager.TenderDetail, serveFiles bool) *procurementv1.TenderDetail {
 	items := make([]*procurementv1.TenderItem, 0, len(detail.Items))
 	for _, item := range detail.Items {
 		view := &procurementv1.TenderItem{Name: item.Name, Qty: item.Qty, Unit: item.Unit}
@@ -337,7 +340,7 @@ func tenderDetailProto(detail manager.TenderDetail) *procurementv1.TenderDetail 
 	}
 	files := make([]*procurementv1.TenderFile, 0, len(detail.Files))
 	for _, file := range detail.Files {
-		files = append(files, &procurementv1.TenderFile{Name: file.Name, Url: file.URL})
+		files = append(files, tenderFileProto(detail.ID, file, serveFiles))
 	}
 	history := make([]*procurementv1.Decision, 0, len(detail.DecisionHistory))
 	for _, decision := range detail.DecisionHistory {

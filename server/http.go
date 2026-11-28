@@ -42,6 +42,9 @@ func NewHandler(
 	if err := gateway.HandlePath(http.MethodGet, tenderExportPath, service.exportTendersXLSX); err != nil {
 		return nil, fmt.Errorf("registering tender export route: %w", err)
 	}
+	if err := service.registerTenderFileRoutes(gateway); err != nil {
+		return nil, err
+	}
 	gatewayHandler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if knownStub(request.Method, request.URL.Path) {
 			writeError(writer, http.StatusNotImplemented, "not_implemented", "method is not implemented")
@@ -348,8 +351,7 @@ func knownStub(method, path string) bool {
 		}
 		return segments[1] == "proposal" && segments[2] == "render" && method == http.MethodPost
 	}
-	return len(segments) == 4 && segments[1] == "files" &&
-		(segments[3] == "preview.pdf" || segments[3] == "original") && method == http.MethodGet
+	return false
 }
 
 func knownCatalogRead(path string) bool {

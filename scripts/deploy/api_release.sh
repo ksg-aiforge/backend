@@ -23,18 +23,23 @@ read_image() {
   [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'invalid image digest artifact'
 }
 
+read_api_ready() {
+  timeout 10 wget -qO- "http://ai-forge-api.$NAMESPACE.svc.cluster.local:8081/health/ready"
+}
+
 verify_release() {
   local image=$1 digest=$2 deployment deployment_uid revision replica_sets current_rs
-  local current_rs_name current_rs_uid pods service ingress
+  local current_rs_name current_rs_uid pods service ingress ready
   kubectl --namespace "$NAMESPACE" rollout status deployment/ai-forge-api --timeout="$HELM_TIMEOUT"
   deployment=$(kubectl --namespace "$NAMESPACE" get deployment ai-forge-api -o json) ||
     fail 'API Deployment is unavailable'
-  jq -e --arg image "$image" --arg config "$API_CONFIG_NAME" '
+  jq -e --arg image "$image" --arg config "$API_CONFIG_NAME" --arg shared "$PLATFORM_CONFIG_NAME" '
     .spec.replicas >= 1 and .status.availableReplicas == .spec.replicas and
     ([.spec.template.spec.containers[] | select(.name == "ai-forge-api")] | length) == 1 and
     any(.spec.template.spec.containers[];
       .name == "ai-forge-api" and .image == $image) and
-    any(.spec.template.spec.volumes[]; .name == "config" and .configMap.name == $config)
+    any(.spec.template.spec.volumes[]; .name == "config" and .configMap.name == $config) and
+    any(.spec.template.spec.volumes[]; .name == "shared-config" and .configMap.name == $shared)
   ' <<<"$deployment" >/dev/null || fail 'API Deployment identity or availability mismatch'
 
   deployment_uid=$(jq -er '.metadata.uid | strings | select(length > 0)' <<<"$deployment") ||
@@ -87,6 +92,12 @@ verify_release() {
     any(.spec.tls[];
       .secretName == "api-softline-ksg-rocks-tls" and (.hosts | index("api.softline.ksg.rocks") != null))
   ' <<<"$ingress" >/dev/null || fail 'API Ingress identity mismatch'
+
+  if ! ready=$(read_api_ready); then
+    sleep 10
+    ready=$(read_api_ready) || fail 'API readiness check is unavailable'
+  fi
+  [[ $ready == ok ]] || fail 'API readiness response mismatch'
 }
 
 [[ ${NAMESPACE:-} == ai-forge ]] || fail 'namespace must be ai-forge'
@@ -94,6 +105,8 @@ verify_release() {
 [[ ${DOCKER_TAG:-} =~ ^[0-9a-f]{8}$ ]] || fail 'an eight-character lowercase image tag is required'
 [[ ${API_CONFIG_NAME:-} =~ ^ai-forge-api-config-${CI_COMMIT_SHA:0:12}-[0-9a-f]{24}$ ]] ||
   fail 'missing versioned API ConfigMap artifact'
+[[ ${PLATFORM_CONFIG_NAME:-} =~ ^ai-forge-agent-config-[0-9a-f]{24}$ ]] ||
+  fail 'missing shared agent ConfigMap artifact'
 [[ -f ${API_VALUES_FILE:-} ]] || fail 'API Helm values are unavailable'
 [[ ${CHART_VERSION_SELECTEL:-} == 0.1.7 ]] || fail 'API Helm chart version must be 0.1.7'
 [[ ${API_CHART:-} == oci://* || -e ${API_CHART:-} ]] || fail 'API Helm chart is unavailable'
@@ -112,6 +125,7 @@ helm upgrade --install ai-forge-api "$API_CHART" \
   --atomic --timeout "$HELM_TIMEOUT" --history-max 3 \
   --set-string "image.repository=$repository" \
   --set-string "image.tag=$DOCKER_TAG" \
-  --set-string "volumes[0].configMap.name=$API_CONFIG_NAME"
+  --set-string "volumes[0].configMap.name=$API_CONFIG_NAME" \
+  --set-string "volumes[2].configMap.name=$PLATFORM_CONFIG_NAME"
 
 verify_release "$image" "$digest"

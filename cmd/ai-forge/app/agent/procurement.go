@@ -14,6 +14,7 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/manager/procurement"
 	"git.limits.run/ksg/ai_forge/backend/pkg/runtime"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/attachmentpdf"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/b2bcenter"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/bidzaar"
@@ -33,6 +34,7 @@ func procurementServices(
 	log *slog.Logger,
 	db storage.Procurement,
 	objects procurement.ObjectStorage,
+	pdfSource attachmentpdf.Source,
 	registry *prometheus.Registry,
 ) ([]runtime.Service, error) {
 
@@ -47,13 +49,29 @@ func procurementServices(
 			RefreshInterval: item.RefreshInterval, ReconcileInterval: item.ReconcileInterval,
 		}
 	}
-	if len(settings) == 0 {
+	if len(settings) == 0 && config.AttachmentPDFWorkers == 0 {
 		return nil, nil
 	}
 
 	manager := procurement.New(db, objects, settings)
 	manager.SetMetrics(procurement.NewMetrics(registry))
+	if config.AttachmentPDFWorkers > 0 {
+		if config.Qualification == nil {
+			return nil, errors.New("procurement.qualification.converterUrl is required for attachment PDFs")
+		}
+		endpoint, err := qualificationURL(config.Qualification.ConverterURL)
+		if err != nil {
+			return nil, fmt.Errorf("configuring attachment PDF converter: %w", err)
+		}
+		manager.SetAttachmentPDFRenderer(attachmentpdf.New(
+			converterHTTPClient(attachmentpdf.AttemptTimeout), endpoint, pdfSource, objects,
+		))
+	}
 	services := procurementWorkers(config, manager, log)
+	if config.AttachmentPDFWorkers > 0 {
+		services = append(services, worker.NewScheduler(log, "enqueuing saved attachment PDFs",
+			manager.ScheduleAttachmentPDFs, time.Minute))
+	}
 	services = append(
 		services,
 		worker.NewScheduler(log, "collecting procurement metrics", manager.CollectMetrics, 30*time.Second),
@@ -79,12 +97,15 @@ func procurementServices(
 }
 
 func procurementWorkers(config ProcurementConfig, manager worker.WorkManager, log *slog.Logger) []runtime.Service {
-	services := make([]runtime.Service, 0, config.CardWorkers+config.AttachmentWorkers)
+	services := make([]runtime.Service, 0, config.CardWorkers+config.AttachmentWorkers+config.AttachmentPDFWorkers)
 	for range config.CardWorkers {
 		services = append(services, worker.New(manager, log, entities.ProcurementStageCard))
 	}
 	for range config.AttachmentWorkers {
 		services = append(services, worker.New(manager, log, entities.ProcurementStageAttachment))
+	}
+	for range config.AttachmentPDFWorkers {
+		services = append(services, worker.New(manager, log, entities.ProcurementStageAttachmentPDF))
 	}
 
 	return services

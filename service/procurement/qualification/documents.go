@@ -9,13 +9,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"path"
 	"strings"
 	"time"
-	"unicode"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
-	"git.limits.run/ksg/ai_forge/backend/service/procurement/source/roseltorg"
+	"git.limits.run/ksg/ai_forge/backend/service/procurement/attachmentname"
 )
 
 const (
@@ -112,39 +110,7 @@ func conversionFileName(file entities.QualificationDocument) (string, error) {
 	if err != nil || len(digest) != 32 || file.Object.Key != "sha256/"+key {
 		return "", errors.New("invalid attachment version")
 	}
-	label := file.File.Name
-	if name := file.Object.DownloadName; supportedDocumentExtension(strings.ToLower(path.Ext(name))) {
-		label = name
-	}
-	if strings.ContainsFunc(label, unicode.IsControl) {
-		return "", errors.New("invalid attachment name")
-	}
-	name := strings.TrimSpace(path.Base(strings.ReplaceAll(label, "\\", "/")))
-	if name == "" || name == "." || name == "/" || name == ".." {
-		name = "attachment"
-	}
-
-	extension := strings.ToLower(path.Ext(name))
-	mediaExtension := entities.ProcurementMediaExtension(file.Object.MediaType)
-	if supportedDocumentExtension(extension) && len(extension) != len(name) {
-		if mediaExtension == htmlExtension && normalizedExtension(extension) != htmlExtension {
-			return "", errors.New("HTML response is not the named document")
-		}
-		return name, nil
-	}
-	if mediaExtension == htmlExtension {
-		return "", errors.New("HTML attachment requires an explicit file name")
-	}
-	if originalExtension := roseltorgDownloadExtension(file.File.URL); originalExtension != "" {
-		mediaExtension = originalExtension
-	}
-	if mediaExtension == "" {
-		return "", errors.New("unsupported attachment format")
-	}
-	if len(extension) == len(name) {
-		name = "attachment"
-	}
-	return name + mediaExtension, nil
+	return attachmentname.Resolve(file.File, *file.Object, supportedDocumentExtension)
 }
 
 func normalizedExtension(extension string) string {
@@ -166,13 +132,4 @@ func supportedDocumentExtension(extension string) bool {
 	default:
 		return false
 	}
-}
-
-func roseltorgDownloadExtension(rawURL string) string {
-	// The object was already saved. Use only the original name in the public download path as a type hint.
-	extension := normalizedExtension(strings.ToLower(path.Ext(roseltorg.DownloadName(rawURL))))
-	if extension != htmlExtension && supportedDocumentExtension(extension) {
-		return extension
-	}
-	return ""
 }

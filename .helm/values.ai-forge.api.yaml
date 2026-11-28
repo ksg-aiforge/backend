@@ -1,5 +1,8 @@
 replicaCount: 1
 
+image:
+  pullPolicy: Always
+
 imagePullSecrets:
   - name: craas-auth
 
@@ -30,6 +33,8 @@ args:
   - api
   - --config
   - /opt/ai-forge/api.yaml
+  - --s3-config
+  - /opt/ai-forge/shared/agent.yaml
 
 podSecurityContext:
   fsGroup: 1000
@@ -69,6 +74,12 @@ volumes:
             items:
               - key: ca.crt
                 path: ca.crt
+  - name: shared-config
+    configMap:
+      name: ai-forge-agent-config
+      items:
+        - key: agent.yaml
+          path: agent.yaml
 
 volumeMounts:
   - name: config
@@ -76,6 +87,9 @@ volumeMounts:
     readOnly: true
   - name: cockroach-credentials
     mountPath: /var/run/ai-forge/cockroach
+    readOnly: true
+  - name: shared-config
+    mountPath: /opt/ai-forge/shared
     readOnly: true
 
 ingress:

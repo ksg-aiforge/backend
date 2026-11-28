@@ -90,6 +90,7 @@ type ProcurementConfig struct {
 	AllowPartialSources  bool                 `yaml:"allowPartialSources"`
 	CardWorkers          int                  `yaml:"cardWorkers"`
 	AttachmentWorkers    int                  `yaml:"attachmentWorkers"`
+	AttachmentPDFWorkers int                  `yaml:"attachmentPDFWorkers"`
 	QualificationWorkers int                  `yaml:"qualificationWorkers"`
 	Qualification        *QualificationConfig `yaml:"qualification"`
 }
@@ -200,7 +201,7 @@ func (c *ProcurementConfig) applyDefaults() error {
 		Overlap:           time.Hour,
 	})
 
-	if c.CardWorkers < 0 || c.AttachmentWorkers < 0 || c.MatchingWorkers < 0 {
+	if c.CardWorkers < 0 || c.AttachmentWorkers < 0 || c.AttachmentPDFWorkers < 0 || c.MatchingWorkers < 0 {
 		return errors.New("worker counts cannot be negative")
 	}
 	if c.CardWorkers == 0 {

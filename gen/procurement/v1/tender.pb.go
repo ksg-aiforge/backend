@@ -1036,9 +1036,14 @@ func (x *CatalogMatch) GetPriceRub() float64 {
 
 // Source attachment.
 type TenderFile struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Url           string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Name        string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Url         string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	Id          string                 `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
+	PreviewUrl  *string                `protobuf:"bytes,4,opt,name=preview_url,json=previewUrl,proto3,oneof" json:"preview_url,omitempty"`
+	OriginalUrl *string                `protobuf:"bytes,5,opt,name=original_url,json=originalUrl,proto3,oneof" json:"original_url,omitempty"`
+	// pending, ready, or unavailable.
+	PreviewState  *string `protobuf:"bytes,6,opt,name=preview_state,json=previewState,proto3,oneof" json:"preview_state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1083,6 +1088,34 @@ func (x *TenderFile) GetName() string {
 func (x *TenderFile) GetUrl() string {
 	if x != nil {
 		return x.Url
+	}
+	return ""
+}
+
+func (x *TenderFile) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *TenderFile) GetPreviewUrl() string {
+	if x != nil && x.PreviewUrl != nil {
+		return *x.PreviewUrl
+	}
+	return ""
+}
+
+func (x *TenderFile) GetOriginalUrl() string {
+	if x != nil && x.OriginalUrl != nil {
+		return *x.OriginalUrl
+	}
+	return ""
+}
+
+func (x *TenderFile) GetPreviewState() string {
+	if x != nil && x.PreviewState != nil {
+		return *x.PreviewState
 	}
 	return ""
 }
@@ -1578,11 +1611,19 @@ const file_procurement_v1_tender_proto_rawDesc = "" +
 	"\fCatalogMatch\x12\x10\n" +
 	"\x03sku\x18\x01 \x01(\tR\x03sku\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1b\n" +
-	"\tprice_rub\x18\x03 \x01(\x01R\bpriceRub\"2\n" +
+	"\tprice_rub\x18\x03 \x01(\x01R\bpriceRub\"\xed\x01\n" +
 	"\n" +
 	"TenderFile\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
-	"\x03url\x18\x02 \x01(\tR\x03url\"v\n" +
+	"\x03url\x18\x02 \x01(\tR\x03url\x12\x0e\n" +
+	"\x02id\x18\x03 \x01(\tR\x02id\x12$\n" +
+	"\vpreview_url\x18\x04 \x01(\tH\x00R\n" +
+	"previewUrl\x88\x01\x01\x12&\n" +
+	"\foriginal_url\x18\x05 \x01(\tH\x01R\voriginalUrl\x88\x01\x01\x12(\n" +
+	"\rpreview_state\x18\x06 \x01(\tH\x02R\fpreviewState\x88\x01\x01B\x0e\n" +
+	"\f_preview_urlB\x0f\n" +
+	"\r_original_urlB\x10\n" +
+	"\x0e_preview_state\"v\n" +
 	"\bProposal\x125\n" +
 	"\x06system\x18\x01 \x01(\v2\x1d.procurement.v1.ProposalDraftR\x06system\x123\n" +
 	"\x05saved\x18\x02 \x01(\v2\x1d.procurement.v1.SavedProposalR\x05saved\"\xdd\x01\n" +
@@ -1702,6 +1743,7 @@ func file_procurement_v1_tender_proto_init() {
 	file_procurement_v1_tender_proto_msgTypes[5].OneofWrappers = []any{}
 	file_procurement_v1_tender_proto_msgTypes[6].OneofWrappers = []any{}
 	file_procurement_v1_tender_proto_msgTypes[7].OneofWrappers = []any{}
+	file_procurement_v1_tender_proto_msgTypes[12].OneofWrappers = []any{}
 	file_procurement_v1_tender_proto_msgTypes[14].OneofWrappers = []any{}
 	file_procurement_v1_tender_proto_msgTypes[16].OneofWrappers = []any{}
 	file_procurement_v1_tender_proto_msgTypes[17].OneofWrappers = []any{}

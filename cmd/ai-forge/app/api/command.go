@@ -29,6 +29,7 @@ import (
 
 func NewCommand(version string) *cobra.Command {
 	flags := agent.NewFlags()
+	var s3ConfigPath string
 	command := &cobra.Command{
 		Use:   "api",
 		Short: "Serve the tender read API",
@@ -37,6 +38,12 @@ func NewCommand(version string) *cobra.Command {
 			config, err := agent.LoadConfig(flags.Config)
 			if err != nil {
 				return err
+			}
+			if s3ConfigPath != "" {
+				config.S3, err = loadSharedS3Config(s3ConfigPath)
+				if err != nil {
+					return err
+				}
 			}
 			if config.Cockroach == nil {
 				return errors.New("cockroach config is required")
@@ -47,6 +54,7 @@ func NewCommand(version string) *cobra.Command {
 		},
 	}
 	flags.Register(command.Flags())
+	command.Flags().StringVar(&s3ConfigPath, "s3-config", "", "shared application configuration for S3")
 	return command
 }
 
@@ -54,6 +62,10 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 	settings, err := agent.TenderReadSettings(config)
 	if err != nil {
 		return fmt.Errorf("loading tender read settings: %w", err)
+	}
+	objects, readinessChecks, err := tenderFileStorage(config.S3)
+	if err != nil {
+		return err
 	}
 	database, err := cockroach.New(ctx, config.Cockroach, log)
 	if err != nil {
@@ -73,7 +85,7 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 	}
 	log.InfoContext(ctx, "legacy tender analysis state reconciled")
 	reader := manager.NewTenderReadManager(store, settings)
-	service := transport.NewTenderServer(reader, nil)
+	service := transport.NewTenderServer(reader, objects, nil)
 	grpcServer := grpc.NewServer(
 		grpc.MaxRecvMsgSize(config.API.MaxReceiveBytes),
 		grpc.MaxSendMsgSize(config.API.MaxSendBytes),
@@ -106,7 +118,7 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 		appRuntime.Logger[appRuntime.Group](log),
 		appRuntime.Services[appRuntime.Group](
 			apiService,
-			health.NewServer(config.Health, log, database.DB),
+			health.NewServer(config.Health, log, database.DB, readinessChecks...),
 			metricserver.NewServer(config.Metrics, log, registry),
 		),
 	)

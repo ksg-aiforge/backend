@@ -50,12 +50,7 @@ func qualificationServices(
 		return nil, nil, fmt.Errorf("configuring qualification model: %w", err)
 	}
 
-	client := &http.Client{
-		Timeout: 75 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := converterHTTPClient(75 * time.Second)
 	handler := procurement.NewQualificationManager(
 		db, qualification.NewConverter(client, converterURL, signer), model, model.Version(), log,
 	)
@@ -66,6 +61,15 @@ func qualificationServices(
 		services = append(services, worker.New(handler, log, entities.ProcurementStageQualification))
 	}
 	return services, closeModel, nil
+}
+
+func converterHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func qualificationModel(
