@@ -40,7 +40,7 @@ type SubjectVerifier interface {
 	Info() qualification.SubjectInfo
 }
 
-const subjectSecondDisputeNote = " Спор ступеней: первая ступень определила предмет как ПО, вторая нет."
+const subjectSecondDisputeNote = "Спор ступеней: первая ступень определила предмет как ПО, вторая нет."
 
 // Lease budget of the canary. The lease is 10 minutes (work stops 20 s before it), a call takes
 // about 10 s but may take as long as its timeout, and one lot can need two calls (the short one and,
@@ -401,8 +401,11 @@ func (m *QualificationManager) assessSubject(
 // accepted by the same rules as the first stage (quote in a name line, no software marker anywhere
 // in the lot text, no mixed subject); an accepted "no" disagrees with the first stage, so the
 // condition goes back to unknown and the caller sends the lot to the common path with documents.
-// A "no" that only the unread lot documents keep from being final is a dispute as well: a dispute
-// never excludes. It returns whether the lot is in dispute.
+// A "no" that only the unread lot documents keep from being final is a dispute as well. The dispute
+// itself never excludes: a lot can be excluded after it only when the common path, reading the lot
+// documents, gives a verified "no" of its own (the same outcome as for the control group). The
+// first-stage note and quotes are dropped, so a later "unknown" keeps only the neutral dispute
+// note. It returns whether the lot is in dispute.
 //
 // request carries the extended evidence of the subject path: only the subject condition is taken
 // from the verdict, so other criteria never see the added lot-name fragment.
@@ -450,7 +453,7 @@ func (m *QualificationManager) verifySubject(
 		*check = entities.QualificationCheck{
 			Code: check.Code, Verdict: entities.QualificationUnknown,
 			ReasonCode: entities.QualificationConflictingEvidence,
-			Note:       check.Note + subjectSecondDisputeNote, Evidence: check.Evidence,
+			Note:       subjectSecondDisputeNote,
 		}
 		outcome = "dispute"
 	}

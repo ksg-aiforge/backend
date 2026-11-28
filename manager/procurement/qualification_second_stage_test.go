@@ -219,6 +219,52 @@ func TestSubjectSecondStageNeverRunsOutsideTheCanary(t *testing.T) {
 	require.Zero(t, calls.count("second"))
 }
 
+// The dispute note replaces the first-stage "yes" note and quotes: whatever the common path
+// answers later (here unknown), no first-stage claim about software is left in the reason.
+func TestSubjectSecondStageDisputeDropsTheFirstStageClaim(t *testing.T) {
+	var calls secondCalls
+	m := secondStageManager(&calls, answerWith(entities.QualificationYes, roofingName),
+		answerWith(entities.QualificationNo, roofingName))
+	got, retry := m.qualifyUnit(t.Context(), roofingInput("9"), nil)
+	require.False(t, retry)
+	require.Equal(t, 1, calls.count("common"))
+	check := got.Conditions[0]
+	require.Equal(t, entities.QualificationUnknown, check.Verdict)
+	require.Contains(t, check.Note, "Спор ступеней")
+	require.NotContains(t, check.Note, "Модель определила предмет как ПО")
+	require.Empty(t, check.Evidence, "the quotes of the first-stage yes are dropped")
+}
+
+// After a dispute the lot may still be excluded, but only when the common path with the lot
+// documents read gives a verified "no" itself: the same outcome as for the control group.
+func TestSubjectSecondStageDisputeExcludesOnlyThroughACommonNo(t *testing.T) {
+	input := subjectFirstInputWithDocument("10")
+	input.Card.Lots[0].Items[0].Name = roofingName
+	extractor := qualificationDocumentExtractor(func(
+		_ context.Context, file entities.QualificationDocument,
+	) (qualification.DocumentText, error) {
+
+		return qualification.DocumentText{File: file, Text: "Кровля, стропила", Limited: false}, nil
+	})
+	var calls secondCalls
+	m := newSecondStage(&calls, answerWith(entities.QualificationYes, roofingName),
+		answerWith(entities.QualificationNo, roofingName),
+		secondOptions{percent: 100, withSecond: true, extractor: extractor, common: commonNoByTitle})
+	got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
+	require.False(t, retry)
+	require.Equal(t, []string{"first", "second", "common"}, calls.order[:3])
+	require.Equal(t, entities.QualificationNo, got.Conditions[0].Verdict)
+	require.Equal(t, entities.QualificationExcluded, got.State, "excluded by the common path, not by the second stage")
+
+	// without a common "no" the same dispute never excludes
+	var other secondCalls
+	m = newSecondStage(&other, answerWith(entities.QualificationYes, roofingName),
+		answerWith(entities.QualificationNo, roofingName),
+		secondOptions{percent: 100, withSecond: true, extractor: extractor})
+	got, _ = m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
+	require.NotEqual(t, entities.QualificationExcluded, got.State)
+}
+
 func TestSubjectSecondStageDisputeStaysUnknownWithUnreadDocuments(t *testing.T) {
 	for name, tc := range map[string]struct {
 		text    string

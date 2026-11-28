@@ -3,22 +3,29 @@ package qualification
 import (
 	"context"
 	_ "embed"
+	"slices"
 	"strings"
 
 	proxyv1 "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
 )
 
-// subjectSecondPrompt is replaceable: only this file changes when the prompt is tuned
-// for another model.
+// subjectSecondAddendum is appended to the first-stage prompt (subjectPrompt + "\n\n" + addendum):
+// it carries only the extra boundaries of the second stage and never the answer format, so the
+// first prompt stays the single source of the format and the quote rules.
 //
 //go:embed subject_second_stage_prompt.txt
-var subjectSecondPrompt string
+var subjectSecondAddendum string
 
-// OpenSubjectModel reports whether the model belongs to the open-weight families the second stage
-// may run on (openai/gpt-oss-*, z-ai/glm-*, deepseek/deepseek-*). Production never uses closed models.
+// openSubjectModels is the explicit list of verified open-weight models the second stage may run on.
+// Add a model only after its licence has been checked (z-ai/glm-5.3-flash is not verified yet).
+func openSubjectModels() []string {
+	return []string{"openai/gpt-oss-120b", "openai/gpt-oss-20b", "deepseek/deepseek-v4-flash"}
+}
+
+// OpenSubjectModel reports whether the model is in the list of verified open-weight models. The
+// second stage runs only on them: any model outside the list, closed or unverified, is refused.
 func OpenSubjectModel(model string) bool {
-	return strings.HasPrefix(model, subjectModelPrefix) || strings.HasPrefix(model, "z-ai/glm-") ||
-		strings.HasPrefix(model, "deepseek/deepseek-")
+	return slices.Contains(openSubjectModels(), model)
 }
 
 // SubjectVerifier is the second, stricter pass over the same short lot text. It has its own
@@ -30,9 +37,10 @@ func NewSubjectVerifier(
 	client proxyv1.NeuralProxyAPIClient, key string, settings SubjectSettings,
 ) (*SubjectVerifier, error) {
 
-	inner, err := newSubjectClassifier(client, key, settings, subjectSecondPrompt, "subject-second-v1",
-		"subject verifier needs an open-source model (openai/gpt-oss-*, z-ai/glm-*, "+
-			"deepseek/deepseek-*) through openrouter", OpenSubjectModel)
+	system := subjectPrompt + "\n\n" + subjectSecondAddendum
+	inner, err := newSubjectClassifier(client, key, settings, system, "subject-second-v1",
+		"subject verifier needs a verified open-source model ("+strings.Join(openSubjectModels(), ", ")+
+			") through openrouter", OpenSubjectModel)
 	if err != nil {
 		return nil, err
 	}

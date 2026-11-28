@@ -182,10 +182,11 @@ func TestQualificationSecondStageBuildsOnlyWhenEnabledThroughOpenRouter(t *testi
 	require.NoError(t, err)
 	require.Nil(t, second)
 
-	second, err = build(SubjectFirstConfig{Percent: 20, SecondStage: SecondStageConfig{Enabled: true}}, nil)
+	enabled := SecondStageConfig{Enabled: true, Model: "deepseek/deepseek-v4-flash"}
+	second, err = build(SubjectFirstConfig{Percent: 20, SecondStage: enabled}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, second)
-	require.Equal(t, "z-ai/glm-5.3-flash", second.Info().Model)
+	require.Equal(t, "deepseek/deepseek-v4-flash", second.Info().Model)
 	require.Equal(t, "low", second.Info().Reasoning)
 
 	// percent 0 builds neither stage
@@ -194,12 +195,12 @@ func TestQualificationSecondStageBuildsOnlyWhenEnabledThroughOpenRouter(t *testi
 	require.Nil(t, second)
 
 	// the provider of the stage must be openrouter
-	_, err = build(SubjectFirstConfig{Percent: 20, SecondStage: SecondStageConfig{Enabled: true}},
+	_, err = build(SubjectFirstConfig{Percent: 20, SecondStage: enabled},
 		func(stage *LLMStageConfig) { stage.Provider = "anthropic" })
 	require.Error(t, err)
 
 	services, closeModel, err := qualificationServices(subjectFirstTestConfig(SubjectFirstConfig{
-		Percent: 20, SecondStage: SecondStageConfig{Enabled: true, Model: "z-ai/glm-5.3-flash", Reasoning: "low"},
+		Percent: 20, SecondStage: SecondStageConfig{Enabled: true, Model: "openai/gpt-oss-120b", Reasoning: "low"},
 	}), slog.Default(), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(closeModel)

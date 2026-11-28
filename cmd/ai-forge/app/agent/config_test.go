@@ -136,11 +136,14 @@ func TestSubjectSecondStageConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, SecondStageConfig{}, config.Procurement.Qualification.SubjectFirst.SecondStage)
 
-	// disabled with junk settings is still validated for syntax but needs no model
-	config, err = decode("procurement: {qualification: {subjectFirst: {percent: 20, secondStage: {enabled: true}}}}")
+	// enabled needs an explicit model: there is no default, the rest is filled in
+	_, err = decode("procurement: {qualification: {subjectFirst: {percent: 20, secondStage: {enabled: true}}}}")
+	require.ErrorContains(t, err, "secondStage.model is required")
+	config, err = decode("procurement: {qualification: {subjectFirst: {percent: 20, " +
+		"secondStage: {enabled: true, model: deepseek/deepseek-v4-flash}}}}")
 	require.NoError(t, err)
 	require.Equal(t, SecondStageConfig{
-		Enabled: true, Model: "z-ai/glm-5.3-flash", Reasoning: "low", MaxTokens: 2800,
+		Enabled: true, Model: "deepseek/deepseek-v4-flash", Reasoning: "low", MaxTokens: 2800,
 	}, config.Procurement.Qualification.SubjectFirst.SecondStage)
 
 	config, err = decode("procurement: {qualification: {subjectFirst: {percent: 5, secondStage: " +
@@ -153,19 +156,20 @@ func TestSubjectSecondStageConfig(t *testing.T) {
 	require.InDelta(t, 0.05, second.PriceInputPer1M, 1e-12)
 
 	for name, input := range map[string]string{
-		"needs percent":   "procurement: {qualification: {subjectFirst: {secondStage: {enabled: true}}}}",
-		"closed model":    "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, model: anthropic/claude-sonnet-4.5}}}}",
-		"unknown model":   "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, model: openai/gpt-5}}}}",
-		"bad reasoning":   "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, reasoning: extreme}}}}",
-		"negative tokens": "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, maxTokens: -1}}}}",
-		"negative price":  "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, priceOutputPer1M: -1}}}}",
+		"needs percent":    "procurement: {qualification: {subjectFirst: {secondStage: {enabled: true}}}}",
+		"closed model":     "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, model: anthropic/claude-sonnet-4.5}}}}",
+		"glm not verified": "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, model: z-ai/glm-5.3-flash}}}}",
+		"unknown model":    "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, model: openai/gpt-5}}}}",
+		"bad reasoning":    "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, reasoning: extreme}}}}",
+		"negative tokens":  "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, maxTokens: -1}}}}",
+		"negative price":   "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, priceOutputPer1M: -1}}}}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, decodeErr := decode(input)
 			require.ErrorContains(t, decodeErr, "secondStage")
 		})
 	}
-	// a disabled second stage with a closed model is not an error: it is not used
+	// a disabled second stage with junk settings (a closed model, no model) is not an error: it is not used
 	_, err = decode(
 		"procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {model: anthropic/claude-opus}}}}")
 	require.NoError(t, err)

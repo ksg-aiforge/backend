@@ -12,7 +12,7 @@ import (
 	proxyv1 "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
 )
 
-const secondTestModel = "z-ai/glm-5.3-flash"
+const secondTestModel = "deepseek/deepseek-v4-flash"
 
 func TestSubjectVerifierUsesOwnPromptSettingsAndSession(t *testing.T) {
 	var got *proxyv1.ChatRequest
@@ -37,7 +37,7 @@ func TestSubjectVerifierUsesOwnPromptSettingsAndSession(t *testing.T) {
 	require.Len(t, findings, 1)
 	require.Equal(t, OriginSubjectFirst, findings[0].Origin, "same quote rules as the first stage")
 	require.Equal(t, secondTestModel, got.GetModel())
-	require.Equal(t, strings.TrimSpace(subjectSecondPrompt), got.GetMessages()[0].GetContent())
+	require.Equal(t, strings.TrimSpace(subjectPrompt+"\n\n"+subjectSecondAddendum), got.GetMessages()[0].GetContent())
 	require.NotEqual(t, strings.TrimSpace(subjectPrompt), got.GetMessages()[0].GetContent())
 	require.Equal(t, proxyv1.ReasoningEffort_REASONING_EFFORT_LOW, got.GetReasoningEffort())
 	require.EqualValues(t, 2800, got.GetMaxTokens())
@@ -68,16 +68,17 @@ func TestSubjectVerifierAllowsOnlyOpenModelsThroughOpenRouter(t *testing.T) {
 		})
 		return err
 	}
-	for _, model := range []string{"z-ai/glm-5.3-flash", "openai/gpt-oss-120b", "openai/gpt-oss-20b"} {
+	for _, model := range []string{"openai/gpt-oss-120b", "openai/gpt-oss-20b", "deepseek/deepseek-v4-flash"} {
 		require.NoError(t, build(ProviderOpenRouter, model), model)
 	}
 	for _, model := range []string{
-		"anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "openai/gpt-5", "google/gemini-2.5-pro", "",
+		"z-ai/glm-5.3-flash", "z-ai/glm-4.6", "deepseek/deepseek-chat", "anthropic/claude-sonnet-4.5",
+		"anthropic/claude-haiku-4.5", "openai/gpt-4o", "openai/gpt-5", "google/gemini-2.5-pro", "",
 	} {
 		require.Error(t, build(ProviderOpenRouter, model), model)
 	}
-	require.ErrorContains(t, build("anthropic", "z-ai/glm-5.3-flash"), "openrouter")
-	require.ErrorContains(t, build("", "z-ai/glm-5.3-flash"), "openrouter")
+	require.ErrorContains(t, build("anthropic", secondTestModel), "openrouter")
+	require.ErrorContains(t, build("", secondTestModel), "openrouter")
 
 	_, err := NewSubjectVerifier(testChatClient(t, subjectReply("")), "", SubjectSettings{
 		Provider: ProviderOpenRouter, Model: secondTestModel, Reasoning: "low", MaxTokens: 2800,
@@ -91,9 +92,19 @@ func TestSubjectVerifierAllowsOnlyOpenModelsThroughOpenRouter(t *testing.T) {
 	require.ErrorContains(t, err, "gpt-oss")
 }
 
-func TestSubjectSecondPromptCoversBoundaries(t *testing.T) {
-	for _, want := range []string{"1С:ERP", "виртуальная АТС", "предустановленной ОС", "Размытые названия", "дословно"} {
-		require.Contains(t, strings.ToLower(subjectSecondPrompt), strings.ToLower(want))
+func TestSubjectSecondPromptIsAnAddendumToTheFirst(t *testing.T) {
+	addendum := strings.ToLower(subjectSecondAddendum)
+	for _, want := range []string{"предустановленной ос", "дословно"} {
+		require.Contains(t, addendum, want)
 	}
-	require.True(t, strings.HasPrefix(subjectSecondPrompt, strings.TrimSpace(subjectPrompt)))
+	// every boundary of the addendum moves the answer to yes or no: unknown is the first prompt's default
+	for _, useless := range []string{"1с:erp", "виртуальная атс", "размытые названия"} {
+		require.NotContains(t, addendum, useless)
+	}
+	// the addendum never redefines the answer format or the quote rules of the first prompt
+	for _, format := range []string{"software_subject", "json", "yes/no/unknown", "evidence", "reason", "mixed"} {
+		require.NotContains(t, addendum, format)
+	}
+	require.Less(t, len(subjectSecondAddendum), len(subjectPrompt)/2, "an addendum, not a copy")
+	require.NotContains(t, subjectSecondAddendum, strings.TrimSpace(subjectPrompt)[:200])
 }

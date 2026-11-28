@@ -34,7 +34,6 @@ const (
 	subjectFirstDefaultMaxTokens = 2800
 	subjectFirstHighMaxTokens    = 8192
 	reasoningHigh                = "high"
-	secondStageDefaultModel      = "z-ai/glm-5.3-flash"
 	secondStagePath              = "procurement.qualification.subjectFirst.secondStage"
 )
 
@@ -54,7 +53,8 @@ type SubjectFirstConfig struct {
 
 // SecondStageConfig is the second short call over lots the first stage accepted as software: it
 // weeds out lots that are not software. Provider and key are those of llmStages.procurementQualification
-// (openrouter); the model, reasoning and token limit are its own, and the model must be open-weight.
+// (openrouter); the model, reasoning and token limit are its own. The model has no default: it is
+// required when enabled and must be one of the verified open-weight models.
 // Off by default; works only with subjectFirst.percent > 0.
 type SecondStageConfig struct {
 	Enabled   bool   `yaml:"enabled"`
@@ -84,11 +84,11 @@ func (c *SecondStageConfig) applyDefaults(percent int) error {
 	}
 	c.Model = strings.TrimSpace(c.Model)
 	if c.Model == "" {
-		c.Model = secondStageDefaultModel
+		return errors.New(secondStagePath + ".model is required when the second stage is enabled")
 	}
 	if !qualification.OpenSubjectModel(c.Model) {
-		return errors.New(secondStagePath + ".model must be an open-source model (openai/gpt-oss-*, z-ai/glm-*, " +
-			"deepseek/deepseek-*)")
+		return errors.New(secondStagePath + ".model must be a verified open-source model (openai/gpt-oss-120b, " +
+			"openai/gpt-oss-20b, deepseek/deepseek-v4-flash)")
 	}
 	if c.Reasoning == "" {
 		c.Reasoning = subjectFirstDefaultReasoning
