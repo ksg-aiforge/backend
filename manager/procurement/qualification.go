@@ -28,16 +28,17 @@ type SubjectClassifier interface {
 	Classify(
 		context.Context, qualification.ModelRequest,
 	) ([]qualification.ModelFinding, qualification.ModelUsage, error)
+	Info() qualification.SubjectInfo
 }
 
 // Lease budget of the canary. The lease is 10 minutes (work stops 20 s before it), a call takes
-// about 10 s but may take up to 75 s, and one lot can need two calls (the short one and, when it
-// does not settle the subject, the common recheck with documents). So a procurement with more
-// than subjectFirstMaxLots lots keeps the common path, and a lot gets the short call only while at
-// least two full calls (subjectFirstCallBudget) still fit before the deadline.
+// about 10 s but may take as long as its timeout, and one lot can need two calls (the short one and,
+// when it does not settle the subject, the common recheck with documents). So a procurement with
+// more than subjectFirstMaxLots lots keeps the common path, and a lot gets the short call only while
+// both timeouts (short + common, from the configuration) still fit before the deadline.
 const (
-	subjectFirstMaxLots    = 4
-	subjectFirstCallBudget = 2 * 75 * time.Second
+	subjectFirstMaxLots = 4
+	defaultCallTimeout  = 75 * time.Second
 )
 
 type QualificationManager struct {
@@ -49,6 +50,7 @@ type QualificationManager struct {
 
 	subject        SubjectClassifier
 	subjectPercent int
+	commonTimeout  time.Duration
 }
 
 // QualificationOption configures optional manager behaviour.
@@ -65,12 +67,24 @@ func WithSubjectFirst(classifier SubjectClassifier, percent int) QualificationOp
 	}
 }
 
+// WithCommonCallTimeout sets the timeout of the common model call, used to size the lease budget
+// of the canary; it defaults to 75 s like the NeuralProxy default.
+func WithCommonCallTimeout(timeout time.Duration) QualificationOption {
+	return func(m *QualificationManager) {
+		if timeout > 0 {
+			m.commonTimeout = timeout
+		}
+	}
+}
+
 func NewQualificationManager(
 	store storage.ProcurementQualification, documents DocumentExtractor, model QualificationModel,
 	version string, log *slog.Logger, options ...QualificationOption,
 ) *QualificationManager {
 
-	m := &QualificationManager{store: store, documents: documents, model: model, version: version, log: log}
+	m := &QualificationManager{
+		store: store, documents: documents, model: model, version: version, log: log, commonTimeout: defaultCallTimeout,
+	}
 	for _, option := range options {
 		option(m)
 	}
@@ -113,28 +127,26 @@ func (m *QualificationManager) qualify(
 	decisions := make([]entities.QualificationAdmission, 0, len(scoped))
 	texts := make(map[string]qualification.DocumentText)
 	failed := false
-	for i, unit := range scoped {
-		overLimit := 0
-		if len(scoped) > subjectFirstMaxLots && i == 0 {
-			overLimit = len(scoped) // reported once per procurement
-		}
-		result, retry := m.qualifyScoped(ctx, unit, texts, len(scoped) <= subjectFirstMaxLots, overLimit)
+	var skip *lotsSkip // reported once per procurement, by the first lot that reaches the canary check
+	if len(scoped) > subjectFirstMaxLots {
+		skip = &lotsSkip{lots: len(scoped)}
+	}
+	for _, unit := range scoped {
+		result, retry := m.qualifyScoped(ctx, unit, texts, skip == nil, skip)
 		decisions = append(decisions, result)
 		failed = failed || retry
 	}
 	return decisions, failed
 }
 
-func (m *QualificationManager) qualifyUnit(
-	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
-) (entities.QualificationAdmission, bool) {
-
-	return m.qualifyScoped(ctx, unit, texts, true, 0)
+type lotsSkip struct {
+	lots   int
+	logged bool
 }
 
 func (m *QualificationManager) qualifyScoped(
 	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
-	subjectAllowed bool, overLimit int,
+	subjectAllowed bool, skip *lotsSkip,
 ) (entities.QualificationAdmission, bool) {
 
 	facts := qualificationCardFacts(unit)
@@ -151,9 +163,10 @@ func (m *QualificationManager) qualifyScoped(
 	if len(unit.Documents) == 0 && initial.State == entities.QualificationExcluded {
 		return initial, false
 	}
-	if overLimit > 0 && m.subject != nil && qualification.InCanary(unit.Key, m.subjectPercent) {
+	if skip != nil && !skip.logged && m.subject != nil && qualification.InCanary(unit.Key, m.subjectPercent) {
+		skip.logged = true
 		m.log.InfoContext(ctx, "qualification subject skipped",
-			append(m.canaryAttrs(unit.Key, ""), slog.String("reason", "lots"), slog.Int("lots", overLimit),
+			append(m.canaryAttrs(unit.Key, ""), slog.String("reason", "lots"), slog.Int("lots", skip.lots),
 				slog.Int("limit", subjectFirstMaxLots), slog.String("path", "common"))...)
 	}
 	docs, ok := m.extractDocuments(ctx, unit, texts)
@@ -201,7 +214,12 @@ func (m *QualificationManager) assessEvidence(
 				continue
 			}
 		}
-		ok = m.assessCommon(ctx, facts, i, request, nil) && ok
+		path := "control"
+		if canary {
+			path = "canary-common"
+		}
+		ok = m.assessCommon(ctx, facts, i, request, append(m.canaryAttrs(key, facts.LotID),
+			slog.String("path", path), slog.String("criterion", check.Code))) && ok
 	}
 	return ok
 }
@@ -226,7 +244,7 @@ func (m *QualificationManager) trySubject(
 				slog.String("path", "common"))...)
 		return false, false
 	}
-	if deadline, has := ctx.Deadline(); has && time.Until(deadline) < subjectFirstCallBudget {
+	if deadline, has := ctx.Deadline(); has && time.Until(deadline) < m.callBudget() {
 		m.log.InfoContext(ctx, "qualification subject skipped",
 			append(m.canaryAttrs(unit.Key, facts.LotID), slog.String("reason", "budget"),
 				slog.Duration("left", time.Until(deadline)), slog.String("path", "common"))...)
@@ -235,6 +253,16 @@ func (m *QualificationManager) trySubject(
 	subjectRequest := request
 	subjectRequest.Evidence = subjectEvidence
 	return true, m.assessSubject(ctx, facts, index, unit.Key, subjectRequest, request)
+}
+
+// callBudget is the lease time that must remain for the short call and the common recheck,
+// each as long as its configured timeout.
+func (m *QualificationManager) callBudget() time.Duration {
+	short := m.subject.Info().CallTimeout
+	if short <= 0 {
+		short = defaultCallTimeout
+	}
+	return short + m.commonTimeout
 }
 
 func (m *QualificationManager) canaryAttrs(key entities.ProcurementKey, lot string) []any {
@@ -305,7 +333,10 @@ func (m *QualificationManager) assessSubject(
 		return m.recheckSubject(ctx, facts, index, key, common)
 	}
 	finding := findings[0]
-	*facts = qualification.ApplyFindings(*facts, request.Evidence, findings)
+	// The extended evidence (with the lot name) serves the subject only: take just that condition so
+	// that the price, submission and SMB checks never see the added fragment.
+	applied := qualification.ApplyFindings(*facts, request.Evidence, findings)
+	facts.Conditions[index] = applied.Conditions[index]
 	after := facts.Conditions[index]
 	// Anything the short text did not settle (unknown, mixed, rejected quote, veto, unread
 	// documents) goes back to the common path with documents, as the rollout decision says.
@@ -333,7 +364,8 @@ func (m *QualificationManager) recheckSubject(
 	if !needsModel(facts.Conditions[index], *facts) {
 		return true
 	}
-	extra := append(m.canaryAttrs(key, facts.LotID), slog.String("path", "subject-first-fallback"))
+	extra := append(m.canaryAttrs(key, facts.LotID),
+		slog.String("path", "subject-first-fallback"), slog.String("criterion", entities.QualificationSoftware))
 	ok := m.assessCommon(ctx, facts, index, common, extra)
 	qualification.FinishSubjectFallback(&facts.Conditions[index], common.Evidence, facts.LotID)
 	return ok

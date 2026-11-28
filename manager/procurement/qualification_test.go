@@ -381,6 +381,16 @@ func TestQualificationChecksLotDocumentAgainstRoseltorgProcedureSubject(t *testi
 	}
 }
 
+// qualifyUnit is a test helper: the production code always goes through qualifyScoped.
+func (m *QualificationManager) qualifyUnit(
+	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
+) (entities.QualificationAdmission, bool) {
+
+	return m.qualifyScoped(ctx, unit, texts, true, nil)
+}
+
+func (subjectClassifierFunc) Info() qualification.SubjectInfo { return qualification.SubjectInfo{} }
+
 type subjectClassifierFunc func(
 	context.Context, qualification.ModelRequest,
 ) ([]qualification.ModelFinding, qualification.ModelUsage, error)
@@ -848,8 +858,8 @@ func TestSubjectFirstBudgetOfTheLeaseDecidesPerLot(t *testing.T) {
 		budget      time.Duration
 		wantSubject int
 	}{
-		"less than two full calls left": {subjectFirstCallBudget - time.Second, 0},
-		"enough for two full calls":     {subjectFirstCallBudget + time.Minute, 3},
+		"less than two full calls left": {150*time.Second - time.Second, 0},
+		"enough for two full calls":     {150*time.Second + time.Minute, 3},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var calls subjectFirstCalls
@@ -1063,7 +1073,7 @@ func TestSubjectFirstFallbackLogCarriesKeyGroupAndPath(t *testing.T) {
 }
 func TestSubjectFirstLogCarriesGroupSettingsAndEstimatedCost(t *testing.T) {
 	var out bytes.Buffer
-	classifier := &infoClassifier{}
+	classifier := infoClassifier{}
 	m := NewQualificationManager(nil, nil, qualificationModelFunc(func(
 		context.Context, qualification.ModelRequest,
 	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
@@ -1099,10 +1109,12 @@ func TestSubjectFirstLogCarriesGroupSettingsAndEstimatedCost(t *testing.T) {
 	require.Equal(t, "subject-first", found["path"])
 }
 
-type infoClassifier struct{}
+type infoClassifier struct{ timeout time.Duration }
 
-func (infoClassifier) Info() qualification.SubjectInfo {
-	return qualification.SubjectInfo{Model: "test-model", Reasoning: "low", MaxTokens: 2800, Version: "subject-v-1"}
+func (c infoClassifier) Info() qualification.SubjectInfo {
+	return qualification.SubjectInfo{
+		Model: "test-model", Reasoning: "low", MaxTokens: 2800, Version: "subject-v-1", CallTimeout: c.timeout,
+	}
 }
 
 func (infoClassifier) Classify(
@@ -1215,4 +1227,142 @@ func TestSubjectFirstLotWithoutTextIsLogged(t *testing.T) {
 	require.Equal(t, "tektorg:73", skipped[0]["key"])
 	require.Equal(t, "1", skipped[0]["lot"])
 	require.Equal(t, "common", skipped[0]["path"])
+}
+
+func TestSubjectFirstBudgetFollowsTheConfiguredTimeouts(t *testing.T) {
+	// Both calls may take 120 s each: two full calls need 240 s of lease.
+	for name, tc := range map[string]struct {
+		left        time.Duration
+		wantSubject int
+	}{
+		"fits the default but not 2x120": {200 * time.Second, 0},
+		"fits 2x120":                     {260 * time.Second, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls subjectFirstCalls
+			model := qualificationModelFunc(func(
+				_ context.Context, req qualification.ModelRequest,
+			) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+				calls.model = append(calls.model, req.Criteria[0])
+				return nil, qualification.ModelUsage{}, nil
+			})
+			subject := subjectClassifierFunc(func(
+				_ context.Context, req qualification.ModelRequest,
+			) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+				calls.subject = append(calls.subject, req.Criteria[0])
+				return nil, qualification.ModelUsage{}, nil
+			})
+			m := NewQualificationManager(
+				nil,
+				nil,
+				model,
+				"test",
+				slog.New(slog.DiscardHandler),
+				WithSubjectFirst(
+					timedClassifier{subject, 120 * time.Second},
+					100,
+				),
+				WithCommonCallTimeout(120*time.Second),
+			)
+			ctx, cancel := context.WithTimeout(t.Context(), tc.left)
+			defer cancel()
+			m.qualifyScoped(ctx, subjectFirstInput("tektorg", "80"), nil, true, nil)
+			require.Len(t, calls.subject, tc.wantSubject)
+		})
+	}
+}
+
+type timedClassifier struct {
+	subjectClassifierFunc
+
+	timeout time.Duration
+}
+
+func (c timedClassifier) Info() qualification.SubjectInfo {
+	return qualification.SubjectInfo{CallTimeout: c.timeout}
+}
+
+func TestModelUsageLogsCarryTheCohortOfEveryProcurement(t *testing.T) {
+	var inside, outside entities.ProcurementKey
+	for i := range 100 {
+		key := entities.ProcurementKey{Source: "tektorg", ExternalID: strconv.Itoa(i)}
+		if qualification.InCanary(key, 50) && inside.Source == "" {
+			inside = key
+		}
+		if !qualification.InCanary(key, 50) && outside.Source == "" {
+			outside = key
+		}
+	}
+	for key, wantPath := range map[entities.ProcurementKey]string{inside: "canary-common", outside: "control"} {
+		var out bytes.Buffer
+		model := qualificationModelFunc(func(
+			context.Context, qualification.ModelRequest,
+		) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+			return nil, qualification.ModelUsage{}, nil
+		})
+		subject := subjectClassifierFunc(func(
+			_ context.Context, req qualification.ModelRequest,
+		) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+			return undecidedFindings(req), qualification.ModelUsage{}, nil
+		})
+		m := NewQualificationManager(nil, nil, model, "test", slog.New(slog.NewJSONHandler(&out, nil)),
+			WithSubjectFirst(subject, 50))
+		m.qualifyUnit(t.Context(), subjectFirstInput(key.Source, key.ExternalID), nil)
+		records := logRecords(t, &out, "qualification model usage")
+		require.NotEmpty(t, records)
+		for _, record := range records {
+			require.Equal(t, key.Source+":"+key.ExternalID, record["key"])
+			require.EqualValues(t, qualification.CanaryGroup(key), record["group"])
+			require.EqualValues(t, 50, record["percent"])
+			require.NotEmpty(t, record["criterion"])
+			if record["path"] == "subject-first-fallback" {
+				continue
+			}
+			require.Equal(t, wantPath, record["path"])
+		}
+	}
+}
+
+func undecidedFindings(req qualification.ModelRequest) []qualification.ModelFinding {
+	findings, _ := undecidedSubject(req)
+	return findings
+}
+
+func TestSubjectFirstLotsLogComesFromTheFirstLotThatReachesTheCheck(t *testing.T) {
+	var out bytes.Buffer
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(_ qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return nil, nil
+	})
+	m.log = slog.New(slog.NewJSONHandler(&out, nil))
+	input := multiLotInput("81", subjectFirstMaxLots+1)
+	input.Card.Lots[0].Subject = "Ремонт кровли здания" // the rules settle lot 0 before any model call
+	m.qualify(t.Context(), input)
+	skipped := logRecords(t, &out, "qualification subject skipped")
+	require.Len(t, skipped, 1)
+	require.Equal(t, "lots", skipped[0]["reason"])
+	require.EqualValues(t, subjectFirstMaxLots+1, skipped[0]["lots"])
+}
+
+func TestSubjectFirstEvidenceOfTheLotNameDoesNotTouchOtherCriteria(t *testing.T) {
+	build := func(subject string) entities.QualificationInput {
+		input := lotSubjectInput("82")
+		input.Card.Lots[0].Subject = subject
+		return input
+	}
+	// A lot name that looks like a price, a submission rule or an SMB rule must not move those criteria.
+	hostile := "НМЦ: 500000 руб."
+	run := func(subject string) []entities.QualificationCheck {
+		var calls subjectFirstCalls
+		m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+			return undecidedFindings(req), nil
+		})
+		got, _ := m.qualifyUnit(t.Context(), build(subject), nil)
+		return got.Conditions[1:]
+	}
+	require.Equal(t, run("Поставка бумаги"), run(hostile))
 }
