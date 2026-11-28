@@ -245,8 +245,13 @@ var (
 	subjectQuoteLabel = regexp.MustCompile(
 		`(?i)^[\s\x{00A0}\x{2007}\x{202F}]*(?:название|позиция|лот|предмет процедуры)` +
 			`[\s\x{00A0}\x{2007}\x{202F}]*:[\s\x{00A0}\x{2007}\x{202F}]*`)
+	// Only a recognised quantity suffix is dropped: "(60 шт)", "(2 ед.)", "(1 компл.)";
+	// other brackets, like "(ЕИС Закупки)", name the subject and stay.
 	subjectQuoteTail = regexp.MustCompile(
-		`[\s\x{00A0}\x{2007}\x{202F}]*\([^()]*\)[\s\x{00A0}\x{2007}\x{202F}]*$`)
+		`(?i)[\s\x{00A0}\x{2007}\x{202F}]*\([\s\x{00A0}\x{2007}\x{202F}]*[0-9]+(?:[.,][0-9]+)?` +
+			`[\s\x{00A0}\x{2007}\x{202F}]*(?:шт|ед|компл|комплект|упак|уп|л|мл|кг|г|т|м|м2|м3|пог\.?\s*м|рул|пар|` +
+			`набор|лист|тыс|экз|бут|пач|кор)[а-я]*\.?[\s\x{00A0}\x{2007}\x{202F}]*\)` +
+			`[\s\x{00A0}\x{2007}\x{202F}]*$`)
 	subjectQuoteSkip = regexp.MustCompile(`[\s\x{00A0}\x{2007}\x{202F}"'«»“”„‘’]+`)
 )
 
@@ -352,6 +357,8 @@ func matchSubjectLine(
 	for _, line := range fragment.intactLines() {
 		compact, usable := prepareLine(fragment, line)
 		if usable && subjectQuoteFits(finding.Verdict, quote, compact) &&
+			(finding.Verdict != entities.QualificationNo ||
+				describesNonSoftwareSubject(stripSubjectQuote(rawQuote), line)) &&
 			!subjectNegated(line, quoteText(finding.Verdict, rawQuote)) {
 
 			return line, true
@@ -366,6 +373,33 @@ func quoteText(verdict entities.QualificationVerdict, quote string) string {
 		return stripSubjectQuote(quote)
 	}
 	return quote
+}
+
+// genericSubjectWords are the words of a general title ("Оказание услуг", "Поставка товара").
+// A "no" quote needs at least one word that is not among them (and not a bare number).
+var genericSubjectWords = map[string]struct{}{
+	"оказание": {}, "оказанию": {}, "услуг": {}, "услуги": {}, "услуга": {}, "услугу": {}, "выполнение": {},
+	"выполнению": {}, "работ": {}, "работы": {}, "работа": {}, "поставка": {}, "поставки": {}, "поставку": {},
+	"товар": {}, "товара": {}, "товаров": {}, "товары": {}, "продукции": {}, "продукция": {}, "закупка": {},
+	"закупки": {}, "приобретение": {}, "для": {}, "нужд": {}, "нужды": {}, "по": {}, "на": {}, "и": {}, "в": {},
+	"из": {}, "года": {}, "год": {}, "г": {}, "лот": {}, "лота": {}, "заказчика": {}, "организации": {},
+	"учреждения": {}, "предприятия": {}, "разовая": {}, "разовой": {},
+}
+
+func hasSubjectWord(loose string) bool {
+	for _, word := range strings.Fields(loose) {
+		if _, generic := genericSubjectWords[word]; generic || strings.Trim(word, "0123456789") == "" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// describesNonSoftwareSubject screens the quoted line: a general title or an information
+// system (support of "информационной системы" is software) does not prove a non-software subject.
+func describesNonSoftwareSubject(quote, line string) bool {
+	return hasSubjectWord(subjectLoose(quote)) && !strings.Contains(subjectLoose(line), "информационн")
 }
 
 func subjectQuoteFits(verdict entities.QualificationVerdict, quote, line string) bool {

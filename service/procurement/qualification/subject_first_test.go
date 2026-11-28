@@ -524,27 +524,27 @@ func TestSubjectFirstNoQuoteLengthBoundaries(t *testing.T) {
 
 func TestSubjectFirstNoQuoteNormalisation(t *testing.T) {
 	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
-		{ID: "e1", Source: cardTitleSource, Text: "Поставка товара для нужд учреждения"},
+		{ID: "e1", Source: cardTitleSource, Text: "Поставка бумаги офисной для нужд учреждения"},
 		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Бумага офисная А4 (60 шт)\nописание: плотная"},
 		{ID: "e3", Source: "card.lots.items", LotID: "1", Text: "Насос"},
-		{ID: "e4", Source: "card.Описание", Text: "Поставка товара для нужд департамента"},
+		{ID: "e4", Source: "card.Описание", Text: "Поставка бумаги для нужд департамента"},
 		{ID: "e5", Source: "card.lots.items", LotID: "1", Text: "Бумага офисная"},
 	}}
 	for name, tc := range map[string]struct {
 		id, quote string
 		want      entities.QualificationVerdict
 	}{
-		"label prefix":            {"e1", "название: Поставка товара для нужд", entities.QualificationNo},
-		"label prefix uppercase":  {"e1", "Название:  ПОСТАВКА ТОВАРА ДЛЯ НУЖД", entities.QualificationNo},
+		"label prefix":            {"e1", "название: Поставка бумаги офисной для нужд", entities.QualificationNo},
+		"label prefix uppercase":  {"e1", "Название:  ПОСТАВКА БУМАГИ ОФИСНОЙ ДЛЯ НУЖД", entities.QualificationNo},
 		"position label":          {"e2", "позиция: Бумага офисная А4", entities.QualificationNo},
 		"quantity brackets":       {"e2", "Бумага офисная А4 (60 шт)", entities.QualificationNo},
 		"label and brackets":      {"e2", "позиция: Бумага офисная А4 (60 шт)", entities.QualificationNo},
-		"quotes and dot":          {"e1", "«Поставка товара для нужд учреждения».", entities.QualificationNo},
-		"ascii quotes and spaces": {"e1", ` "Поставка товара для нужд учреждения" `, entities.QualificationNo},
+		"quotes and dot":          {"e1", "«Поставка бумаги офисной для нужд учреждения».", entities.QualificationNo},
+		"ascii quotes and spaces": {"e1", ` "Поставка бумаги офисной для нужд учреждения" `, entities.QualificationNo},
 		"five rune line":          {"e3", "Насос", entities.QualificationNo},
 		"too short for the floor": {"e5", "Бумага", entities.QualificationUnknown},
 		"description of position": {"e2", "описание: плотная", entities.QualificationUnknown},
-		"general description":     {"e4", "Поставка товара для нужд департамента", entities.QualificationUnknown},
+		"general description":     {"e4", "Поставка бумаги для нужд департамента", entities.QualificationUnknown},
 		"label alone":             {"e1", "название:", entities.QualificationUnknown},
 		"not in the line":         {"e1", "Поставка оборудования для нужд", entities.QualificationUnknown},
 	} {
