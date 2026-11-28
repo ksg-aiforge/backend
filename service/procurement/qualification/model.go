@@ -116,7 +116,8 @@ func incompleteDocumentsFor(evidence EvidenceSet, lotID string) bool {
 	if lotID == "" {
 		return len(evidence.incompleteDocumentLots) > 0
 	}
-	return slices.Contains(evidence.incompleteDocumentLots, lotID) || slices.Contains(evidence.incompleteDocumentLots, "")
+	return slices.Contains(evidence.incompleteDocumentLots, lotID) ||
+		slices.Contains(evidence.incompleteDocumentLots, "")
 }
 
 func applyCheckedFinding(

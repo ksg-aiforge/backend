@@ -724,14 +724,17 @@ func subjectFirstInputWithDocument(id string) entities.QualificationInput {
 
 func TestSubjectFirstUndecidedGoesBackToTheCommonPathWithDocuments(t *testing.T) {
 	const tz = "Предмет закупки: Лицензия Kaspersky Endpoint Security"
-	unknown := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+	undecided := func(req qualification.ModelRequest) []qualification.ModelFinding {
 		return []qualification.ModelFinding{{
 			Code: entities.QualificationSoftware, Verdict: entities.QualificationUnknown, LotID: req.LotID,
 			Reason: "неясно", Origin: qualification.OriginSubjectFirst,
-		}}, nil
+		}}
+	}
+	unknown := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return undecided(req), nil
 	}
 	mixed := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
-		findings, _ := unknown(req)
+		findings := undecided(req)
 		findings[0].Mixed = true
 		return findings, nil
 	}
@@ -744,7 +747,11 @@ func TestSubjectFirstUndecidedGoesBackToTheCommonPathWithDocuments(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			var calls subjectFirstCalls
 			m := subjectFirstWithDocument(&calls, answer, tz, false)
-			got, retry := m.qualifyUnit(t.Context(), subjectFirstInputWithDocument("20"), make(map[string]qualification.DocumentText))
+			got, retry := m.qualifyUnit(
+				t.Context(),
+				subjectFirstInputWithDocument("20"),
+				make(map[string]qualification.DocumentText),
+			)
 			require.False(t, retry)
 			require.Equal(t, []string{entities.QualificationSoftware}, calls.subject)
 			require.Contains(t, calls.model, entities.QualificationSoftware, "the common path rechecks the subject")
@@ -757,7 +764,11 @@ func TestSubjectFirstUndecidedGoesBackToTheCommonPathWithDocuments(t *testing.T)
 		m := subjectFirstWithDocument(&calls, func(qualification.ModelRequest) ([]qualification.ModelFinding, error) {
 			return nil, errors.New("down")
 		}, tz, false)
-		got, retry := m.qualifyUnit(t.Context(), subjectFirstInputWithDocument("21"), make(map[string]qualification.DocumentText))
+		got, retry := m.qualifyUnit(
+			t.Context(),
+			subjectFirstInputWithDocument("21"),
+			make(map[string]qualification.DocumentText),
+		)
 		require.True(t, retry)
 		require.NotContains(t, calls.model, entities.QualificationSoftware)
 		require.Equal(t, entities.QualificationModelError, got.Conditions[0].ReasonCode)
@@ -811,7 +822,7 @@ func multiLotInput(id string, lots int) entities.QualificationInput {
 func TestSubjectFirstLotLimitKeepsTheLeaseBudget(t *testing.T) {
 	for lots, wantSubject := range map[int]int{3: 3, subjectFirstMaxLots: subjectFirstMaxLots, subjectFirstMaxLots + 1: 0} {
 		var calls subjectFirstCalls
-		m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		m := subjectFirstManager(&calls, func(_ qualification.ModelRequest) ([]qualification.ModelFinding, error) {
 			return nil, nil
 		})
 		results, _ := m.qualify(t.Context(), multiLotInput("40", lots))
@@ -834,7 +845,7 @@ func countOf(values []string, want string) int {
 
 func TestSubjectFirstMultiLotStopsAtTheLeaseDeadlineAndRetries(t *testing.T) {
 	var calls subjectFirstCalls
-	m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+	m := subjectFirstManager(&calls, func(_ qualification.ModelRequest) ([]qualification.ModelFinding, error) {
 		time.Sleep(25 * time.Millisecond)
 		return nil, errors.New("slow")
 	})

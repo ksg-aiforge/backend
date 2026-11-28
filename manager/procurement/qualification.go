@@ -175,10 +175,7 @@ func (m *QualificationManager) assessEvidence(
 			break
 		}
 		check := &facts.Conditions[i]
-		if check.Verdict != entities.QualificationUnknown || check.Conflict ||
-			(check.Code == entities.QualificationNMC && facts.PriceAbsent) ||
-			(check.Code == entities.QualificationSoftware && facts.MixedSubject) {
-
+		if !needsModel(*check, *facts) {
 			continue
 		}
 		request := qualification.ModelRequest{Evidence: evidence, Criteria: []string{check.Code}, LotID: facts.LotID}
@@ -196,6 +193,12 @@ func (m *QualificationManager) assessEvidence(
 		ok = m.assessCommon(ctx, facts, i, request) && ok
 	}
 	return ok
+}
+
+func needsModel(check entities.QualificationCheck, facts entities.QualificationFacts) bool {
+	return check.Verdict == entities.QualificationUnknown && !check.Conflict &&
+		(check.Code != entities.QualificationNMC || !facts.PriceAbsent) &&
+		(check.Code != entities.QualificationSoftware || !facts.MixedSubject)
 }
 
 func (m *QualificationManager) assessCommon(

@@ -440,20 +440,61 @@ func quoteText(verdict entities.QualificationVerdict, quote string) string {
 	return quote
 }
 
-// genericSubjectWords are the words of a general title ("Оказание услуг", "Поставка товара").
+// genericSubjectWord reports the words of a general title ("Оказание услуг", "Поставка товара").
 // A "no" quote needs at least one word that is not among them (and not a bare number).
-var genericSubjectWords = map[string]struct{}{
-	"оказание": {}, "оказанию": {}, "услуг": {}, "услуги": {}, "услуга": {}, "услугу": {}, "выполнение": {},
-	"выполнению": {}, "работ": {}, "работы": {}, "работа": {}, "поставка": {}, "поставки": {}, "поставку": {},
-	"товар": {}, "товара": {}, "товаров": {}, "товары": {}, "продукции": {}, "продукция": {}, "закупка": {},
-	"закупки": {}, "приобретение": {}, "для": {}, "нужд": {}, "нужды": {}, "по": {}, "на": {}, "и": {}, "в": {},
-	"из": {}, "года": {}, "год": {}, "г": {}, "лот": {}, "лота": {}, "заказчика": {}, "организации": {},
-	"учреждения": {}, "предприятия": {}, "разовая": {}, "разовой": {},
+func genericSubjectWord(word string) bool {
+	switch word {
+	case "оказание",
+		"оказанию",
+		"услуг",
+		"услуги",
+		"услуга",
+		"услугу",
+		"выполнение",
+		"выполнению",
+		"работ",
+		"работы",
+		"работа",
+		"поставка",
+		"поставки",
+		"поставку",
+		"товар",
+		"товара",
+		"товаров",
+		"товары",
+		"продукции",
+		"продукция",
+		"закупка",
+		"закупки",
+		"приобретение",
+		"для",
+		"нужд",
+		"нужды",
+		"по",
+		"на",
+		"и",
+		"в",
+		"из",
+		"года",
+		"год",
+		"г",
+		"лот",
+		"лота",
+		"заказчика",
+		"организации",
+		"учреждения",
+		"предприятия",
+		"разовая",
+		"разовой":
+		return true
+	default:
+		return false
+	}
 }
 
 func hasSubjectWord(loose string) bool {
 	for _, word := range strings.Fields(loose) {
-		if _, generic := genericSubjectWords[word]; generic || strings.Trim(word, "0123456789") == "" {
+		if genericSubjectWord(word) || strings.Trim(word, "0123456789") == "" {
 			continue
 		}
 		return true
