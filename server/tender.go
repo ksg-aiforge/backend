@@ -22,6 +22,8 @@ type TenderReader interface {
 	ExportRows(context.Context, time.Time, manager.TenderReadQuery) ([]manager.TenderExportRow, error)
 	List(context.Context, time.Time, manager.TenderReadQuery) (manager.TenderReadResult, error)
 	Get(context.Context, time.Time, string) (manager.TenderDetail, bool, error)
+	ListComments(context.Context, time.Time, string) ([]manager.TenderFeedEntry, bool, error)
+	AddComment(context.Context, time.Time, string, string, string) (manager.TenderDetail, bool, error)
 }
 
 type TenderServer struct {
@@ -93,6 +95,48 @@ func (s *TenderServer) GetTender(
 	detail, found, err := s.reader.Get(ctx, s.now().UTC(), request.GetId())
 	if err != nil {
 		return nil, status.Error(codes.Internal, "reading tender")
+	}
+	if !found {
+		return nil, status.Error(codes.NotFound, "tender not found")
+	}
+	return tenderDetailProto(detail), nil
+}
+
+func (s *TenderServer) ListComments(
+	ctx context.Context, request *procurementv1.ListCommentsRequest,
+) (*procurementv1.ListCommentsResponse, error) {
+
+	if request.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "tender ID is required")
+	}
+	entries, found, err := s.reader.ListComments(ctx, s.now().UTC(), request.GetId())
+	if err != nil {
+		return nil, status.Error(codes.Internal, "reading tender comments")
+	}
+	if !found {
+		return nil, status.Error(codes.NotFound, "tender not found")
+	}
+	return &procurementv1.ListCommentsResponse{Items: feedEntriesProto(entries)}, nil
+}
+
+func (s *TenderServer) AddComment(
+	ctx context.Context, request *procurementv1.AddCommentRequest,
+) (*procurementv1.TenderDetail, error) {
+
+	if request.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "tender ID is required")
+	}
+	text := strings.TrimSpace(request.GetText())
+	if text == "" {
+		return nil, status.Error(codes.InvalidArgument, "comment text is required")
+	}
+	author := UserName(ctx)
+	if author == "" {
+		author = defaultDemoUserName
+	}
+	detail, found, err := s.reader.AddComment(ctx, s.now().UTC(), request.GetId(), text, author)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "adding tender comment")
 	}
 	if !found {
 		return nil, status.Error(codes.NotFound, "tender not found")
@@ -295,8 +339,20 @@ func tenderDetailProto(detail manager.TenderDetail) *procurementv1.TenderDetail 
 	for _, file := range detail.Files {
 		files = append(files, &procurementv1.TenderFile{Name: file.Name, Url: file.URL})
 	}
-	comments := make([]*procurementv1.FeedEntry, 0, len(detail.Comments))
-	for _, comment := range detail.Comments {
+	history := make([]*procurementv1.Decision, 0, len(detail.DecisionHistory))
+	for _, decision := range detail.DecisionHistory {
+		history = append(history, decisionProto(decision))
+	}
+	return &procurementv1.TenderDetail{
+		Tender: tenderProto(detail.TenderSummary), Items: items, Files: files,
+		Proposal: proposalProto(detail.Proposal), Comments: feedEntriesProto(detail.Comments), DecisionHistory: history,
+		Now: timestamppb.New(detail.Now.UTC()),
+	}
+}
+
+func feedEntriesProto(entries []manager.TenderFeedEntry) []*procurementv1.FeedEntry {
+	comments := make([]*procurementv1.FeedEntry, 0, len(entries))
+	for _, comment := range entries {
 		view := &procurementv1.FeedEntry{
 			Id: comment.ID, Kind: comment.Kind, AuthorName: comment.AuthorName,
 			CreatedAt: timestamppb.New(comment.CreatedAt.UTC()), Text: comment.Text,
@@ -307,15 +363,7 @@ func tenderDetailProto(detail manager.TenderDetail) *procurementv1.TenderDetail 
 		}
 		comments = append(comments, view)
 	}
-	history := make([]*procurementv1.Decision, 0, len(detail.DecisionHistory))
-	for _, decision := range detail.DecisionHistory {
-		history = append(history, decisionProto(decision))
-	}
-	return &procurementv1.TenderDetail{
-		Tender: tenderProto(detail.TenderSummary), Items: items, Files: files,
-		Proposal: proposalProto(detail.Proposal), Comments: comments, DecisionHistory: history,
-		Now: timestamppb.New(detail.Now.UTC()),
-	}
+	return comments
 }
 
 func proposalProto(proposal manager.TenderProposal) *procurementv1.Proposal {
