@@ -176,7 +176,7 @@ func (m *QualificationManager) assessEvidence(
 			if qualification.HasSubjectText(subjectEvidence, facts.LotID) {
 				subjectRequest := request
 				subjectRequest.Evidence = subjectEvidence
-				ok = m.assessSubject(ctx, facts, i, key, subjectRequest) && ok
+				ok = m.assessSubject(ctx, facts, i, key, subjectRequest, request) && ok
 				continue
 			}
 		}
@@ -208,7 +208,7 @@ func (m *QualificationManager) assessCommon(
 // verdict, mixed, accepted (the quote passed verification), veto (signs of software in sources).
 func (m *QualificationManager) assessSubject(
 	ctx context.Context, facts *entities.QualificationFacts, index int, key entities.ProcurementKey,
-	request qualification.ModelRequest,
+	request, common qualification.ModelRequest,
 ) bool {
 
 	check := &facts.Conditions[index]
@@ -229,17 +229,25 @@ func (m *QualificationManager) assessSubject(
 		return false
 	}
 	if len(findings) != 1 || findings[0].Code != check.Code {
-		m.log.InfoContext(ctx, "qualification subject usage", append(attrs, slog.String("verdict", "none"))...)
-		return true
+		m.log.InfoContext(ctx, "qualification subject usage",
+			append(attrs, slog.String("verdict", "none"), slog.Bool("fallback", true))...)
+		return m.assessCommon(ctx, facts, index, common)
 	}
 	finding := findings[0]
 	*facts = qualification.ApplyFindings(*facts, request.Evidence, findings)
 	after := facts.Conditions[index]
+	// Anything the short text did not settle (unknown, mixed, rejected quote, veto, unread
+	// documents) goes back to the common path with documents, as the rollout decision says.
+	fallback := after.Verdict == entities.QualificationUnknown && !after.Conflict
 	m.log.InfoContext(ctx, "qualification subject usage", append(attrs,
 		slog.String("verdict", string(finding.Verdict)), slog.Bool("mixed", finding.Mixed),
 		slog.Bool("accepted", after.Verdict == finding.Verdict && finding.Verdict != entities.QualificationUnknown),
 		slog.Bool("veto", qualification.SubjectFirstVeto(finding, request.Evidence)),
+		slog.Bool("fallback", fallback),
 	)...)
+	if fallback {
+		return m.assessCommon(ctx, facts, index, common)
+	}
 	return true
 }
 

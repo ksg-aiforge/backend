@@ -562,7 +562,8 @@ func TestSubjectFirstCanaryIsSelectedByKeyHash(t *testing.T) {
 		)
 		m.qualifyUnit(t.Context(), subjectFirstInput(key.Source, key.ExternalID), nil)
 		require.Equal(t, wantSubject, len(calls.subject) == 1, key)
-		require.Equal(t, !wantSubject, slices.Contains(calls.model, entities.QualificationSoftware), key)
+		// A stub that decides nothing sends the canary back to the common path.
+		require.True(t, slices.Contains(calls.model, entities.QualificationSoftware), key)
 	}
 }
 
@@ -665,4 +666,99 @@ func TestSubjectFirstLotNameVetoesNoAndOffKeepsInput(t *testing.T) {
 	require.Equal(t, qualification.BuildEvidence(input, nil), common)
 	_, found := lotSubjectText(common)
 	require.False(t, found)
+}
+
+func subjectFirstWithDocument(
+	calls *subjectFirstCalls, subjectAnswer func(qualification.ModelRequest) ([]qualification.ModelFinding, error),
+	docText string, limited bool,
+) *QualificationManager {
+
+	extractor := qualificationDocumentExtractor(func(
+		_ context.Context, file entities.QualificationDocument,
+	) (qualification.DocumentText, error) {
+
+		return qualification.DocumentText{File: file, Text: docText, Limited: limited}, nil
+	})
+	model := qualificationModelFunc(func(
+		_ context.Context, req qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		calls.model = append(calls.model, req.Criteria[0])
+		if req.Criteria[0] != entities.QualificationSoftware {
+			return nil, qualification.ModelUsage{}, nil
+		}
+		for _, fragment := range req.Evidence.Fragments {
+			if strings.Contains(fragment.Text, "Kaspersky") {
+				return []qualification.ModelFinding{{
+					Code: entities.QualificationSoftware, Verdict: entities.QualificationYes, LotID: req.LotID,
+					Reason: "в документе лицензия", Evidence: []qualification.ModelCitation{{
+						ID: fragment.ID, Quote: strings.TrimSpace(fragment.Text),
+					}},
+				}}, qualification.ModelUsage{}, nil
+			}
+		}
+		return nil, qualification.ModelUsage{}, nil
+	})
+	subject := subjectClassifierFunc(func(
+		_ context.Context, req qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		calls.subject = append(calls.subject, req.Criteria[0])
+		findings, err := subjectAnswer(req)
+		return findings, qualification.ModelUsage{}, err
+	})
+	return NewQualificationManager(
+		nil, extractor, model, "test", slog.New(slog.DiscardHandler), WithSubjectFirst(subject, 100),
+	)
+}
+
+func subjectFirstInputWithDocument(id string) entities.QualificationInput {
+	input := subjectFirstInput("tektorg", id)
+	input.Documents = []entities.QualificationDocument{{
+		File: entities.ProcurementFile{ID: "tz", Name: "tz.docx", LotID: "1"}, State: qualificationDocumentReady,
+		Object: &entities.ProcurementObject{SHA256: "tz"},
+	}}
+	return input
+}
+
+func TestSubjectFirstUndecidedGoesBackToTheCommonPathWithDocuments(t *testing.T) {
+	const tz = "Предмет закупки: Лицензия Kaspersky Endpoint Security"
+	unknown := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return []qualification.ModelFinding{{
+			Code: entities.QualificationSoftware, Verdict: entities.QualificationUnknown, LotID: req.LotID,
+			Reason: "неясно", Origin: qualification.OriginSubjectFirst,
+		}}, nil
+	}
+	mixed := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		findings, _ := unknown(req)
+		findings[0].Mixed = true
+		return findings, nil
+	}
+	unaccepted := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return subjectFinding(req, entities.QualificationNo, "Поставка канцелярских товаров"), nil
+	}
+	for name, answer := range map[string]func(qualification.ModelRequest) ([]qualification.ModelFinding, error){
+		"unknown": unknown, "mixed": mixed, "unaccepted quote": unaccepted,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls subjectFirstCalls
+			m := subjectFirstWithDocument(&calls, answer, tz, false)
+			got, retry := m.qualifyUnit(t.Context(), subjectFirstInputWithDocument("20"), make(map[string]qualification.DocumentText))
+			require.False(t, retry)
+			require.Equal(t, []string{entities.QualificationSoftware}, calls.subject)
+			require.Contains(t, calls.model, entities.QualificationSoftware, "the common path rechecks the subject")
+			require.Equal(t, entities.QualificationYes, got.Conditions[0].Verdict, "the document names the software")
+		})
+	}
+
+	t.Run("call error is model_error and not rechecked", func(t *testing.T) {
+		var calls subjectFirstCalls
+		m := subjectFirstWithDocument(&calls, func(qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+			return nil, errors.New("down")
+		}, tz, false)
+		got, retry := m.qualifyUnit(t.Context(), subjectFirstInputWithDocument("21"), make(map[string]qualification.DocumentText))
+		require.True(t, retry)
+		require.NotContains(t, calls.model, entities.QualificationSoftware)
+		require.Equal(t, entities.QualificationModelError, got.Conditions[0].ReasonCode)
+	})
 }
