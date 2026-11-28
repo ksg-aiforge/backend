@@ -95,13 +95,25 @@ func NewSubjectClassifier(
 	client proxyv1.NeuralProxyAPIClient, key string, settings SubjectSettings,
 ) (*SubjectClassifier, error) {
 
+	// The short call is built and measured for open-source gpt-oss models through OpenRouter only.
+	return newSubjectClassifier(client, key, settings, subjectPrompt, "subject-first-v1",
+		"subject classifier needs an openai/gpt-oss-* model through openrouter",
+		func(model string) bool { return strings.HasPrefix(model, subjectModelPrefix) })
+}
+
+// newSubjectClassifier is shared by both stages: only the prompt, the identity tag and the allowed
+// model families differ, so the sessions and versions of the stages never mix.
+func newSubjectClassifier(
+	client proxyv1.NeuralProxyAPIClient, key string, settings SubjectSettings, prompt, tag, modelError string,
+	allowed func(model string) bool,
+) (*SubjectClassifier, error) {
+
 	model := strings.TrimSpace(settings.Model)
 	if model == "" || settings.MaxTokens <= 0 {
 		return nil, errors.New("subject classifier requires a model and a positive maxTokens")
 	}
-	// The short call is built and measured for open-source gpt-oss models through OpenRouter only.
-	if settings.Provider != ProviderOpenRouter || !strings.HasPrefix(model, subjectModelPrefix) {
-		return nil, errors.New("subject classifier needs an openai/gpt-oss-* model through openrouter")
+	if settings.Provider != ProviderOpenRouter || !allowed(model) {
+		return nil, errors.New(modelError)
 	}
 	if strings.TrimSpace(key) == "" {
 		return nil, errors.New("subject classifier provider key is empty")
@@ -117,12 +129,12 @@ func NewSubjectClassifier(
 	if err != nil {
 		return nil, err
 	}
-	system := strings.TrimSpace(subjectPrompt)
+	system := strings.TrimSpace(prompt)
 	if system == "" {
 		return nil, errors.New("subject classifier prompt is empty")
 	}
-	identity := fmt.Sprintf("subject-first-v1\x00%s\x00%s\x00%q\x00%d\x00%s\x00%s",
-		ProviderOpenRouter, model, effort, settings.MaxTokens, system, subjectSchema)
+	identity := fmt.Sprintf("%s\x00%s\x00%s\x00%q\x00%d\x00%s\x00%s",
+		tag, ProviderOpenRouter, model, effort, settings.MaxTokens, system, subjectSchema)
 	if settings.PriceInputPer1M < 0 || settings.PriceOutputPer1M < 0 {
 		return nil, errors.New("subject classifier prices cannot be negative")
 	}
@@ -505,6 +517,12 @@ func SubjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
 	default:
 		return ""
 	}
+}
+
+// SubjectNoHeldForDocuments reports a subject-first "no" whose quotes were accepted and which only
+// the unread lot documents keep from being final.
+func SubjectNoHeldForDocuments(finding ModelFinding, set EvidenceSet) bool {
+	return SubjectNoQuoteRejection(finding, set) == quoteRejectedUnreadDocs
 }
 
 // matchSubjectCitations resolves citations against intact lines. prepare turns the model quote
