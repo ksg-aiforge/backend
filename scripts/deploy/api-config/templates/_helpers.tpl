@@ -59,6 +59,43 @@ llmStages:
     maxTokens: {{ required (printf "llmStages.%s.maxTokens is required" $name) $stage.maxTokens }}
 {{- end }}
 
+{{- /*
+  The cascade settings decide the version of qualification results, so the API must see them
+  (not prices, not keys). Only the keys that are present are written: the Go defaults fill the rest.
+*/}}
+{{- $procurement := default dict .Values.procurement }}
+{{- $qualification := default dict $procurement.qualification }}
+{{- $subject := default dict $qualification.subjectFirst }}
+{{- if $subject }}
+procurement:
+  qualification:
+    subjectFirst:
+{{- if hasKey $subject "enabled" }}
+      enabled: {{ $subject.enabled }}
+{{- end }}
+{{- with $subject.reasoning }}
+      reasoning: {{ . | quote }}
+{{- end }}
+{{- with $subject.maxTokens }}
+      maxTokens: {{ . }}
+{{- end }}
+{{- with $subject.secondStage }}
+      secondStage:
+{{- if hasKey . "enabled" }}
+        enabled: {{ .enabled }}
+{{- end }}
+{{- with .model }}
+        model: {{ . | quote }}
+{{- end }}
+{{- with .reasoning }}
+        reasoning: {{ . | quote }}
+{{- end }}
+{{- with .maxTokens }}
+        maxTokens: {{ . }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 meilisearch:
   index: {{ required "meilisearch.index is required" .Values.meilisearch.index | quote }}
   embedder: {{ required "meilisearch.embedder is required" .Values.meilisearch.embedder | quote }}

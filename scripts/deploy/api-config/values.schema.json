@@ -48,6 +48,34 @@
         "procurementMatchSelect": {"$ref": "#/definitions/stage"}
       }
     },
+    "procurement": {
+      "type": "object",
+      "properties": {
+        "qualification": {
+          "type": "object",
+          "properties": {
+            "subjectFirst": {
+              "type": "object",
+              "not": {"required": ["percent"]},
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "reasoning": {"enum": ["off", "minimal", "low", "medium", "high"]},
+                "maxTokens": {"type": "integer", "minimum": 1},
+                "secondStage": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {"type": "boolean"},
+                    "model": {"type": "string", "minLength": 1},
+                    "reasoning": {"enum": ["off", "minimal", "low", "medium", "high"]},
+                    "maxTokens": {"type": "integer", "minimum": 1}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "meilisearch": {
       "type": "object",
       "required": ["index", "embedder", "templateBytes", "limit", "expandBelow"],

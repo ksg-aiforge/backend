@@ -46,6 +46,14 @@ grep -Fqx '  passwordFile: /var/run/ai-forge/cockroach/password' "$fixture/api.y
 grep -Fqx '  caCert: /var/run/ai-forge/cockroach/ca.crt' "$fixture/api.yaml"
 grep -Fqx '  requireVersionSettings: true' "$fixture/api.yaml"
 grep -Fqx '    - https://softline.ksg.rocks' "$fixture/api.yaml"
+grep -Fqx '      secondStage:' "$fixture/api.yaml"
+grep -Fqx '        model: "openai/gpt-oss-120b"' "$fixture/api.yaml"
+for unsafe in price converterUrl; do
+  if grep -Fq "$unsafe" "$fixture/api.yaml"; then
+    printf 'cascade prices or converter leaked into API config: %s\n' "$unsafe" >&2
+    exit 1
+  fi
+done
 if grep -q '^s3:' "$fixture/api.yaml"; then
   echo 'S3 configuration belongs to the shared agent YAML' >&2
   exit 1
@@ -67,6 +75,11 @@ changed_name=$("$yaml_json" "$fixture/changed.yaml" | jq -er '.metadata.name')
 sed 's#/var/run/ai-forge/cockroach/username#/arbitrary/username#' "$source_config" >"$fixture/bad-ref.yaml"
 if bash "$script" render "$fixture/bad-ref.yaml" "$sha" "$fixture/bad-ref-output.yaml"; then
   echo 'arbitrary credential file reference was accepted' >&2
+  exit 1
+fi
+awk '{print} /^    subjectFirst:$/ {print "      percent: 20"}' "$source_config" >"$fixture/percent.yaml"
+if bash "$script" render "$fixture/percent.yaml" "$sha" "$fixture/percent-output.yaml"; then
+  echo 'the removed subjectFirst.percent was accepted' >&2
   exit 1
 fi
 sed '/maxTokens: 2800/d' "$source_config" >"$fixture/missing-version.yaml"
