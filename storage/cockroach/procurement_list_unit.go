@@ -100,9 +100,11 @@ func projectTenderListUnit(input tenderListProjectionInput) tenderListProjection
 		result.PublicStatus = tenderListStatusNew
 		result.StatusRank = 1
 	}
+	// Old state until there is a new one: a lot that was excluded stays hidden while its result is
+	// recomputed, and a lot without any state yet is shown as processing.
 	result.Visible = (input.ProcurementStatus == string(entities.ProcurementStatusOpen) ||
 		input.ProcurementStatus == string(entities.ProcurementStatusUnknown)) &&
-		(processing || input.AdmissionState != string(entities.QualificationExcluded))
+		input.AdmissionState != string(entities.QualificationExcluded)
 	if procedurePending {
 		return result
 	}
@@ -623,22 +625,28 @@ func (s *Storage) saveTenderListUnits(
 
 func (s *Storage) rebuildTenderListAdmissionState(ctx context.Context, key entities.ProcurementKey) error {
 	db := s.connection(ctx)
-	if _, err := db.ExecContext(ctx, `
-		UPDATE procurement_list_unit SET admission_state=NULL,evaluation_state=NULL
-		WHERE (source,external_id)=($1,$2)
-	`, key.Source, key.ExternalID); err != nil {
-		return fmt.Errorf("resetting tender list admission state: %w", err)
-	}
 	var data []byte
 	err := db.GetContext(ctx, &data, `
 		SELECT coalesce(admission,'null'::JSONB) FROM procurement_qualification
 		WHERE (source,external_id)=($1,$2)
 	`, key.Source, key.ExternalID)
-	if errors.Is(err, sql.ErrNoRows) || string(data) == tenderListJSONNull {
+	missing := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !missing {
+		return fmt.Errorf("reading tender list admission state: %w", err)
+	}
+	// A result being recomputed has no admission yet: keep the last known state of the lots until
+	// SaveQualification writes the new one, so the list does not flicker while a wave runs.
+	if !missing && string(data) == tenderListJSONNull {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("reading tender list admission state: %w", err)
+	if _, err = db.ExecContext(ctx, `
+		UPDATE procurement_list_unit SET admission_state=NULL,evaluation_state=NULL
+		WHERE (source,external_id)=($1,$2)
+	`, key.Source, key.ExternalID); err != nil {
+		return fmt.Errorf("resetting tender list admission state: %w", err)
+	}
+	if missing {
+		return nil
 	}
 	var admissions []entities.QualificationAdmission
 	if err = json.Unmarshal(data, &admissions); err != nil {
