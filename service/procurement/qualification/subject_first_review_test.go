@@ -22,6 +22,12 @@ func TestSubjectFirstNoRejectsGenericTitles(t *testing.T) {
 	for _, title := range []string{
 		"Оказание услуг", "Выполнение работ", "Поставка товара", "Поставка товаров", "Закупка",
 		"Оказание услуг по выполнению работ", "Поставка продукции для нужд заказчика",
+		"Оказание услуг согласно ТЗ", "Оказание услуг в соответствии с техническим заданием",
+		"Выполнение работ по заявкам заказчика", "Оказание услуг с предоставлением доступа",
+		"Оказание комплекса услуг", "Выполнение комплекса работ",
+		"Проведение работ", "Организация работ", "Оказание полного комплекса услуг",
+		"Осуществление закупки", "Выполнение необходимых работ", "Оказание комплексных услуг",
+		"Комплексное оказание услуг", "Оказание прочей услуги", "Оказание сопутствующей услуги",
 	} {
 		t.Run(title, func(t *testing.T) {
 			check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: title}}, title)
@@ -29,10 +35,49 @@ func TestSubjectFirstNoRejectsGenericTitles(t *testing.T) {
 			require.Contains(t, check.Note, subjectFirstCohortNote)
 		})
 	}
-	// A subject word beside the generic noun is enough.
-	check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: "Поставка бумаги офисной"}},
-		"Поставка бумаги офисной")
-	require.Equal(t, entities.QualificationNo, check.Verdict)
+	for _, title := range []string{
+		"Поставка молока", "Оказание услуг по перевозке пассажиров согласно ТЗ", "Техническое обслуживание автомобилей",
+		"Выполнение комплекса работ по ремонту зданий", "Организация перевозки пассажиров",
+		"Оказание сопутствующей услуги по ремонту автомобиля",
+	} {
+		check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: title}}, title)
+		require.Equal(t, entities.QualificationNo, check.Verdict, title)
+	}
+}
+
+func TestSubjectClassifierRequiresAWholeDisplayedLine(t *testing.T) {
+	const quote = "Бумага офисная мелованная"
+	const label = "название: "
+	for name, tc := range map[string]struct {
+		text string
+		want entities.QualificationVerdict
+	}{
+		"last whole line": {strings.Repeat("я", subjectTextRunes-len([]rune(label+quote))-len([]rune(label))-1) +
+			"\n" + quote + "\nПосле границы", entities.QualificationNo},
+		"cut line": {strings.Repeat("я", subjectTextRunes-len([]rune(label+quote))-len([]rune(label))-1) +
+			"\n" + quote + " без исключений", entities.QualificationUnknown},
+		"hidden line": {strings.Repeat("я", subjectTextRunes) + "\n" + quote, entities.QualificationUnknown},
+		"repeated quote is visible": {
+			quote + "\n" + strings.Repeat("я", subjectTextRunes) + "\n" + quote, entities.QualificationNo,
+		},
+		"marker beyond request limit": {
+			quote + "\n" + strings.Repeat("я", subjectTextRunes) + "\nЛицензия Windows", entities.QualificationUnknown,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+				{ID: "e1", Source: cardTitleSource, Text: tc.text},
+			}}
+			classifier := newTestSubjectClassifier(t, subjectReply(
+				`{"software_subject":"no","mixed":false,"reason":"бумага","evidence":"`+quote+`"}`))
+			findings, _, err := classifier.Classify(t.Context(), ModelRequest{
+				Evidence: set, Criteria: []string{entities.QualificationSoftware}, LotID: "1",
+			})
+			require.NoError(t, err)
+			got := ApplyFindings(unknownSoftware("1"), set, findings)
+			require.Equal(t, tc.want, got.Conditions[softwareIndex].Verdict)
+		})
+	}
 }
 
 func TestSubjectFirstNoKeepsNonQuantityBrackets(t *testing.T) {

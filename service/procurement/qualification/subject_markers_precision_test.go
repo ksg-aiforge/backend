@@ -110,5 +110,5 @@ func TestPreinstalledSystemInDescriptionSendsTheLotToTheCommonPath(t *testing.T)
 	finding := noFinding("e1", "Поставка ноутбуков", "1")
 	facts := ApplyFindings(unknownSoftware("1"), set, finding)
 	require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict)
-	require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(finding[0], set))
+	require.Equal(t, quoteRejectedMarker, SubjectQuoteRejection(finding[0], set))
 }

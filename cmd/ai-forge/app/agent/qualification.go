@@ -110,12 +110,7 @@ func (c *SecondStageConfig) applyDefaults(firstStageEnabled bool) error {
 }
 
 func validReasoning(value string) bool {
-	switch value {
-	case "off", "minimal", "low", "medium", reasoningHigh:
-		return true
-	default:
-		return false
-	}
+	return qualification.ValidateReasoning(value) == nil
 }
 
 func (c *SubjectFirstConfig) applyDefaults() error {
@@ -228,7 +223,7 @@ func qualificationServices(
 	var options []procurement.QualificationOption
 	if subject != nil {
 		options = append(options, procurement.WithSubjectFirst(subject),
-			procurement.WithCommonCallTimeout(config.NeuralProxy.CallTimeout))
+			procurement.WithCommonCallBudget(model.AssessmentBudget()))
 	}
 	if second != nil {
 		options = append(options, procurement.WithSubjectSecondStage(second))

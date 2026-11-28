@@ -18,7 +18,7 @@ func TestMarkerAttrsNameTheSignAndThePlaceWithoutLotText(t *testing.T) {
 		Origin:   qualification.OriginSubjectFirst,
 		Evidence: []qualification.ModelCitation{{ID: "e1", Quote: "Офисный пакет"}},
 	}
-	rejected := qualification.SubjectNoQuoteRejection(finding, set)
+	rejected := qualification.SubjectQuoteRejection(finding, set)
 	require.Equal(t, "marker", rejected)
 	attrs := markerAttrs(rejected, finding, set)
 	require.Len(t, attrs, 2)

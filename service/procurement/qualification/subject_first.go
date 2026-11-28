@@ -36,7 +36,7 @@ const (
 	subjectModelPrefix      = "openai/gpt-oss-"
 	subjectLabelDescription = "описание"
 	subjectLabelSubject     = "предмет закупки"
-	subjectStageUnknown     = "unknown"
+	subjectStageUnknown     = string(entities.QualificationUnknown)
 )
 
 // subjectPrompt is replaceable: only this file changes when the prompt is revised.
@@ -109,7 +109,7 @@ type subjectSpec struct {
 // The short call is built and measured for open-source gpt-oss models through OpenRouter only.
 func firstStageSpec() subjectSpec {
 	return subjectSpec{
-		prompt: subjectPrompt, tag: "subject-first-v1",
+		prompt: subjectPrompt, tag: "subject-first-v3",
 		modelError: "subject classifier needs an openai/gpt-oss-* model through openrouter",
 		allowed:    func(model string) bool { return strings.HasPrefix(model, subjectModelPrefix) },
 	}
@@ -214,7 +214,7 @@ func (c *SubjectClassifier) Classify(
 		return nil, usage, errors.New("subject classifier checks only software_subject")
 	}
 	text, fragments := subjectText(input.Evidence, input.LotID)
-	if len(fragments) == 0 {
+	if text == "" {
 		return nil, usage, ErrNoSubjectText
 	}
 	user, err := subjectUserMessage(input.LotID, text)
@@ -292,10 +292,11 @@ func subjectFinding(content, lotID string, fragments []EvidenceFragment) (ModelF
 	finding := ModelFinding{
 		Code: entities.QualificationSoftware, LotID: lotID, Reason: reason, Stage: subjectStageUnknown,
 		Evidence: []ModelCitation{}, Origin: OriginSubjectFirst, Mixed: answer.Mixed,
+		displayedSubject: fragments,
 	}
 	switch answer.SoftwareSubject {
 	case "yes", "no":
-	case "unknown":
+	case string(entities.QualificationUnknown):
 		finding.Verdict = entities.QualificationUnknown
 		return finding, nil
 	default:
@@ -339,13 +340,60 @@ func SubjectEvidence(set EvidenceSet, card entities.ProcurementCard, version str
 	return extended
 }
 
-// FinishSubjectFallback closes the common-path recheck of a canary procurement: a "no" that the
-// common model gave while the lot documents are unread stays unknown, and the note carries the
-// fallback marker so that the cohort can be told from the control whatever the verdict is.
-func FinishSubjectFallback(check *entities.QualificationCheck, evidence EvidenceSet, lotID string) {
-	holdNoForUnreadDocuments(check, evidence, lotID)
+// FinishSubjectFallback records the recheck in the note shown to the user.
+func FinishSubjectFallback(check *entities.QualificationCheck) {
 	if !strings.Contains(check.Note, subjectFirstFallbackNote) {
 		check.Note += subjectFirstFallbackNote
+	}
+}
+
+// GuardCanarySubjectNo keeps a model refusal pending when the evidence does not cover the subject.
+func GuardCanarySubjectNo(check *entities.QualificationCheck, evidence EvidenceSet, lotID string, ambiguous bool) bool {
+	if check.Verdict != entities.QualificationNo {
+		return false
+	}
+	holdNoForUnreadDocuments(check, evidence, lotID)
+	if check.Verdict == entities.QualificationUnknown {
+		return true
+	}
+	namedLot, lotMarker := addedLotSubject(evidence, lotID)
+	if lotMarker || SubjectFirstVeto(ModelFinding{Verdict: entities.QualificationNo, LotID: lotID}, evidence) {
+		check.Verdict, check.ReasonCode = entities.QualificationUnknown, entities.QualificationUnverifiedFinding
+		check.Note = "Данные закупки содержат признаки ПО."
+		return true
+	}
+	if !ambiguous && hasSubjectNoProof(check.Evidence, lotID, namedLot) {
+		return false
+	}
+	markSubjectUnverified(check, ambiguous)
+	return true
+}
+
+// The common request omits the added lot name, which may describe a different subject from the card title.
+func addedLotSubject(evidence EvidenceSet, lotID string) (bool, bool) {
+	present := false
+	for _, fragment := range evidence.Fragments {
+		if fragment.Source == lotSubjectSource && applicableFragment(fragment, lotID) {
+			present = true
+			if subjectTextMarker(fragment.Text) {
+				return true, true
+			}
+		}
+	}
+	return present, false
+}
+
+func hasSubjectNoProof(proofs []entities.QualificationEvidence, lotID string, requireLotProof bool) bool {
+	return slices.ContainsFunc(proofs, func(proof entities.QualificationEvidence) bool {
+		return (!requireLotProof || proof.LotID == lotID || proof.FileID != "") && hasConcreteSubject(proof.Quote)
+	})
+}
+
+func markSubjectUnverified(check *entities.QualificationCheck, ambiguous bool) {
+	check.Verdict, check.ReasonCode = entities.QualificationUnknown, entities.QualificationUnverifiedFinding
+	check.Note = "Цитата не подтверждает конкретный предмет закупки."
+	if ambiguous {
+		check.Note = "Ответ модели не подтверждает предмет каждого лота объединённой закупки."
 	}
 }
 
@@ -410,7 +458,12 @@ func subjectFirstCitations(finding ModelFinding, set EvidenceSet) []entities.Qua
 // subjectYesCitations accepts a "yes" quote that is a substring of one line of a lot fragment
 // (documents excluded) when spaces and quotes are ignored.
 func subjectYesCitations(finding ModelFinding, set EvidenceSet) []entities.QualificationEvidence {
-	return matchSubjectCitations(finding, set, subjectCompact,
+	proofs, _ := subjectYesCitationsReason(finding, set)
+	return proofs
+}
+
+func subjectYesCitationsReason(finding ModelFinding, set EvidenceSet) ([]entities.QualificationEvidence, string) {
+	return matchSubjectCitationsReason(finding, set, subjectCompact,
 		func(_ EvidenceFragment, line string) (string, bool) { return subjectCompact(line), true })
 }
 
@@ -548,6 +601,7 @@ const (
 	quoteRejectedNoMatch    = "nomatch"     // the quote fits no name line of the lot
 	quoteRejectedVeto       = "veto"        // signs of software in a source of the lot
 	quoteRejectedUnreadDocs = "unread_docs" // the lot documents are not read
+	quoteRejectedLotScope   = "lot_scope"   // the quote concerns only the general card title
 )
 
 // quoteRejectionRank orders the reasons: a bigger rank is the more specific one.
@@ -575,14 +629,30 @@ func moreSpecificRejection(current, candidate string) string {
 	return current
 }
 
-// SubjectNoQuoteRejection explains why a subject-first "no" went to the common path: the most
-// specific reason over its quotes, or "veto" / "unread_docs" when the quotes were accepted. It is
-// empty for another verdict and for a "no" that was accepted whole.
-func SubjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
-	if finding.Verdict != entities.QualificationNo || !finding.subjectFirst() {
+// SubjectQuoteRejection reports why a short-path answer with a quote needs a recheck.
+func SubjectQuoteRejection(finding ModelFinding, set EvidenceSet) string {
+	if !finding.subjectFirst() {
 		return ""
 	}
+	switch finding.Verdict {
+	case entities.QualificationYes:
+		proofs, reason := subjectYesCitationsReason(finding, set)
+		if len(proofs) == 0 && reason == "" {
+			return quoteRejectedNoMatch
+		}
+		return reason
+	case entities.QualificationNo:
+		return subjectNoQuoteRejection(finding, set)
+	case entities.QualificationUnknown:
+		return ""
+	default:
+		return ""
+	}
+}
+
+func subjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
 	proofs, reason := subjectNameCitationsReason(finding, set)
+	namedLot, _ := addedLotSubject(set, finding.LotID)
 	switch {
 	case len(proofs) == 0 && reason == "":
 		return quoteRejectedNoMatch // a "no" without quotes
@@ -592,6 +662,8 @@ func SubjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
 		return quoteRejectedVeto
 	case incompleteDocumentsFor(set, finding.LotID):
 		return quoteRejectedUnreadDocs
+	case namedLot && !hasSubjectNoProof(proofs, finding.LotID, true):
+		return quoteRejectedLotScope
 	default:
 		return ""
 	}
@@ -600,18 +672,7 @@ func SubjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
 // SubjectNoHeldForDocuments reports a subject-first "no" whose quotes were accepted and which only
 // the unread lot documents keep from being final.
 func SubjectNoHeldForDocuments(finding ModelFinding, set EvidenceSet) bool {
-	return SubjectNoQuoteRejection(finding, set) == quoteRejectedUnreadDocs
-}
-
-// matchSubjectCitations resolves citations against intact lines. prepare turns the model quote
-// and line into comparable strings; a "no" additionally needs the length thresholds.
-func matchSubjectCitations(
-	finding ModelFinding, set EvidenceSet, prepareQuote func(string) string,
-	prepareLine func(EvidenceFragment, string) (string, bool),
-) []entities.QualificationEvidence {
-
-	result, _ := matchSubjectCitationsReason(finding, set, prepareQuote, prepareLine)
-	return result
+	return finding.Verdict == entities.QualificationNo && SubjectQuoteRejection(finding, set) == quoteRejectedUnreadDocs
 }
 
 // matchSubjectCitationsReason also returns, when no citation was accepted, the most specific
@@ -622,12 +683,16 @@ func matchSubjectCitationsReason(
 ) ([]entities.QualificationEvidence, string) {
 
 	var result []entities.QualificationEvidence
+	fragments := finding.displayedSubject
+	if fragments == nil {
+		fragments = set.Fragments
+	}
 	bestReason := ""
 	for _, citation := range finding.Evidence {
 		quote := prepareQuote(citation.Quote)
 		reason := quoteRejectedNoMatch
 		accepted := false
-		for _, fragment := range set.Fragments {
+		for _, fragment := range fragments {
 			if !subjectFragmentEligible(finding, citation.ID, fragment) {
 				continue
 			}
@@ -705,21 +770,27 @@ func quoteText(verdict entities.QualificationVerdict, quote string) string {
 	return quote
 }
 
-// genericSubjectWord reports the words of a general title ("Оказание услуг", "Поставка товара").
-// A "no" quote needs at least one word that is not among them (and not a bare number).
+var genericSubjectInflection = regexp.MustCompile(
+	`^(?:(?:оказани|выполнени|приобретени|проведени|осуществлени)(?:е|я|ю|ем|и)|` +
+		`организаци(?:я|и|ю|ей|ею|й|ям|ями|ях)|` +
+		`комплекс(?:а|у|ом|е|ы|ов|ам|ами|ах)?|` +
+		`(?:полн|комплексн|необходим|разов|проч|различн|сопутствующ)` +
+		`(?:ый|ой|ий|ая|яя|ое|ее|ые|ие|ого|его|ому|ему|ую|юю|ою|ею|ей|ым|им|ыми|ими|ых|их|ом|ем))$`)
+
+// Generic procurement actions, quantities and modifiers do not identify what is being bought.
 func genericSubjectWord(word string) bool {
 	switch word {
-	case "оказание", "оказания", "оказанию", "оказанием", "услуг", "услуги", "услуга", "услугу", "услуге",
-		"услугам", "услугами", "услугах", "выполнение", "выполнения", "выполнению", "выполнением",
-		"работ", "работы", "работа", "работу", "работам", "работами", "работах", "поставка", "поставки",
+	case "услуг", "услуги", "услуга", "услугу", "услуге", "услугой", "услугам", "услугами", "услугах",
+		"работ", "работы", "работа", "работу", "работе", "работой", "работам", "работами", "работах", "поставка", "поставки",
 		"поставку", "поставке", "поставкой", "товар", "товара", "товаров", "товары", "товару", "товарам",
 		"товарами", "товарах", "продукции", "продукция", "продукцию", "продукцией", "закупка", "закупки",
-		"закупку", "закупке", "закупок", "приобретение", "приобретения", "приобретению", "приобретением",
-		"для", "нужд", "нужды", "по", "на", "и", "в", "из", "года", "год", "г", "лот", "лота", "заказчика",
-		"организации", "учреждения", "предприятия", "разовая", "разовой":
+		"закупку", "закупке", "закупкой", "закупок",
+		"для", "нужд", "нужды", "по", "на", "и", "в", "во", "из", "с", "со", "к", "ко", "о", "об",
+		"от", "до", "без", "при", "под", "над", "между", "или", "либо",
+		"года", "год", "г", "лот", "лота", "заказчика", "учреждения", "предприятия":
 		return true
 	default:
-		return false
+		return genericSubjectInflection.MatchString(word)
 	}
 }
 
@@ -757,6 +828,23 @@ func hasSubjectWord(loose string) bool {
 	return false
 }
 
+var subjectBoilerplateTail = regexp.MustCompile(
+	`(?:^| )(?:(?:в соответствии с|согласно|на основании|в рамках|по) ` +
+		`(?:тз|техническ\S* задан\S*|документац\S*|спецификац\S*|заявк\S*|договор\S*)|для нужд)(?: |$).*$`)
+
+const informationSystemPhrase = `информационн\S*(?: \S+){0,2} систем\S*`
+
+var informationSystemSubject = regexp.MustCompile(`(?:^| )` + informationSystemPhrase + `(?: |$)`)
+
+func hasConcreteSubject(line string) bool {
+	line = stripSubjectQuote(line)
+	if subject, _ := labeledSubject(normalized(line)); subject != "" {
+		line = subject
+	}
+	subject := subjectBoilerplateTail.ReplaceAllString(subjectLoose(line), "")
+	return !placeholderSubject(line) && !informationSystemSubject.MatchString(subject) && hasSubjectWord(subject)
+}
+
 // subjectStrongMarkerStems are the explicit IT markers that mean software wherever they stand,
 // in a name and in a long description alike (lower case, words separated by one space). Stems cover
 // whole families of names; products are listed only where no other sign (Latin letters, capital
@@ -768,7 +856,7 @@ var subjectStrongMarkerStems = []string{
 	`эвм`, `1[сc]`, `баз\S* данн\S*`, `антивирус\S*`, `антиспам\S*`, `касперск\S*`, `лиценз\S*`,
 	`документооборот\S*`, `консультантплюс`, `консультант плюс`, `справочно правов\S*`,
 	`электронн\S* подпис\S*`, `подпис\S* электронн\S*`, `ключ\S* активаци\S*`, `криптопро`,
-	`информационн\S*(?: \S+){0,2} систем\S*`, `информационн\S* ресурс\S*`,
+	informationSystemPhrase, `информационн\S* ресурс\S*`,
 	`справочн\S*(?: \S+){0,2} систем\S*`, `нейросет\S*`, `рутокен\S*`, `ред ос`, `мой ?офис\S*`, `р7`,
 	`битрикс\S*`, `сбис\S*`, `гранд смет\S*`, `антиплагиат\S*`, `операцион\S* систем\S*`,
 	`дистрибутив\S*`, `защит\S* информац\S*`, `информацион\S* безопасн\S*`, `криптограф\S*`,
@@ -1147,7 +1235,7 @@ func nonSoftwareSubjectRejection(quote string) string {
 	switch {
 	case subjectTextMarker(quote):
 		return quoteRejectedMarker
-	case !hasSubjectWord(subjectLoose(quote)):
+	case !hasConcreteSubject(quote):
 		return quoteRejectedStoplist
 	default:
 		return ""
@@ -1255,7 +1343,7 @@ func subjectSourceLabel(source string) string {
 	}
 	if name, ok := strings.CutPrefix(source, "card."); ok {
 		switch normalized(name) {
-		case "description", subjectLabelDescription:
+		case descriptionProperty, subjectLabelDescription:
 			return subjectLabelDescription
 		case subjectLabelSubject:
 			return subjectLabelSubject
@@ -1264,49 +1352,59 @@ func subjectSourceLabel(source string) string {
 	return ""
 }
 
-// subjectText renders the fragments into the runner's text format and returns the fragments used.
+// subjectText renders the input and keeps the full lines that can support a citation.
 func subjectText(set EvidenceSet, lotID string) (string, []EvidenceFragment) {
 	fragments := subjectFragments(set, lotID)
+	visible := make([]EvidenceFragment, 0, len(fragments))
 	var out strings.Builder
+	remaining := subjectTextRunes
 	for _, fragment := range fragments {
-		writeSubjectFragment(&out, fragment)
+		shown, truncated := writeSubjectFragment(&out, fragment, &remaining)
+		if shown.Text != "" {
+			visible = append(visible, shown)
+		}
+		if truncated {
+			out.WriteString(subjectTruncatedMark)
+			break
+		}
 	}
-	text := strings.TrimSpace(out.String())
-	if runes := []rune(text); len(runes) > subjectTextRunes {
-		text = string(runes[:subjectTextRunes]) + subjectTruncatedMark
-	}
-	return text, fragments
+	return out.String(), visible
 }
 
-func writeSubjectFragment(out *strings.Builder, fragment EvidenceFragment) {
+func writeSubjectFragment(out *strings.Builder, fragment EvidenceFragment, remaining *int) (EvidenceFragment, bool) {
+	var lines []string
+	truncated := false
 	label := subjectSourceLabel(fragment.Source)
-	if fragment.Source == lotItemsSource {
-		head, rest, _ := strings.Cut(fragment.Text, "\n")
-		if fragment.startsMidLine || fragment.descriptionOnly {
-			head, rest = "", fragment.Text
+	for i, line := range strings.Split(fragment.Text, "\n") {
+		lineLabel := label
+		switch {
+		case fragment.Source == lotItemsSource && (i > 0 || fragment.startsMidLine || fragment.descriptionOnly):
+			lineLabel = subjectLabelDescription
+		case (label == subjectLabelDescription || label == subjectLabelSubject) && !fragment.startsMidLine:
+			line = trimPropertyLabel(fragment.Source, line)
 		}
-		writeSubjectLine(out, label, head)
-		for _, line := range strings.Split(rest, "\n") {
-			writeSubjectLine(out, subjectLabelDescription, line)
-		}
-		return
-	}
-	for _, line := range strings.Split(fragment.Text, "\n") {
-		if label == subjectLabelDescription || label == subjectLabelSubject {
-			// property fragments are rendered as "key: value"; drop the key
-			if !fragment.startsMidLine {
-				line = trimPropertyLabel(fragment.Source, line)
+		line = strings.TrimSpace(line)
+		if line != "" {
+			rendered := lineLabel + ": " + line
+			if out.Len() != 0 {
+				rendered = "\n" + rendered
 			}
+			size := utf8.RuneCountInString(rendered)
+			if size > *remaining {
+				out.WriteString(string([]rune(rendered)[:*remaining]))
+				truncated = true
+				break
+			}
+			*remaining -= size
+			out.WriteString(rendered)
 		}
-		writeSubjectLine(out, label, line)
+		lines = append(lines, line)
 	}
-}
-
-func writeSubjectLine(out *strings.Builder, label, line string) {
-	if line = strings.TrimSpace(line); line == "" {
-		return
+	fragment.Text = strings.Join(lines, "\n")
+	if truncated {
+		fragment.endsMidLine = false
 	}
-	out.WriteString(label + ": " + line + "\n")
+	return fragment, truncated
 }
 
 // subjectUserMessage is {"id":...,"text":...} without spaces and HTML escaping,

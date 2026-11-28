@@ -256,26 +256,29 @@ func TestSubjectFirstDoesNotRelaxOtherCriteria(t *testing.T) {
 
 func TestSubjectClassifierErrors(t *testing.T) {
 	request := ModelRequest{Evidence: subjectEvidence(), Criteria: []string{entities.QualificationSoftware}, LotID: "1"}
-	for name, handler := range map[string]func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error){
-		"rpc error": func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
-			return nil, status.Error(codes.Unavailable, "down")
-		},
-		"bad json":      subjectReply(`{"software_subject":"maybe"`),
-		"bad verdict":   subjectReply(`{"software_subject":"maybe","mixed":false,"reason":"x","evidence":""}`),
-		"empty reason":  subjectReply(`{"software_subject":"yes","mixed":false,"reason":" ","evidence":"Лицензия"}`),
-		"unknown field": subjectReply(`{"software_subject":"yes","mixed":false,"reason":"x","evidence":"","extra":1}`),
-		"wrong model": func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
-			response := validChatResponse()
-			response.Model, response.Content = "other/model", `{}`
-			return response, nil
-		},
-		"truncated": func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
-			response := validChatResponse()
-			response.FinishReason, response.Content = proxyv1.FinishReason_FINISH_REASON_LENGTH, "{}"
-			return response, nil
-		},
+	wrongModel, truncated := validChatResponse(), validChatResponse()
+	wrongModel.Model, wrongModel.Content = "other/model", "{}"
+	truncated.FinishReason, truncated.Content = proxyv1.FinishReason_FINISH_REASON_LENGTH, "{}"
+	for name, tc := range map[string]struct {
+		content  string
+		response *proxyv1.ChatResponse
+		err      error
+	}{
+		"rpc error":     {err: status.Error(codes.Unavailable, "down")},
+		"bad json":      {content: `{"software_subject":"maybe"`},
+		"bad verdict":   {content: `{"software_subject":"maybe","mixed":false,"reason":"x","evidence":""}`},
+		"empty reason":  {content: `{"software_subject":"yes","mixed":false,"reason":" ","evidence":"Лицензия"}`},
+		"unknown field": {content: `{"software_subject":"yes","mixed":false,"reason":"x","evidence":"","extra":1}`},
+		"wrong model":   {response: wrongModel},
+		"truncated":     {response: truncated},
 	} {
 		t.Run(name, func(t *testing.T) {
+			handler := func(ctx context.Context, req *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+				if tc.err != nil || tc.response != nil {
+					return tc.response, tc.err
+				}
+				return subjectReply(tc.content)(ctx, req)
+			}
 			_, _, err := newTestSubjectClassifier(t, handler).Classify(t.Context(), request)
 			require.Error(t, err)
 		})
@@ -677,7 +680,7 @@ func TestSubjectNoQuoteRejectionReasons(t *testing.T) {
 		{ID: "e3", Source: "card.lots.items", LotID: "1", Text: "Ремонт кровли здания"},
 	}}
 	reason := func(quote string) string {
-		return SubjectNoQuoteRejection(noFinding("e1", quote, "1")[0], set)
+		return SubjectQuoteRejection(noFinding("e1", quote, "1")[0], set)
 	}
 	require.Equal(t, quoteRejectedMarker, reason("Сопровождение программного обеспечения"))
 	// Software in another position of the lot is a marker for every quote of that lot.
@@ -685,16 +688,16 @@ func TestSubjectNoQuoteRejectionReasons(t *testing.T) {
 	plain := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
 		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Оказание услуг"},
 	}}
-	require.Equal(t, quoteRejectedStoplist, SubjectNoQuoteRejection(noFinding("e2", "Оказание услуг", "1")[0], plain))
+	require.Equal(t, quoteRejectedStoplist, SubjectQuoteRejection(noFinding("e2", "Оказание услуг", "1")[0], plain))
 	require.Equal(t, quoteRejectedMarker, reason("Ремонт дорог общего пользования"))
 	require.Equal(t, quoteRejectedNoMatch,
-		SubjectNoQuoteRejection(noFinding("e3", "Ремонт дорог общего пользования", "1")[0],
+		SubjectQuoteRejection(noFinding("e3", "Ремонт дорог общего пользования", "1")[0],
 			EvidenceSet{Complete: true, Fragments: set.Fragments[2:]}))
 	// The quote is harmless, but the software position of the same lot is a marker.
 	require.Equal(t, quoteRejectedMarker, reason("Ремонт кровли здания"))
-	require.Empty(t, SubjectNoQuoteRejection(ModelFinding{Verdict: entities.QualificationYes}, set))
+	require.Empty(t, SubjectQuoteRejection(ModelFinding{Verdict: entities.QualificationYes}, set))
 	clean := EvidenceSet{Complete: true, Fragments: set.Fragments[2:]}
-	require.Empty(t, SubjectNoQuoteRejection(noFinding("e3", "Ремонт кровли здания", "1")[0], clean))
+	require.Empty(t, SubjectQuoteRejection(noFinding("e3", "Ремонт кровли здания", "1")[0], clean))
 }
 
 //nolint:gochecknoglobals // Fixed read-only test fixture.
@@ -765,7 +768,7 @@ func TestSubjectMarkerInWholeLine(t *testing.T) {
 		finding := noFinding("e1", tc.quote, "1")
 		facts := ApplyFindings(unknownSoftware("1"), set, finding)
 		require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict, tc.line)
-		require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(finding[0], set), tc.line)
+		require.Equal(t, quoteRejectedMarker, SubjectQuoteRejection(finding[0], set), tc.line)
 	}
 }
 
@@ -780,28 +783,28 @@ func TestSubjectNoQuoteRejectionMostSpecificAndExtraReasons(t *testing.T) {
 		finding.Evidence = append(finding.Evidence, ModelCitation{ID: "e1", Quote: second})
 		return finding
 	}
-	require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(two("Оказание услуг", "Сопровождение 1С"), set))
+	require.Equal(t, quoteRejectedMarker, SubjectQuoteRejection(two("Оказание услуг", "Сопровождение 1С"), set))
 	plain := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{set.Fragments[0], set.Fragments[2]}}
 	require.Equal(t, quoteRejectedStoplist,
-		SubjectNoQuoteRejection(two("Ремонт дорог общего пользования", "Оказание услуг"), plain))
+		SubjectQuoteRejection(two("Ремонт дорог общего пользования", "Оказание услуг"), plain))
 
 	several := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
 		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Ремонт кровли здания"},
 		{ID: "e2", Source: "card.lots.items", LotID: "2", Text: "Ремонт кровли здания"},
 	}}
 	require.Equal(t, quoteRejectedAmbiguous,
-		SubjectNoQuoteRejection(noFinding("e1", "Ремонт кровли здания", "")[0], several))
+		SubjectQuoteRejection(noFinding("e1", "Ремонт кровли здания", "")[0], several))
 
 	veto := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
 		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Ремонт кровли здания"},
 		{ID: "e2", Source: "doc.txt", LotID: "1", document: true,
 			Text: "Передача права использования программного обеспечения"},
 	}}
-	require.Equal(t, quoteRejectedVeto, SubjectNoQuoteRejection(noFinding("e1", "Ремонт кровли здания", "1")[0], veto))
+	require.Equal(t, quoteRejectedVeto, SubjectQuoteRejection(noFinding("e1", "Ремонт кровли здания", "1")[0], veto))
 
 	unread := EvidenceSet{Complete: true, incompleteDocumentLots: []string{"1"}, Fragments: set.Fragments[2:]}
 	require.Equal(t, quoteRejectedUnreadDocs,
-		SubjectNoQuoteRejection(noFinding("e3", "Ремонт кровли здания", "1")[0], unread))
+		SubjectQuoteRejection(noFinding("e3", "Ремонт кровли здания", "1")[0], unread))
 }
 
 // Subjects of software, IT, information security and data work that a "no" must never prove,
@@ -886,7 +889,7 @@ func TestSubjectMarkerAnywhereInTheLotText(t *testing.T) {
 		finding := noFinding("e1", quote, "1")
 		facts := ApplyFindings(unknownSoftware("1"), set, finding)
 		require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict, tc.name)
-		require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(finding[0], set), tc.name)
+		require.Equal(t, quoteRejectedMarker, SubjectQuoteRejection(finding[0], set), tc.name)
 	}
 }
 
@@ -945,10 +948,8 @@ func TestPropertyValueCutsOnlyExactLabel(t *testing.T) {
 	require.Equal(t, "Поставка: ноутбуки", subjectPropertyValue(first, first.Text))
 	require.Equal(t, "Лицензия Windows: 10 шт", subjectPropertyValue(next, next.Text))
 
-	var out strings.Builder
-	writeSubjectFragment(&out, first)
-	writeSubjectFragment(&out, next)
-	require.Equal(t, "описание: Поставка: ноутбуки\nописание: Лицензия Windows: 10 шт\n", out.String())
+	rendered, _ := subjectText(EvidenceSet{Fragments: []EvidenceFragment{first, next}}, "")
+	require.Equal(t, "описание: Поставка: ноутбуки\nописание: Лицензия Windows: 10 шт", rendered)
 }
 
 func TestCapitalITAbbreviationEndings(t *testing.T) {

@@ -227,6 +227,7 @@ func TestSubjectSecondStageDisputeDropsTheFirstStageClaim(t *testing.T) {
 // documents read gives a verified "no" itself: the same outcome as for the control group.
 func TestSubjectSecondStageDisputeExcludesOnlyThroughACommonNo(t *testing.T) {
 	input := subjectFirstInputWithDocument("10")
+	input.Card.Title = roofingName // a concrete subject: the common "no" quotes the title
 	input.Card.Lots[0].Items[0].Name = roofingName
 	extractor := qualificationDocumentExtractor(func(
 		_ context.Context, file entities.QualificationDocument,
@@ -371,14 +372,15 @@ func TestSubjectSecondStageNeedsTheSubjectFirstStage(t *testing.T) {
 }
 
 func TestSubjectSecondStageBudgetCountsItsTimeout(t *testing.T) {
-	// first, second and common may each take 120 s: the lease must hold all three.
+	// The first and the second stage take up to 120 s each and the lease must also hold the four common
+	// assessments of the lot (software, price, submission, SMB) of 120 s each.
 	for name, tc := range map[string]struct {
 		left       time.Duration
 		wantFirst  int
 		wantSecond int
 	}{
-		"fits two calls but not three": {300 * time.Second, 0, 0},
-		"fits three":                   {370 * time.Second, 1, 1},
+		"fits the common calls but not the second stage": {650 * time.Second, 0, 0},
+		"fits all of them": {730 * time.Second, 1, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var calls secondCalls
@@ -386,10 +388,10 @@ func TestSubjectSecondStageBudgetCountsItsTimeout(t *testing.T) {
 				answerWith(entities.QualificationYes, roofingName), secondOptions{withSecond: true})
 			m.subject = timedClassifier{m.subject.(subjectClassifierFunc), 120 * time.Second}
 			m.second = timedVerifier{m.second.(subjectVerifierFunc), 120 * time.Second}
-			m.commonTimeout = 120 * time.Second
+			m.commonBudget = 120 * time.Second
 			ctx, cancel := context.WithTimeout(t.Context(), tc.left)
 			defer cancel()
-			m.qualifyScoped(ctx, roofingInput("9"), nil, true, nil)
+			m.qualifyUnit(ctx, roofingInput("9"), nil)
 			require.Equal(t, tc.wantFirst, calls.count("first"))
 			require.Equal(t, tc.wantSecond, calls.count("second"))
 		})
@@ -416,14 +418,14 @@ func TestSubjectSecondStageIsSkippedWhenTheLeaseNoLongerFitsTheRecheck(t *testin
 	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
 
 		calls.order = append(calls.order, "first")
-		time.Sleep(150 * time.Millisecond) // the lease shrinks while the first call runs
+		time.Sleep(650 * time.Millisecond) // the lease shrinks while the first call runs
 		return subjectFinding(req, entities.QualificationYes, roofingName), qualification.ModelUsage{}, nil
 	}), timeout}
 	m.second = timedVerifier{m.second.(subjectVerifierFunc), timeout}
-	m.commonTimeout = timeout
-	ctx, cancel := context.WithTimeout(t.Context(), 330*time.Millisecond)
+	m.commonBudget = timeout
+	ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
 	defer cancel()
-	got, retry := m.qualifyScoped(ctx, roofingInput("10"), nil, true, nil)
+	got, retry := m.qualifyUnit(ctx, roofingInput("10"), nil)
 	require.False(t, retry)
 	require.Equal(t, 1, calls.count("first"))
 	require.Zero(t, calls.count("second"), "second + common no longer fit before the deadline")
