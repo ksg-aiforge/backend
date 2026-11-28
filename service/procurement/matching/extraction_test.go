@@ -392,12 +392,14 @@ func TestSplitRowsMustAddUpToTheCardQuantity(t *testing.T) {
 }
 
 func TestArticleLikeTokens(t *testing.T) {
-	for _, s := range []string{"Suite Pro KS-500 на 1 год", "подписка CPEBP-NGTX", "Kaspersky KL4050RAQFR", "RC-С-Base-License"} {
+	for _, s := range []string{"Suite Pro KS-500 на 1 год", "подписка CPEBP-NGTX", "Kaspersky KL4050RAQFR", "SCANER-VS-7-04-B-F"} {
 		require.True(t, hasArticleToken(s), s)
 	}
 	for _, s := range []string{
 		"Kaspersky Endpoint Security для бизнеса", "сертификат ФСТЭК России", "Windows 11 Pro", "50-99 Node 1 year",
 		"Рег.номер ПО: 205, 18.03.2016", "Next Generation Security Management", "SandBlast", "Check Point 9400 Plus",
+		"All-in-One", "лицензия на 1 IP-адрес", "до 50 IP-адресов", "Средство «Сканер-ВС»", "в рамках 223-ФЗ", "ФЗ-223",
+		"Р7-Офис", "Astra-Linux", "Wi-Fi", "VPN-клиент", "SQL-сервер", "MS-Office",
 	} {
 		require.False(t, hasArticleToken(s), s)
 	}
@@ -422,10 +424,11 @@ func TestExplicitArticleMustSurviveExtraction(t *testing.T) {
 	require.Equal(t, "KS-500", set.Lines[0].Value(skuField))
 
 	stuck := &scriptedModel{answers: []string{answer(product)}}
-	_, err = ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, stuck)
-	var se *StageError
-	require.ErrorAs(t, err, &se)
+	set, err = ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, stuck)
+	require.NoError(t, err, "one stubborn row must not fail the whole purchase")
 	require.Equal(t, 3, stuck.calls)
+	require.NotEmpty(t, set.Lines[0].Questions, "the row stops with a visible reason instead")
+	require.Empty(t, set.Lines[0].Value(skuField))
 }
 
 func TestQuantityOrKindHiddenInCustomerTermStopsTheLine(t *testing.T) {
@@ -507,4 +510,41 @@ func TestExtractPromptAsksToAccountForCardConditions(t *testing.T) {
 	p, err := loadPrompt(ExtractStage)
 	require.NoError(t, err)
 	require.Contains(t, p.system, "Фрагмент conditions")
+}
+
+func TestSplitRowsInDifferentUnitsAreNotSummed(t *testing.T) {
+	const text = "Лицензия Kaspersky KL4050RAQFR партии 20 шт, 30 лицензий"
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(
+		text,
+	) + `,"quantity":"50","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	row := func(ref string) string {
+		return `{"anchor":"c1-1","number":"","raw":"` + text + `","row_ref":"` + ref + `","source_ids":["c1-1"]}`
+	}
+	fact := func(ref, field, value, quote string) string {
+		return `{"target":"` + ref + `","field":"` + field + `","value":"` + value + `","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"` + quote + `"}]}`
+	}
+	answer := `{"rows":[` + row("c1-1#1") + `,` + row("c1-1#2") + `],"facts":[` +
+		fact(
+			"c1-1#1",
+			"sku",
+			"KL4050RAQFR",
+			"KL4050RAQFR",
+		) + `,` + fact("c1-1#2", "sku", "KL4050RAQFR", "KL4050RAQFR") + `,` +
+		fact("c1-1#1", "order_qty", "20", "20 шт") + `,` + fact("c1-1#2", "order_qty", "30", "30 лицензий") + `,` +
+		fact("c1-1#1", "order_unit", "шт", "20 шт") + `,` + fact("c1-1#2", "order_unit", "лицензий", "30 лицензий") +
+		`],"unresolved":[],"non_product_sources":[]}`
+	set, err := ExtractLines(
+		context.Background(),
+		entities.MatchClaim{},
+		in,
+		nil,
+		&scriptedModel{answers: []string{answer}},
+	)
+	require.NoError(t, err)
+	require.Len(t, set.Lines, 2)
+	for _, l := range set.Lines {
+		require.NotEmpty(t, l.Questions, "20 шт and 30 лицензий cannot be added up")
+	}
 }

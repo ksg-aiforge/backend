@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"git.limits.run/ksg/ai_forge/backend/service/catalog"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/source"
@@ -592,10 +593,15 @@ func citationHolds(ch Check, fields map[string]string, raw string, e Evidence) b
 // requestSource is the source id under which a quote of the request line is kept.
 const requestSource = "request"
 
+// minRefusalQuote is the shortest card quote that can confirm a refusal.
+const minRefusalQuote = 4
+
 // catalogConfirms reports that at least one quote is a literal part of the cited card field:
 // a refusal needs the product itself to contradict the request, not the request alone.
 func catalogConfirms(ch Check, fields map[string]string) bool {
-	return slices.ContainsFunc(ch.Evidence, func(e Evidence) bool { return literal(fields[e.ID], e.Quote) })
+	return slices.ContainsFunc(ch.Evidence, func(e Evidence) bool {
+		return utf8.RuneCountInString(strings.TrimSpace(e.Quote)) >= minRefusalQuote && literal(fields[e.ID], e.Quote)
+	})
 }
 
 // ownSourceForRequestQuotes re-labels quotes that are not in the cited card field but are

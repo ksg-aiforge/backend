@@ -1135,6 +1135,8 @@ func tenderFiles(card entities.ProcurementCard, lot string) []TenderFile {
 	return files
 }
 
+const defaultManualCheckNote = "Условия заказчика не проверены по каталогу, требуется ручная проверка"
+
 func tenderProposal(id string, payment TenderPayment, result MatchingResult) (TenderProposal, error) {
 	draft := TenderProposalDraft{Rows: []TenderProposalRow{}, Payment: nil, DeliveryDate: nil, ValidUntil: nil}
 	if payment.Kind == "prepay" || payment.Kind == "postpay" {
@@ -1155,6 +1157,9 @@ func tenderProposal(id string, payment TenderPayment, result MatchingResult) (Te
 			}
 			if line.ManualCheck {
 				note := line.Note
+				if note == "" {
+					note = defaultManualCheckNote
+				}
 				row.ManualCheck, row.ManualCheckNote = true, &note
 			}
 			draft.Rows = append(draft.Rows, row)

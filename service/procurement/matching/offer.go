@@ -158,7 +158,8 @@ func cardTier(p entities.CatalogProduct) (int64, int64) {
 		if strings.Contains(label, "кол") || strings.Contains(label, "к-во") || strings.Contains(label, "capacity") ||
 			strings.Contains(label, "число") {
 
-			if lo, hi, ok := intRange(kv.Value); ok {
+			// Only a licensing capacity (nodes, devices, users, servers) is a tier.
+			if lo, hi, ok := intRange(kv.Value); ok && metric(label+" "+kv.Value) != "" {
 				return lo, hi
 			}
 		}
@@ -253,11 +254,11 @@ func (d licenseDemand) withOrder(l Line) (licenseDemand, bool) {
 			if d.metric != "" && d.metric != metric(u) {
 				return d, false
 			}
-			if d.maximum > 0 { // a requested range: the order must lie inside it
+			if d.maximum > 0 { // a requested range: the order must lie inside it, and then it is the stated count
 				if n < d.minimum || n > d.maximum {
 					return d, false
 				}
-				d.metric, d.ordered = metric(u), n
+				d.metric, d.minimum, d.maximum, d.exact = metric(u), n, 0, true
 				break
 			}
 			if d.minimum != 0 && d.minimum != n {

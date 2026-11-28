@@ -520,3 +520,61 @@ func TestOrderInsideTheRangeOfTheRequestIsNotComparedWithItsLowerBound(t *testin
 	_, ok = quoteOption(line, card)
 	require.False(t, ok, "120 nodes lie outside the requested range")
 }
+
+func TestNodesOrderedInsideARequestedRangeAreStillPricedInPacks(t *testing.T) {
+	price := "100"
+	vat := false
+	pack := entities.CatalogProduct{
+		ProductID: 1, SKU: "PACK", Name: "Pack of 10 nodes", Price: &price, HasVAT: &vat, MinQuantity: 1,
+		Params: []entities.CatalogParam{
+			{Name: "Количество узлов", Value: "10"},
+			{Name: "Лицензирование", Value: "Права лицензий суммируются"},
+		},
+	}
+	line := Line{Facts: []Fact{
+		{Field: coverageField, Value: "1-1000 узлов"},
+		{Field: orderQuantityField, Value: "50"},
+		{Field: "order_unit", Value: "узлов"},
+		{
+			Field:     stackingField,
+			Qualifier: permissionAllowed,
+			Evidence:  []Evidence{{ID: "s", Quote: "суммирование разрешено"}},
+		},
+	}}
+	q, ok := quoteOption(line, []entities.CatalogProduct{pack})
+	require.True(t, ok)
+	require.Equal(t, int64(5), q.Components[0].Quantity, "50 nodes are five packs of ten, not fifty packs")
+	require.Equal(t, "500.00", q.Total)
+}
+
+func TestNonLicensingRangeIsNotATier(t *testing.T) {
+	price := "100"
+	vat := false
+	p := entities.CatalogProduct{
+		ProductID: 1, SKU: "CPU", Name: "Suite", Price: &price, HasVAT: &vat, MinQuantity: 1,
+		Params: []entities.CatalogParam{{Name: "Число ядер", Value: "1-16"}},
+	}
+	q, ok := quoteOption(
+		Line{Facts: []Fact{{Field: orderQuantityField, Value: "20"}, {Field: "order_unit", Value: "шт"}}},
+		[]entities.CatalogProduct{p},
+	)
+	require.True(t, ok, "a range of cores says nothing about how many licences may be ordered")
+	require.Equal(t, "2000.00", q.Total)
+}
+
+func TestRefusalQuoteMustBeMoreThanAFragment(t *testing.T) {
+	l, opts, answer := refusalFixture(t, `{"id":"p5.param0","quote":"ли"}`)
+	approved, decisions, err := Selector{
+		Model: &scriptedModel{answers: []string{answer}},
+	}.assess(
+		context.Background(),
+		entities.MatchClaim{},
+		l,
+		opts,
+	)
+	require.NoError(t, err)
+	require.Empty(t, approved)
+	for _, c := range decisions[0].Checks {
+		require.NotEqual(t, "no", c.Verdict, "a two-letter fragment is not a contradiction")
+	}
+}

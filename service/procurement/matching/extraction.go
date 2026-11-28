@@ -298,13 +298,13 @@ func extractBatch(
 	}
 	var out Extraction
 	var err error
-	for range extractAttempts {
+	for attempt := range extractAttempts {
 		err = model.Run(ctx, claim, ExtractStage, extractInput{claim.Lot, batch[0].ID, batch}, func(b []byte) error {
 			out = Extraction{}
 			if e := json.Unmarshal(b, &out); e != nil {
 				return e
 			}
-			return acceptExtraction(batch, &out)
+			return acceptExtraction(batch, &out, attempt < extractAttempts-1)
 		})
 		var stage *StageError
 		if !errors.As(err, &stage) || !retryableAnswer(stage.Code) {
@@ -643,7 +643,7 @@ const extractAttempts = 3
 // discards the whole answer: the fact is removed and the loss stays visible on its
 // row (Questions) or as an unresolved source. A product row that kept no
 // product, SKU or other requirement fact is an unusable answer and is retried.
-func acceptExtraction(src []Source, out *Extraction) error {
+func acceptExtraction(src []Source, out *Extraction, strict bool) error {
 	index := map[string]Source{}
 	for _, s := range src {
 		index[s.ID] = s
@@ -661,7 +661,7 @@ func acceptExtraction(src []Source, out *Extraction) error {
 		return errors.New("required source not covered")
 	}
 	pruneFacts(src[0].ID, out, rows, index)
-	for _, l := range out.Rows {
+	for i, l := range out.Rows {
 		has := slices.ContainsFunc(out.Facts, func(f Fact) bool {
 			return f.Target == l.Ref && (f.Field == productField || f.Field == skuField || f.Field == otherField)
 		})
@@ -672,7 +672,11 @@ func acceptExtraction(src []Source, out *Extraction) error {
 			return f.Target == l.Ref && f.Field == skuField
 		}) {
 
-			return errors.New("explicit article not kept")
+			if strict {
+				return errors.New("explicit article not kept")
+			}
+			// Last try: stop only this row, with a visible reason, not the whole purchase.
+			out.Rows[i].Questions = append(out.Rows[i].Questions, "Явный артикул строки не сохранён при извлечении")
 		}
 	}
 	return validateExtraction(src, *out)
@@ -896,7 +900,19 @@ func confirmSplitQuantity(set *RequirementSet, rows []int, item entities.Procure
 	}
 	total, want := new(big.Rat), canonicalQuantity(*item.Quantity)
 	sum := true
+	units := map[string]bool{}
 	for _, k := range rows {
+		if u := strings.ToLower(strings.TrimSpace(set.Lines[k].Value("order_unit"))); u != "" {
+			units[u] = true
+		}
+	}
+	if len(units) > 1 {
+		sum = false // quantities in different units cannot be added up
+	}
+	for _, k := range rows {
+		if !sum {
+			break
+		}
 		v, ok := amount(canonicalQuantity(set.Lines[k].Value(orderQuantityField)))
 		if !ok {
 			sum = false
@@ -925,16 +941,20 @@ var articleCandidate = regexp.MustCompile(`[\p{L}\p{N}][\p{L}\p{N}._/-]*[\p{L}\p
 // the same name become an exact candidate.
 func hasArticleToken(text string) bool {
 	for _, token := range articleCandidate.FindAllString(text, -1) {
-		capitals, digit, hyphen := 0, false, strings.Contains(token, "-")
+		latinCapitals, digit, lower, hyphen := 0, false, false, strings.Contains(token, "-")
 		for _, r := range token {
 			switch {
-			case unicode.IsUpper(r):
-				capitals++
+			case unicode.IsUpper(r) && r < unicode.MaxASCII:
+				latinCapitals++
 			case unicode.IsDigit(r):
 				digit = true
+			case unicode.IsLower(r):
+				lower = true
 			}
 		}
-		if utf8.RuneCountInString(token) >= 5 && capitals >= 2 && (digit || hyphen) {
+		// Latin capitals plus a digit (KS-500, KL4050RAQFR), or an all-capitals hyphenated
+		// code (CPEBP-NGTX). Words such as All-in-One, IP-адрес or 223-ФЗ are not articles.
+		if utf8.RuneCountInString(token) >= 5 && latinCapitals >= 2 && (digit || (hyphen && !lower)) {
 			return true
 		}
 	}
