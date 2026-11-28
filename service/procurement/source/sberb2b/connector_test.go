@@ -167,11 +167,12 @@ func TestSberOmitsEmptyCategories(t *testing.T) {
 
 func TestSberToleratesUnusualCategories(t *testing.T) {
 	cases := map[string]string{
+		`[{&quot;name&quot;:&quot;A;B&quot;},{&quot;name&quot;:&quot;C&quot;}]`:                                  "A\\;B; C",
 		`[{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot; B &quot;}]`: "A; B",
 		`[&quot;A&quot;,{&quot;name&quot;:&quot;B&quot;},7,null,{&quot;name&quot;:5}]`:                           "A; B",
-		`{&quot;name&quot;:&quot;A&quot;}`: "",
-		`&quot;A&quot;`:                    "",
-		`null`:                             "",
+		`{&quot;name&quot;:&quot;A&quot;}`:                                                                       "",
+		`&quot;A&quot;`:                                                                                          "",
+		`null`:                                                                                                   "",
 	}
 	for categories, want := range cases {
 		handler := http.NewServeMux()

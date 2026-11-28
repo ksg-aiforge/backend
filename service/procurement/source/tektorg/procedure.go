@@ -208,55 +208,43 @@ func (l lot) record() entities.ProcurementLot {
 // unitName names the most common OKEI codes; any other code is kept as "ОКЕИ <code>".
 func unitName(code string) string {
 	code = strings.TrimSpace(code)
-	switch code {
-	case "":
+	if code == "" {
 		return ""
-	case "003":
-		return "мм"
-	case "004":
-		return "см"
-	case "006":
-		return "м"
-	case "008":
-		return "км"
-	case "055":
-		return "м²"
-	case "112":
-		return "л"
-	case "113":
-		return "м³"
-	case "163":
-		return "г"
-	case "166":
-		return "кг"
-	case "168":
-		return "т"
-	case "356":
-		return "ч"
-	case "359":
-		return "сут"
-	case "362":
-		return "мес"
-	case "366":
-		return "год"
-	case "625":
-		return "лист"
-	case "704":
-		return "набор"
-	case "715":
-		return "пара"
-	case "736":
-		return "рулон"
-	case "778":
-		return "упак"
-	case "796":
-		return "шт"
-	case "839":
-		return "компл"
-	case "876":
-		return "усл. ед."
-	default:
-		return "ОКЕИ " + code
+	}
+	if name, ok := okeiUnits()[code]; ok {
+		return name
+	}
+
+	return "ОКЕИ " + code
+}
+
+func okeiUnits() map[string]string {
+	return map[string]string{
+		"003": "мм",
+		"004": "см",
+		"006": "м",
+		"008": "км",
+		"018": "пог. м",
+		"055": "м²",
+		"112": "л",
+		"113": "м³",
+		"163": "г",
+		"166": "кг",
+		"168": "т",
+		"356": "ч",
+		"359": "сут",
+		"362": "мес",
+		"366": "год",
+		"625": "лист",
+		"704": "набор",
+		"642": "ед.",
+		"715": "пара",
+		"736": "рулон",
+		"778": "упак",
+		"796": "шт",
+		"798": "тыс. шт",
+		"839": "компл",
+		"876": "усл. ед.",
 	}
 }
 

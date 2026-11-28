@@ -122,6 +122,9 @@ func TestUnitNameByOKEI(t *testing.T) {
 	require.Equal(t, "кг", unitName("166"))
 	require.Equal(t, "м²", unitName("055"))
 	require.Equal(t, "усл. ед.", unitName(" 876 "))
+	require.Equal(t, "пог. м", unitName("018"))
+	require.Equal(t, "ед.", unitName("642"))
+	require.Equal(t, "тыс. шт", unitName("798"))
 	require.Equal(t, "ОКЕИ 999", unitName("999"))
 	require.Empty(t, unitName(""))
 }

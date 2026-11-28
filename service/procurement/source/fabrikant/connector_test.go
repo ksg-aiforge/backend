@@ -473,7 +473,8 @@ func TestMissingTotalIsLoggedAndPollContinues(t *testing.T) {
 func TestEmptyDayDoesNotWarnAboutMissingTotal(t *testing.T) {
 	var logs strings.Builder
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`<div class="mte-grid"><table><tr><td class="mte-grid-notfound">Данных не найдено</td></tr>` +
+		_, _ = w.Write([]byte(`<div class="mte-grid"><table>` +
+			`<tr><td class="mte-grid-notfound">Данных не найдено</td></tr>` +
 			`</table><div class="mte-grid-paginator"></div></div>`))
 	}))
 	t.Cleanup(server.Close)

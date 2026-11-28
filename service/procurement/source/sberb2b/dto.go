@@ -47,6 +47,12 @@ type needItem struct {
 	Description string       `json:"description"`
 }
 
+// escapeCategory keeps the "; " separator of the joined names unambiguous: a backslash and a semicolon
+// inside a name are escaped with a backslash.
+func escapeCategory(name string) string {
+	return strings.NewReplacer(`\`, `\\`, ";", `\;`).Replace(name)
+}
+
 // categoryNames joins the unique category names. The field is only a hint, so any unexpected shape
 // (not a list, items that are neither objects with a name nor strings) is skipped instead of failing the card.
 func (r requestRecord) categoryNames() string {
@@ -68,7 +74,7 @@ func (r requestRecord) categoryNames() string {
 		}
 		if name = strings.TrimSpace(name); name != "" && !seen[name] {
 			seen[name] = true
-			names = append(names, name)
+			names = append(names, escapeCategory(name))
 		}
 	}
 
