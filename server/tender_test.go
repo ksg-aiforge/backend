@@ -40,6 +40,17 @@ type tenderReader struct {
 	feed       []manager.TenderFeedEntry
 	exportRows []manager.TenderExportRow
 	files      map[string]entities.TenderReadFile
+	count      int32
+}
+
+func (r *tenderReader) Count(
+	_ context.Context,
+	_ time.Time,
+	query manager.TenderReadQuery,
+) (int32, error) {
+
+	r.query = query
+	return r.count, r.err
 }
 
 func (r *tenderReader) GetFile(
@@ -234,6 +245,41 @@ func TestListTendersWireOmitsDeprecatedTotalAndDecodesLegacy(t *testing.T) {
 	require.Equal(t, int32(37), legacy.GetTotal()) //nolint:staticcheck // Verify deprecated wire compatibility.
 }
 
+func TestCountTendersUsesListFiltersAndReturnsZeroExplicitly(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	reader := &tenderReader{}
+	service, handler := testTenderHandler(t, reader, now)
+	response, err := service.CountTenders(t.Context(), &procurementv1.CountTendersRequest{
+		Q: "  лицензия ", Source: []string{"tektorg"}, Status: []string{"new"},
+		Score: []string{"3"}, Vendor: []string{"kaspersky"}, DeadlineFrom: "2026-11-28",
+		DeadlineTo: "2026-11-30", NmcMin: serverFloat64Ptr(10), NmcMax: serverFloat64Ptr(20), IncludeArchived: true,
+	})
+	require.NoError(t, err)
+	require.Zero(t, response.GetTotal())
+	require.Equal(t, manager.TenderReadQuery{
+		Text: "лицензия", Sources: []string{"tektorg"}, Statuses: []string{"new"},
+		Scores: []string{"3"}, Vendors: []string{"kaspersky"}, DeadlineFrom: serverStringPtr("2026-11-28"),
+		DeadlineTo: serverStringPtr("2026-11-30"), NMCMin: serverFloat64Ptr(10), NMCMax: serverFloat64Ptr(20),
+		IncludeArchived: true,
+	}, reader.query)
+
+	httpResult := httptest.NewRecorder()
+	handler.ServeHTTP(httpResult, httptest.NewRequest(
+		http.MethodGet, "/api/v1/tenders/count?source=tektorg", nil,
+	))
+	require.Equal(t, http.StatusOK, httpResult.Code, httpResult.Body.String())
+	require.JSONEq(t, `{"total":0}`, httpResult.Body.String())
+	invalid := httptest.NewRecorder()
+	handler.ServeHTTP(invalid, httptest.NewRequest(
+		http.MethodGet, "/api/v1/tenders/count?nmcMin=NaN", nil,
+	))
+	require.Equal(t, http.StatusBadRequest, invalid.Code, invalid.Body.String())
+}
+
+func serverStringPtr(value string) *string { return &value }
+
+func serverFloat64Ptr(value float64) *float64 { return &value }
+
 func TestTenderServerMapsOnlyInvalidPageTokenToInvalidArgument(t *testing.T) {
 	service := NewTenderServer(
 		&tenderReader{err: fmt.Errorf("decoding cursor: %w", storage.ErrInvalidPageToken)},
@@ -326,7 +372,7 @@ func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {
 func TestTenderHandlerServesNativeGRPCOverSameH2CListener(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	summary := transportSummary(now)
-	reader := &tenderReader{found: true, detail: manager.TenderDetail{
+	reader := &tenderReader{found: true, count: 23, detail: manager.TenderDetail{
 		TenderSummary: summary, Items: []manager.TenderItem{}, Files: []manager.TenderFile{},
 		Proposal: manager.TenderProposal{System: manager.TenderProposalDraft{Rows: []manager.TenderProposalRow{}}},
 		Comments: []manager.TenderFeedEntry{}, DecisionHistory: []manager.TenderDecision{}, Now: now,
@@ -355,6 +401,9 @@ func TestTenderHandlerServesNativeGRPCOverSameH2CListener(t *testing.T) {
 	grpcDetail, err := client.GetTender(t.Context(), &procurementv1.GetTenderRequest{Id: "id-1"})
 	require.NoError(t, err)
 	require.Equal(t, "id-1", grpcDetail.GetTender().GetId())
+	grpcCount, err := client.CountTenders(t.Context(), &procurementv1.CountTendersRequest{Source: []string{"tektorg"}})
+	require.NoError(t, err)
+	require.Equal(t, int32(23), grpcCount.GetTotal())
 	httpResponse, err := http.Get("http://" + listener.Addr().String() + "/api/v1/tenders/id-1")
 	require.NoError(t, err)
 	require.Equal(t, "id-1", decodeJSON(t, httpResponse.Body)["id"])
