@@ -100,14 +100,16 @@ func writeMutableRegistry(w http.ResponseWriter, r *http.Request, scenario strin
 	_, _ = fmt.Fprint(w, "</ul></div>")
 }
 
-func TestRegistryRequiresCoverageOfTheOriginalWindow(t *testing.T) {
+func TestRegistryRequiresCoverageOfTheHistoricalWindow(t *testing.T) {
 	connector, _ := newRegistry(t, map[string]int{
-		"26.11.2026..27.11.2026": 1200,
-		"27.11.2026..27.11.2026": 1170,
-		"26.11.2026..26.11.2026": 5,
+		"25.11.2026..27.11.2026": 1205,
+		"27.11.2026..27.11.2026": 5,
+		"25.11.2026..26.11.2026": 1200,
+		"26.11.2026..26.11.2026": 1170,
+		"25.11.2026..25.11.2026": 5,
 	})
 	query := source.ListQuery{
-		PublishedSince: time.Date(2026, time.November, 26, 2, 0, 0, 0, time.UTC),
+		PublishedSince: time.Date(2026, time.November, 25, 2, 0, 0, 0, time.UTC),
 		To:             time.Date(2026, time.November, 27, 20, 0, 0, 0, time.UTC),
 	}
 	for range 230 {
@@ -118,7 +120,7 @@ func TestRegistryRequiresCoverageOfTheOriginalWindow(t *testing.T) {
 			require.NotEmpty(t, page.Raw)
 			return
 		}
-		require.False(t, page.End, "the day totals do not cover the original window")
+		require.False(t, page.End, "the day totals do not cover the historical window")
 		query.Cursor = page.NextCursor
 	}
 	t.Fatal("expected a registry coverage error")
@@ -147,4 +149,77 @@ func TestRegistryRejectsCursorFromPreviousScan(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, last.End)
 	require.Len(t, last.Observations, 2)
+}
+
+func TestRegistryMovingHeadDoesNotInvalidateHistory(t *testing.T) {
+	for _, changeOnDayPage := range []int{1, 2} {
+		t.Run(strconv.Itoa(changeOnDayPage), func(t *testing.T) {
+			const whole = "26.11.2026..27.11.2026"
+			const head = "27.11.2026..27.11.2026"
+			const history = "26.11.2026..26.11.2026"
+			registry := &fakeRegistry{totals: map[string]int{whole: 1175, head: 1170, history: 5}}
+			handler := registry.handler(t)
+			changed := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if !changed && q.Get("publication_datetime-from") == "27.11.2026" &&
+					q.Get("page") == strconv.Itoa(changeOnDayPage) {
+
+					registry.totals[head]++
+					changed = true
+				}
+				handler(w, r)
+			}))
+			t.Cleanup(server.Close)
+			endpoint, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			connector := New(server.Client(), endpoint)
+			records := readRegistryIDs(t, connector, source.ListQuery{
+				PublishedSince: time.Date(2026, time.November, 26, 2, 0, 0, 0, time.UTC),
+				To:             time.Date(2026, time.November, 27, 20, 0, 0, 0, time.UTC),
+			})
+			require.Len(t, records, 1176)
+			require.Equal(t, whole+" desc 1", registry.requests[0])
+			require.NotContains(t, registry.requests[1:], whole+" desc 1")
+		})
+	}
+}
+
+func readRegistryIDs(t *testing.T, connector *Connector, query source.ListQuery) map[string]struct{} {
+	t.Helper()
+	seen := make(map[string]struct{})
+	for range 250 {
+		page, err := connector.List(t.Context(), query)
+		require.NoError(t, err)
+		for _, row := range page.Observations {
+			require.NotContains(t, seen, row.Key.ExternalID)
+			seen[row.Key.ExternalID] = struct{}{}
+		}
+		if page.End {
+			return seen
+		}
+		require.NotEmpty(t, page.NextCursor)
+		query.Cursor = page.NextCursor
+	}
+	t.Fatal("expected the scan to reach the end")
+	return nil
+}
+
+func TestRegistryRejectsMalformedAndConflictingEmptyTotals(t *testing.T) {
+	for _, totals := range []string{
+		`<span class="input-group-addon">Всего: 0</span><span class="input-group-addon">Всего: 10</span>`,
+		`<span class="input-group-addon">Всего: 1 0</span>`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, `<div class="mte-grid">`, totals, `<table><tr>
+				<td class="mte-grid-notfound">Данных не найдено</td></tr></table></div>`)
+		}))
+		t.Cleanup(server.Close)
+		endpoint, err := url.Parse(server.URL)
+		require.NoError(t, err)
+		page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
+		require.ErrorContains(t, err, "total")
+		require.False(t, page.End)
+		require.NotEmpty(t, page.Raw)
+	}
 }

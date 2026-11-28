@@ -325,8 +325,7 @@ func TestWindowAboveRegistryLimitIsReadByDays(t *testing.T) {
 	connector, registry := newRegistry(t, map[string]int{
 		"25.11.2026..27.11.2026": 1175,
 		"27.11.2026..27.11.2026": 1170,
-		"26.11.2026..26.11.2026": 5,
-		"25.11.2026..25.11.2026": 0,
+		"25.11.2026..26.11.2026": 5,
 	})
 	readAll(t, connector, source.ListQuery{
 		Mode:           entities.ProcurementPollBootstrap,
@@ -343,7 +342,7 @@ func TestWindowAboveRegistryLimitIsReadByDays(t *testing.T) {
 	for page := 19; page >= 1; page-- {
 		want = append(want, fmt.Sprintf("27.11.2026..27.11.2026 asc %d", page))
 	}
-	want = append(want, "26.11.2026..26.11.2026 desc 1", "25.11.2026..25.11.2026 desc 1")
+	want = append(want, "25.11.2026..26.11.2026 desc 1")
 	require.Equal(t, want, registry.requests)
 }
 

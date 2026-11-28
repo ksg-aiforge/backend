@@ -192,3 +192,25 @@ func claimPDFTestFile(t *testing.T, db *Storage, key entities.ProcurementKey) en
 	require.Equal(t, key, claims[0].Key)
 	return claims[0]
 }
+
+func TestAttachmentPDFRetriesAfterFileMetadataChangeWithSameBytes(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	key, fileKey := preparePDFTestFile(t, db)
+	original := savePDFTestOriginal(t, db, key, fileKey, "a")
+	prior := claimPDFTestFile(t, db, key)
+	require.NoError(t, db.FailProcurementWork(ctx, prior, entities.ProcurementWorkFailure{
+		Reason: "invalid_file_name",
+	}))
+
+	file := prior.File
+	file.Name = "Updated terms.docx"
+	require.NoError(t, db.RunInTx(ctx, func(ctx context.Context) error {
+		return db.saveFile(ctx, key, fileKey, file, true)
+	}))
+	refreshed := savePDFTestOriginal(t, db, key, fileKey, "a")
+	require.Equal(t, original.SHA256, refreshed.SHA256)
+	retry := claimPDFTestFile(t, db, key)
+	require.Equal(t, 1, retry.Attempt)
+	require.Equal(t, file.Name, retry.File.Name)
+}

@@ -28,6 +28,10 @@ const (
 	dirAsc           = "asc"
 )
 
+const registryTotalLabel = "Всего:"
+
+var errRegistryChanged = errors.New("fabrikant registry total changed")
+
 var registryTotal = regexp.MustCompile(`^Всего: *([0-9]+|[0-9]{1,3}(?: [0-9]{3})+)$`)
 
 type registryWindow struct {
@@ -36,15 +40,19 @@ type registryWindow struct {
 	page     int
 	total    int
 	received int
+	retried  bool
 }
 
 type registryScan struct {
 	token       string
 	from, to    time.Time
 	window      registryWindow
+	historyOnly bool
+	historyBase int
 	windowTotal int
 	seen        map[string]time.Time
 	last        *time.Time
+	emitted     map[string]struct{}
 }
 
 func moscow() *time.Location {
@@ -87,6 +95,10 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	c.registry = nil
 
 	page, err := c.readRegistryPage(ctx, scan)
+	if errors.Is(err, errRegistryChanged) && !scan.window.retried {
+		scan.restartWindow()
+		err = nil
+	}
 	if err != nil || page.End {
 		return page, err
 	}
@@ -94,6 +106,21 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	page.NextCursor = scan.token
 	c.registry = scan
 	return page, nil
+}
+
+// Keep the caller's accepted rows and restart coverage for only the affected range.
+func (s *registryScan) restartWindow() {
+	if s.emitted == nil {
+		s.emitted = make(map[string]struct{})
+	}
+	for id, published := range s.seen {
+		if s.containsDay(dateAtMoscow(published)) {
+			s.emitted[id] = struct{}{}
+			delete(s.seen, id)
+		}
+	}
+	s.window = registryWindow{day: s.window.day, dir: dirDesc, page: 1, retried: true}
+	s.last = nil
 }
 
 func (c *Connector) readRegistryPage(ctx context.Context, scan *registryScan) (source.ListPage, error) {
@@ -125,7 +152,11 @@ func (c *Connector) readRegistryPage(ctx context.Context, scan *registryScan) (s
 	if err != nil {
 		return result, err
 	}
-	result.Observations, result.End = observations, end
+	result.Observations = slices.DeleteFunc(observations, func(row entities.ProcurementSummary) bool {
+		_, alreadyEmitted := scan.emitted[row.Key.ExternalID]
+		return alreadyEmitted
+	})
+	result.End = end
 	return result, nil
 }
 
@@ -149,7 +180,9 @@ func (s *registryScan) advance(
 		if s.from.IsZero() || s.to.IsZero() || s.from.After(s.to) {
 			return nil, false, errors.New("fabrikant oversized registry requires a bounded date range")
 		}
-		s.windowTotal = total
+		if s.historyOnly {
+			s.windowTotal = total
+		}
 		s.window = registryWindow{day: s.to, dir: dirDesc, page: 1}
 		return nil, false, nil
 	}
@@ -163,17 +196,20 @@ func (s *registryScan) advance(
 }
 
 func (s *registryScan) checkedTotal(root *html.Node, size int) (int, error) {
-	total, known := totalRows(root)
-	if s.window.total == 0 && s.window.page == 1 && size == 0 && (!known || total == 0) &&
-		source.Text(source.FirstClass(root, "mte-grid-notfound")) == "Данных не найдено" {
-
-		return 0, nil
+	total, err := totalRows(root)
+	if err != nil {
+		return 0, err
 	}
-	if !known || total == 0 {
+	if total == 0 && (size != 0 ||
+		source.Text(source.FirstClass(root, "mte-grid-notfound")) != "Данных не найдено") {
+
 		return 0, errors.New("fabrikant registry has no readable total for a nonempty window")
 	}
 	if s.window.total != 0 && total != s.window.total {
-		return 0, fmt.Errorf("fabrikant registry total changed from %d to %d", s.window.total, total)
+		return 0, fmt.Errorf("%w from %d to %d", errRegistryChanged, s.window.total, total)
+	}
+	if total == 0 && s.window.page != 1 {
+		return 0, errors.New("fabrikant registry returned an empty window after the first page")
 	}
 	if !s.window.day.IsZero() && total > 2*registryMaxRows {
 		return 0, fmt.Errorf("fabrikant registry day %s exceeds coverage limit: %d rows",
@@ -284,31 +320,44 @@ func (s *registryScan) finishWindow() (bool, error) {
 		return false, fmt.Errorf("fabrikant registry window coverage: %d of %d rows", w.received, w.total)
 	}
 	if w.day.After(s.from) {
-		s.window = registryWindow{day: w.day.AddDate(0, 0, -1), dir: dirDesc, page: 1}
+		prevDay := w.day.AddDate(0, 0, -1)
+		if !s.historyOnly {
+			// Sample the remaining interval independently of changes in the newest day.
+			s.historyOnly = true
+			s.historyBase = len(s.seen)
+			s.to = prevDay
+			s.window = registryWindow{dir: dirDesc, page: 1}
+		} else {
+			s.window = registryWindow{day: prevDay, dir: dirDesc, page: 1}
+		}
 		return false, nil
 	}
-	if s.windowTotal != 0 && len(s.seen) != s.windowTotal {
+	if count := len(s.seen) - s.historyBase; s.windowTotal != 0 && count != s.windowTotal {
 		return false, fmt.Errorf("fabrikant registry window coverage: %d of %d rows in date range",
-			len(s.seen), s.windowTotal)
+			count, s.windowTotal)
 	}
 	return true, nil
 }
 
-func totalRows(root *html.Node) (int, bool) {
+func totalRows(root *html.Node) (int, error) {
 	total, found := 0, false
 	for node := range source.Elements(root, "span") {
 		if !source.HasClass(node, "input-group-addon") {
 			continue
 		}
-		match := registryTotal.FindStringSubmatch(source.Text(node))
-		if match == nil {
+		label := source.Text(node)
+		if !strings.HasPrefix(label, registryTotalLabel) {
 			continue
+		}
+		match := registryTotal.FindStringSubmatch(label)
+		if match == nil {
+			return 0, errors.New("fabrikant registry total is malformed")
 		}
 		count, err := strconv.Atoi(strings.ReplaceAll(match[1], " ", ""))
 		if err != nil || (found && count != total) {
-			return 0, false
+			return 0, errors.New("fabrikant registry totals are invalid or conflicting")
 		}
 		total, found = count, true
 	}
-	return total, found
+	return total, nil
 }
