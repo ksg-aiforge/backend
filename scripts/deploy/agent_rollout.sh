@@ -12,10 +12,11 @@ fail() {
 : "${HELM_TIMEOUT:?Missing rollout timeout}"
 
 readonly capability_key=ai-forge/status-writer capability_value=events-v1
-readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000018
+readonly tender_state_capability_key=ai-forge/list-unit-writer tender_state_capability_value=000015
 readonly cutover_marker=ai-forge-agent-status-writer-cutover
-readonly tender_state_marker=ai-forge-agent-tender-state-000018
-readonly full_reconcile_marker=ai-forge-agent-tender-state-000018-full
+readonly tender_state_marker=ai-forge-agent-tender-state-000015
+readonly base_state_marker=ai-forge-agent-tender-state-000013
+readonly full_reconcile_marker=ai-forge-agent-tender-state-000015-full
 
 kube() {
   kubectl --namespace "$NAMESPACE" "$@"
@@ -65,7 +66,7 @@ record_full_reconcile() {
 }
 
 prepare() {
-  local marker_json pending=false reconcile_needed=true tender_state_json tender_state_complete=false
+  local marker_json pending=false reconcile_needed=true tender_state_json tender_state_complete=false base_state_json
   local deployment uid marker tender_state_capability replicas replica_sets replica_set_uids pods state
   marker_json="$(kube get configmap "$cutover_marker" --ignore-not-found -o json)" ||
     fail 'Status-writer cutover marker is unavailable'
@@ -85,7 +86,9 @@ prepare() {
   else
     reconcile_needed=true
   fi
-  if ! $tender_state_complete; then
+  base_state_json="$(kube get configmap "$base_state_marker" --ignore-not-found -o json)" ||
+    fail 'Base tender-state migration marker is unavailable'
+  if ! $tender_state_complete && [[ -z $base_state_json ]]; then
     record_full_reconcile
   fi
 
@@ -96,7 +99,6 @@ prepare() {
       kube delete configmap "$tender_state_marker" >/dev/null ||
         fail 'Cannot invalidate the stale tender-state migration marker'
       reconcile_needed=true
-      record_full_reconcile
     fi
     if $reconcile_needed; then printf 'restore-reconcile\n'; else printf 'restore\n'; fi
     return 0
@@ -111,6 +113,8 @@ prepare() {
     kube delete configmap "$tender_state_marker" >/dev/null ||
       fail 'Cannot invalidate the stale tender-state migration marker'
     reconcile_needed=true
+  fi
+  if [[ $tender_state_capability != "$tender_state_capability_value" && $tender_state_capability != 000013 ]]; then
     record_full_reconcile
   fi
   replicas="$(jq -er '.spec.replicas | numbers | select(. >= 0)' <<<"$deployment")" ||
