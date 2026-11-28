@@ -774,6 +774,11 @@ var subjectStrongMarkerStems = []string{
 	`дистрибутив\S*`, `защит\S* информац\S*`, `информацион\S* безопасн\S*`, `криптограф\S*`,
 	`искусственн\S* интеллект\S*`, `машинн\S* обучени\S*`, `програм\S*`, `информатизац\S*`,
 	`ключ\S* продукт\S*`, `неисключительн\S* прав\S*`, `смэв\S*`, `испдн\S*`, `егисз\S*`, `есиа\S*`,
+	// Latin and Russian products no other sign catches: Latin words of 4+ letters are signs in a name
+	// already, so these only matter in a description, where a phrase or a version code is needed.
+	`active directory`, `(?:microsoft|ms) exchange`, `exchange (?:server|online)`,
+	`r7 (?:офис|office|органайзер|organizer|почта|mail|диск|disk|грамотно|gramotno|сервер|server)`,
+	`континент\S* (?:\d\S*|верси\S*|апк|шлюз\S* безопасн\S*)`, `(?:апк|шлюз\S* безопасн\S*) континент\S*`,
 	`асу`, `эцп`, `эдо`, `сэд`, `еис`, `цод`, `кэп`, `укэп`, `скзи`, `егаис\S*`,
 }
 
@@ -795,6 +800,7 @@ var subjectNameMarkerStems = []string{
 	`токен\S*`, `облак\S*`, `удален\S* рабоч\S* стол\S*`, `терминальн\S* доступ\S*`,
 	`обработк\S* персональн\S* данн\S*`, `персональн\S* данн\S*`, `платформ\S* (?:цифров|обуч|дистанц)\S*`,
 	`корпоративн\S* почт\S*`, `электронн\S* почт\S*`, `электронн\S* систем\S*`,
+	`hr систем\S*`, // "HR система" (a personnel system); "hr" alone is a code
 	`ис`, `аис`, `гис`, `фгис`, `мис`, `арм`, `атс`, `суфд`, `эбс`, `этп`,
 }
 
@@ -895,6 +901,8 @@ var descriptionStrongLatin = map[string]bool{
 	"software": true, "saas": true, "kaspersky": true, "vipnet": true, "scada": true, "crm": true,
 	"erp": true, "sql": true, "vpn": true, "vps": true, "vds": true, "zoom": true, "android": true,
 	"aws": true, "git": true, "docker": true, "kubernetes": true,
+	"python": true, "dicom": true, "pacs": true, "jacarta": true, "macroscop": true, "scratch": true,
+	"jitsi": true, "bitrix": true,
 	"secret": true, // Secret Net Studio
 }
 
