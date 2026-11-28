@@ -93,15 +93,13 @@ func TestTenderSourceHealthFollowsLastListAttempt(t *testing.T) {
 		return entities.ProcurementSourceReadState{}
 	}
 	initial := start()
-	require.WithinDuration(t, time.Unix(0, 0), state().UpdatedAt, time.Microsecond)
+	epoch := time.Unix(0, 0)
+	require.WithinDuration(t, epoch, state().UpdatedAt, time.Microsecond)
 	key := entities.ProcurementKey{Source: id, ExternalID: "one"}
 	require.NoError(t, db.saveSummary(ctx, entities.ProcurementSummary{
 		Key: key, Status: entities.ProcurementStatusOpen,
 	}, time.Time{}))
-	var lastSeen time.Time
-	require.NoError(t, db.db.GetContext(ctx, &lastSeen,
-		"SELECT last_seen FROM procurement WHERE source=$1 AND external_id=$2", id, key.ExternalID))
-	require.WithinDuration(t, lastSeen, state().UpdatedAt, time.Microsecond)
+	require.WithinDuration(t, epoch, state().UpdatedAt, time.Microsecond)
 	require.NoError(t, db.FinishProcurementPoll(ctx, initial, entities.ProcurementPollResult{Complete: true}))
 	require.Empty(t, state().Error)
 

@@ -1060,18 +1060,10 @@ func (s *Storage) ReadTenderSourceStates(ctx context.Context) ([]entities.Procur
 		Error     string    `db:"error"`
 	}
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
-		WITH freshness AS (
-			SELECT source, max(last_seen) AS updated_at
-			FROM procurement
-			WHERE source IN (SELECT source FROM procurement_source_state WHERE completed_through IS NULL)
-			GROUP BY source
-		)
-		SELECT s.source,
-			coalesce(s.completed_through, f.updated_at, '1970-01-01T00:00:00Z'::TIMESTAMPTZ) AS updated_at,
-			s.last_poll_error AS error
-		FROM procurement_source_state s
-		LEFT JOIN freshness f ON f.source = s.source
-		ORDER BY s.source
+		SELECT source, coalesce(completed_through, '1970-01-01T00:00:00Z'::TIMESTAMPTZ) AS updated_at,
+			last_poll_error AS error
+		FROM procurement_source_state
+		ORDER BY source
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("reading tender source states: %w", err)
