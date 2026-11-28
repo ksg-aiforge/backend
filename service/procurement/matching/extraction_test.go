@@ -538,7 +538,7 @@ func TestExtractPromptAsksToAccountForCardConditions(t *testing.T) {
 }
 
 func TestSplitRowsInDifferentUnitsAreNotSummed(t *testing.T) {
-	const text = "Лицензия Kaspersky KL4050RAQFR партии 20 шт, 30 лицензий"
+	const text = "Лицензия Kaspersky KL4050RAQFR партии 20 шт, 30 узлов"
 	var in entities.QualificationInput
 	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(
 		text,
@@ -557,8 +557,8 @@ func TestSplitRowsInDifferentUnitsAreNotSummed(t *testing.T) {
 			"KL4050RAQFR",
 			"KL4050RAQFR",
 		) + `,` + fact("c1-1#2", "sku", "KL4050RAQFR", "KL4050RAQFR") + `,` +
-		fact("c1-1#1", "order_qty", "20", "20 шт") + `,` + fact("c1-1#2", "order_qty", "30", "30 лицензий") + `,` +
-		fact("c1-1#1", "order_unit", "шт", "20 шт") + `,` + fact("c1-1#2", "order_unit", "лицензий", "30 лицензий") +
+		fact("c1-1#1", "order_qty", "20", "20 шт") + `,` + fact("c1-1#2", "order_qty", "30", "30 узлов") + `,` +
+		fact("c1-1#1", "order_unit", "шт", "20 шт") + `,` + fact("c1-1#2", "order_unit", "узлов", "30 узлов") +
 		`],"unresolved":[],"non_product_sources":[]}`
 	set, err := ExtractLines(
 		context.Background(),
@@ -570,7 +570,7 @@ func TestSplitRowsInDifferentUnitsAreNotSummed(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, set.Lines, 2)
 	for _, l := range set.Lines {
-		require.NotEmpty(t, l.Questions, "20 шт and 30 лицензий cannot be added up")
+		require.NotEmpty(t, l.Questions, "20 шт and 30 узлов cannot be added up")
 	}
 }
 
@@ -661,4 +661,48 @@ func TestProductVersionIsNotAnArticle(t *testing.T) {
 	require.NoError(t, err)
 	_, err = articleCase(t, "Лицензия Suite KS-500 1 год", "", "Suite KS-500", "product=Suite")
 	require.Error(t, err)
+}
+
+func TestArticleInTheDescriptionMustBeTheFirstOneWhenTheNameHasNone(t *testing.T) {
+	const name, description = "Kaspersky Endpoint Security Стандартный", "артикул KL4863RAWFR, совместим с KS-301"
+	const raw = name + " " + description
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(name) + `,"description":` + strconv.Quote(description) +
+		`,"quantity":"5","unit":"шт"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	answer := func(sku string) string {
+		return `{"rows":[{"anchor":"c1-1","number":"","raw":"` + raw + `","row_ref":"c1-1#1","source_ids":["c1-1"]}],"facts":[` +
+			`{"target":"c1-1#1","field":"sku","value":"` + sku + `","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"` + sku + `"}]}` +
+			`],"unresolved":[],"non_product_sources":[]}`
+	}
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, &scriptedModel{answers: []string{answer("KL4863RAWFR")}})
+	require.NoError(t, err)
+	require.Equal(t, "KL4863RAWFR", set.Lines[0].Value(skuField))
+	_, err = ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, &scriptedModel{answers: []string{answer("KS-301")}})
+	var se *StageError
+	require.ErrorAs(t, err, &se, "the compatibility article of the description is not the product article")
+}
+
+func TestSplitRowsAgreeWithTheCardUnitInAnySpelling(t *testing.T) {
+	const text = "Лицензия Kaspersky KL4050RAQFR партии 20 шт, 30 шт"
+	var in entities.QualificationInput
+	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(text) + `,"quantity":"50","unit":"Штука"}]}]},"cardVersion":"v1"}`
+	require.NoError(t, json.Unmarshal([]byte(card), &in))
+	row := func(ref string) string {
+		return `{"anchor":"c1-1","number":"","raw":"` + text + `","row_ref":"` + ref + `","source_ids":["c1-1"]}`
+	}
+	fact := func(ref, field, value, quote string) string {
+		return `{"target":"` + ref + `","field":"` + field + `","value":"` + value + `","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"` + quote + `"}]}`
+	}
+	answer := `{"rows":[` + row("c1-1#1") + `,` + row("c1-1#2") + `],"facts":[` +
+		fact("c1-1#1", "sku", "KL4050RAQFR", "KL4050RAQFR") + `,` + fact("c1-1#2", "sku", "KL4050RAQFR", "KL4050RAQFR") + `,` +
+		fact("c1-1#1", "order_qty", "20", "20 шт") + `,` + fact("c1-1#2", "order_qty", "30", "30 шт") + `,` +
+		fact("c1-1#1", "order_unit", "шт", "20 шт") + `,` + fact("c1-1#2", "order_unit", "шт", "30 шт") +
+		`],"unresolved":[],"non_product_sources":[]}`
+	set, err := ExtractLines(context.Background(), entities.MatchClaim{}, in, nil, &scriptedModel{answers: []string{answer}})
+	require.NoError(t, err)
+	require.Len(t, set.Lines, 2)
+	for _, l := range set.Lines {
+		require.Empty(t, l.Questions, "«шт» and «Штука» are the same unit")
+	}
 }

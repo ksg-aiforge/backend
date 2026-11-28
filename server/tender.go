@@ -1,3 +1,4 @@
+//nolint:goconst // Enum strings intentionally mirror the frontend wire schema.
 package server
 
 import (
@@ -405,5 +406,5 @@ func int32Pointer(value *int) *int32 {
 
 func boundedInt32(value int) int32 {
 	value = min(max(value, math.MinInt32), math.MaxInt32)
-	return int32(value)
+	return int32(value) //nolint:gosec // The value is clamped to the int32 range above.
 }

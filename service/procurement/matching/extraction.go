@@ -897,7 +897,14 @@ func flagHiddenTerms(set *RequirementSet) {
 }
 
 func normalUnit(u string) string {
-	return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), ".")
+	u = strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), ".")
+	switch {
+	case slices.Contains(countUnits(), u):
+		return "count" // шт, штука, лицензия: one spelling class
+	case metric(u) != "":
+		return metric(u) // узлов, устройств: the licensing metric
+	}
+	return u
 }
 
 // splitUnitsAgree reports that every row states the same unit and, when the card position has
@@ -991,6 +998,14 @@ func checkArticle(l Line, facts []Fact, first Source) error {
 		return errors.New("explicit article not kept")
 	}
 	named := articleTokens(first.Name)
+	if card && len(named) == 0 {
+		// The name has no article: the product article is the first one in the whole text, a
+		// later mention (compatibility, replaced model) is not the product.
+		named = articleTokens(first.Text)
+		if len(named) > 0 {
+			named = named[:1]
+		}
+	}
 	if !card || len(named) == 0 {
 		return nil
 	}
