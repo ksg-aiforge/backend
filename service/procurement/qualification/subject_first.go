@@ -390,13 +390,14 @@ func subjectNameCitations(finding ModelFinding, set EvidenceSet) []entities.Qual
 }
 
 func subjectNameCitationsReason(finding ModelFinding, set EvidenceSet) ([]entities.QualificationEvidence, string) {
-	if ambiguousLots(set, finding.LotID) {
-		return nil, quoteRejectedAmbiguous
-	}
 	// One sign of software anywhere in the text of the lot sends it to the common path: a "no"
 	// quote that is harmless in itself may hide software in another position or the description.
+	// The marker is the most specific reason, so it is checked before ambiguity.
 	if lotTextHasMarker(set, finding.LotID) {
 		return nil, quoteRejectedMarker
+	}
+	if ambiguousLots(set, finding.LotID) {
+		return nil, quoteRejectedAmbiguous
 	}
 	return matchSubjectCitationsReason(finding, set, cleanSubjectQuote,
 		func(fragment EvidenceFragment, line string) (string, bool) {
@@ -678,40 +679,23 @@ func subjectMarkerLoose(text string) string {
 // safeLatinTokens are Latin words that are not signs of software (units of measure).
 var safeLatinTokens = map[string]bool{"kg": true, "mm": true, "cm": true, "ml": true, "pcs": true}
 
-// nonITAbbreviations are capital abbreviations that name no IT system.
-var nonITAbbreviations = map[string]bool{
-	"ООО": true, "ОАО": true, "ЗАО": true, "ПАО": true, "АО": true, "ИП": true, "МУП": true, "ГУП": true,
-	"ФГУП": true, "МБУ": true, "МАУ": true, "МКУ": true, "ГБУ": true, "ГКУ": true, "ФГБУ": true, "ГБОУ": true,
-	"МБОУ": true, "ДОУ": true, "СОШ": true, "ЦРБ": true, "ФАП": true, "ГОСТ": true, "НДС": true, "РФ": true,
-	"ТО": true, "ТР": true, "ТУ": true, "СП": true, "СНИП": true, "ОКПД": true, "ОКВЭД": true, "ИНН": true,
-	"КПП": true, "ОГРН": true, "ГСМ": true, "ЖКХ": true, "МКД": true, "ТКО": true, "ТСЖ": true, "УК": true,
-	"ПВХ": true, "ДСП": true, "МДФ": true, "ЛДСП": true, "ПНД": true, "ТЭЦ": true, "КТП": true, "ЛЭП": true,
-	"АЗС": true, "ТМЦ": true, "СМИ": true, "УЗИ": true, "ЭКГ": true, "МРТ": true, "ЭЭГ": true, "ДТП": true,
-	"НИР": true, "НИОКР": true, "ОКР": true, "ГО": true, "ЧС": true, "ТБ": true, "ПБ": true,
-	// vehicles, fuel, materials, medicine
-	"УАЗ": true, "КАМАЗ": true, "ПАЗ": true, "МТЗ": true, "АИ": true, "ДТ": true, "КРС": true, "СИЗ": true,
-	"ТБО": true, "ПЦР": true, "ИФА": true, "АКБ": true, "ЭЦВ": true, "СИП": true, "МНН": true,
-	// function words of an all-capital title
-	"ДЛЯ": true, "НА": true, "ИЗ": true, "ОТ": true, "ПРИ": true, "БЕЗ": true, "ПОД": true, "НАД": true,
-	"ИЛИ": true, "ВСЕ": true, "ЧТО": true, "КАК": true, "ПРО": true, "ДО": true, "ВО": true,
-}
-
-// capitalITAbbreviations are read from an all-capital text.
+// capitalITAbbreviations are the only Cyrillic capital abbreviations read as a sign of software.
+// An abbreviation outside the list is not a sign: on a golden sample the general rule "any unknown
+// 2-5 capital letters" gave 71% false hits on non-software cards (ТЗ, ЗИП, МФУ, ОГАУЗ, МБДОУ, КП, ФЗ...).
 var capitalITAbbreviations = map[string]bool{
 	"ПО": true, "ИТ": true, "ЭП": true, "ОС": true, "СЗИ": true, "СУБД": true, "САПР": true, "ВКС": true,
 	"СКУД": true, "АСУТП": true, "ЛВС": true, "СКС": true, "ИИ": true, "ЦОД": true, "КЭП": true, "ЭЦП": true,
-	"ЭДО": true, "СЭД": true, "ЕИС": true, "ГИС": true, "МИС": true, "АРМ": true, "АТС": true, "ЭТП": true,
-	"ЭБС": true, "СУФД": true, "СКЗИ": true, "ЕГАИС": true, "АИС": true, "ИС": true, "ИСПДН": true,
+	"УКЭП": true, "ЭДО": true, "СЭД": true, "ЕИС": true, "ГИС": true, "МИС": true, "АРМ": true, "АТС": true,
+	"ЭТП": true, "ЭБС": true, "СУФД": true, "СКЗИ": true, "ЕГАИС": true, "АИС": true, "ИС": true,
+	"ИСПДН": true, "СМЭВ": true, "ЕСИА": true, "СХД": true, "ККТ": true, "ЭДМ": true, "ИСУ": true,
+	"ЕГИСЗ": true, "ИБ": true, "КИИ": true, "ЭБ": true, "ЕРП": true, "СБИС": true, "ФГИС": true, "ПК": true,
 }
 
 // subjectTokenMarker reports the signs read from the original case: a Latin word (two or more
-// Latin letters), or a capital abbreviation of 2-5 letters that is not a known non-IT one ("ПО",
-// "ИС", "ЕИС", "СУФД"; the lower-case preposition "по" is not a sign).
-//
-// In a text without any lower-case letter (an all-capital title) ordinary words look like
-// abbreviations, so only a few IT ones are read from it; the rest is caught by the stems.
+// Latin letters), or a capital abbreviation of 2-5 letters from capitalITAbbreviations ("ПО", "ИС",
+// "ЕИС", "СУФД"; the lower-case preposition "по" is not a sign). The same list is applied to an
+// all-capital title, where ordinary words look like abbreviations.
 func subjectTokenMarker(text string) bool {
-	allCapital := !strings.ContainsFunc(text, unicode.IsLower)
 	for _, token := range strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) }) {
 		latin, upper, size := 0, true, 0
 		for _, r := range token {
@@ -724,9 +708,7 @@ func subjectTokenMarker(text string) bool {
 		if latin >= 2 && !safeLatinTokens[strings.ToLower(token)] {
 			return true
 		}
-		if upper && size >= 2 && size <= 5 && !nonITAbbreviations[token] &&
-			(!allCapital || capitalITAbbreviations[token]) {
-
+		if upper && size >= 2 && size <= 5 && capitalITAbbreviations[token] {
 			return true
 		}
 	}
