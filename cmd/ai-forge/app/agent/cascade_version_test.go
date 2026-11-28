@@ -171,8 +171,8 @@ func TestQualificationPipelineVersionIgnoresWorkersConverterAndKeys(t *testing.T
 
 func TestQualificationPipelineVersionGolden(t *testing.T) {
 	// Pins rules-v9 for the shared test agent config; update it only with a deliberate change of the pipeline.
-	// (Changed by the merge of main: the first stage is subject-first-v3 with the guarded decisions.)
+	// (Changed by the merge of main: the first stage is subject-first-v4 (v3 was byte-identical to the canary on main).)
 	config, err := LoadConfig("../../../../scripts/deploy/api-config/testdata/agent.yaml")
 	require.NoError(t, err)
-	require.Equal(t, "d19cfaa5e6c30c98ed9f8ca10a5c32f85591d41fd1ff1c24e99869f57113547a", versionOf(t, config))
+	require.Equal(t, "1d2b51db71ee6e22948be3830a8bc122c9bb1a852044d898990407c9f63f92b9", versionOf(t, config))
 }

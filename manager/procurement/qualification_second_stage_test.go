@@ -221,6 +221,7 @@ func TestSubjectSecondStageDisputeDropsTheFirstStageClaim(t *testing.T) {
 	require.Contains(t, check.Note, "Спор ступеней")
 	require.NotContains(t, check.Note, "Модель определила предмет как ПО")
 	require.Empty(t, check.Evidence, "the quotes of the first-stage yes are dropped")
+	require.Equal(t, entities.QualificationSubjectFallback, check.Path, "the dispute result keeps its cascade marks")
 }
 
 // After a dispute the lot may still be excluded, but only when the common path with the lot

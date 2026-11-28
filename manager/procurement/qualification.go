@@ -576,6 +576,9 @@ func (m *QualificationManager) verifySubject(
 			Code: check.Code, Verdict: entities.QualificationUnknown,
 			ReasonCode: entities.QualificationConflictingEvidence,
 			Note:       subjectSecondDisputeNote,
+			// the dispute keeps the cascade marks: a lot without fragments for the common path
+			// leaves recheckSubject early and would otherwise stay unmarked
+			Path: check.Path, SubjectVersion: check.SubjectVersion,
 		}
 		outcome = "dispute"
 	}

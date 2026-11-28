@@ -109,7 +109,7 @@ type subjectSpec struct {
 // The short call is built and measured for open-source gpt-oss models through OpenRouter only.
 func firstStageSpec() subjectSpec {
 	return subjectSpec{
-		prompt: subjectPrompt, tag: "subject-first-v3",
+		prompt: subjectPrompt, tag: "subject-first-v4",
 		modelError: "subject classifier needs an openai/gpt-oss-* model through openrouter",
 		allowed:    func(model string) bool { return strings.HasPrefix(model, subjectModelPrefix) },
 	}

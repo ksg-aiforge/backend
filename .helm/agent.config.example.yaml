@@ -72,8 +72,10 @@ procurement:
     # Every field here is part of the pipeline version: changing one recomputes all results.
     subjectFirst:
       enabled: true
+      # Second stage is OFF by default: enabling it after the release is a second full wave,
+      # because its settings are part of the pipeline version.
       secondStage:
-        enabled: true
+        enabled: false
         model: openai/gpt-oss-20b
   discoveryInterval: 15m
   refreshInterval: 1h

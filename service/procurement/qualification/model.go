@@ -319,10 +319,10 @@ func findingNote(index int, f ModelFinding, proofs []entities.QualificationEvide
 }
 
 const (
-	// subjectFirstCohortNote marks every unaccepted subject-first outcome so that the canary
-	// cohort can be told from the control by note.
+	// subjectFirstCohortNote marks every unaccepted subject-first outcome so that cascade results
+	// can be told from common-path ones by note (historical name: "cohort" dates from the canary).
 	subjectFirstCohortNote = " Предмет проверен моделью по названию и позициям."
-	// subjectFirstFallbackNote marks a canary procurement rechecked by the common model with documents.
+	// subjectFirstFallbackNote marks a lot rechecked by the common model with documents.
 	subjectFirstFallbackNote = " Предмет перепроверен по документам после короткого вызова."
 	subjectFirstYesNote      = "Модель определила предмет как ПО по названию и позициям."
 	subjectFirstNoNote       = "Модель определила предмет вне категории ПО по названию и позициям."
