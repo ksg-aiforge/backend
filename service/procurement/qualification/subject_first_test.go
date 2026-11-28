@@ -911,3 +911,49 @@ func TestSubjectMarkerAnywhereInTheLotText(t *testing.T) {
 		require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(finding[0], set), tc.name)
 	}
 }
+
+var wideSoftwareNames = []string{
+	"Передача неисключительных прав на использование электронной системы «Госфинансы ВИП-версия»",
+	"Передача неисключительных прав на использование электронной системы \"Главная медсестра\"",
+	"Неисключительные права на использование программного комплекса",
+	"Техподдержка СМЭВу", "Доработка АРМов", "Обслуживание ЕГАИСе", "Защита ИСПДн", "Сопровождение ТОиР",
+	"Развитие ЕСМЭВ", "Поставка РИС", "Внедрение РМИС", "Доступ к ЕБС", "Работа в ЕИАС", "техподдержка смэв",
+	"Подключение к ЕСИА", "Сопровождение ЕГИСЗ",
+}
+
+var wideNonSoftwareNames = []string{
+	"Поставка бумаги", "Ремонт кровли", "Поставка продуктов питания", "Поставка ПОстельного белья",
+	"Услуги ИСтории болезни", "Ремонт тепловой системы", "Поставка электронных весов",
+	"Передача в аренду помещения",
+}
+
+func TestWideMarkersRejectSoftware(t *testing.T) {
+	for _, name := range wideSoftwareNames {
+		require.False(t, describesNonSoftwareSubject(name), name)
+	}
+}
+
+func TestWideMarkersKeepPlainSubjects(t *testing.T) {
+	for _, name := range wideNonSoftwareNames {
+		require.True(t, describesNonSoftwareSubject(name), name)
+	}
+}
+
+// The property label "description: " is put in front of the value by the evidence builder: it
+// is not text of the lot and must not make the lot a software one.
+func TestPropertyLabelIsNotAMarker(t *testing.T) {
+	for _, key := range []string{"description", "Description"} {
+		set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Поставка бумаги"},
+			{ID: "e2", Source: "card." + key, Text: key + ": Бумага офисная"},
+		}}
+		require.False(t, lotTextHasMarker(set, "1"), key)
+	}
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Поставка бумаги"},
+		{ID: "e2", Source: "card.description", Text: "description: Лицензия Windows"},
+	}}
+	require.True(t, lotTextHasMarker(set, "1"))
+	set.Fragments[1].Text = "description: Работа с ЕГАИСе"
+	require.True(t, lotTextHasMarker(set, "1"))
+}

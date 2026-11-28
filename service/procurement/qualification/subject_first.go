@@ -412,13 +412,31 @@ func subjectNameCitationsReason(finding ModelFinding, set EvidenceSet) ([]entiti
 // all positions and their descriptions).
 func lotTextHasMarker(set EvidenceSet, lotID string) bool {
 	for _, fragment := range subjectFragments(set, lotID) {
-		for _, line := range strings.Split(fragment.Text, "\n") {
+		for i, line := range strings.Split(fragment.Text, "\n") {
+			if i == 0 {
+				line = subjectPropertyValue(fragment, line)
+			}
 			if subjectTextMarker(subjectQuoteTail.ReplaceAllString(line, "")) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// subjectPropertyValue drops the property label ("description: ") the evidence builder puts in
+// front of a card property: the label is not text of the lot and must not be read as a Latin word.
+func subjectPropertyValue(fragment EvidenceFragment, line string) string {
+	label := subjectSourceLabel(fragment.Source)
+	if fragment.startsMidLine || (label != subjectLabelDescription && label != subjectLabelSubject) ||
+		fragment.Source == lotItemsSource {
+
+		return line
+	}
+	if _, value, found := strings.Cut(line, ": "); found {
+		return value
+	}
+	return line
 }
 
 // Reasons a "no" quote is not accepted (quote_rejected in the fallback log), most specific first:
@@ -657,9 +675,10 @@ var subjectSoftwareMarkers = regexp.MustCompile(`(?:^| )(?:` + strings.Join([]st
 	`видеоконференц\S*`, `вычислительн\S*`, `програм\S*`, `интернет\S*`, `онлайн\S*`, `информатизац\S*`,
 	`токен\S*`, `ключ\S* продукт\S*`, `облак\S*`, `удален\S* рабоч\S* стол\S*`, `терминальн\S* доступ\S*`,
 	`обработк\S* персональн\S* данн\S*`, `персональн\S* данн\S*`, `платформ\S* (?:цифров|обуч|дистанц)\S*`,
-	`корпоративн\S* почт\S*`, `электронн\S* почт\S*`,
+	`корпоративн\S* почт\S*`, `электронн\S* почт\S*`, `неисключительн\S* прав\S*`, `электронн\S* систем\S*`,
+	`смэв\S*`, `испдн\S*`, `егисз\S*`, `есиа\S*`,
 	`асу`, `эцп`, `эдо`, `сэд`, `ис`, `еис`, `аис`, `гис`, `фгис`, `мис`, `арм`, `атс`, `суфд`, `эбс`, `этп`,
-	`цод`, `кэп`, `укэп`, `скзи`, `егаис`,
+	`цод`, `кэп`, `укэп`, `скзи`, `егаис\S*`,
 }, "|") + `)(?: |$)`)
 
 // A quoted proper name next to a support or delivery word ("Сопровождение «Парус-Бюджет»",
@@ -688,6 +707,7 @@ var capitalITAbbreviations = map[string]bool{
 	"УКЭП": true, "ЭДО": true, "СЭД": true, "ЕИС": true, "ГИС": true, "МИС": true, "АРМ": true, "АТС": true,
 	"ЭТП": true, "ЭБС": true, "СУФД": true, "СКЗИ": true, "ЕГАИС": true, "АИС": true, "ИС": true,
 	"ИСПДН": true, "СМЭВ": true, "ЕСИА": true, "СХД": true, "ККТ": true, "ЭДМ": true, "ИСУ": true,
+	"ЕСМЭВ": true, "РИС": true, "РМИС": true, "ЕБС": true, "ЕИАС": true, "ТОИР": true,
 	"ЕГИСЗ": true, "ИБ": true, "КИИ": true, "ЭБ": true, "ЕРП": true, "СБИС": true, "ФГИС": true, "ПК": true,
 }
 
@@ -709,6 +729,32 @@ func subjectTokenMarker(text string) bool {
 			return true
 		}
 		if upper && size >= 2 && size <= 5 && capitalITAbbreviations[token] {
+			return true
+		}
+		if latin == 0 && capitalITAbbreviation(token) {
+			return true
+		}
+	}
+	return false
+}
+
+// abbreviationEndings are the case endings dropped from an abbreviation ("СМЭВу", "АРМов", "ЕГАИСе").
+var abbreviationEndings = [...]string{"ом", "ов", "у", "а", "е", "ы", "н", "и"}
+
+// capitalITAbbreviation reads a token that starts with two capitals and has at most two more
+// letters ("СМЭВу", "АРМов", "ИСПДн", "ТОиР"): it is put in upper case and compared with the list,
+// also without one case ending. A capitalised word ("ПОставка", "ИСтория") is longer and is not read.
+func capitalITAbbreviation(token string) bool {
+	runes := []rune(token)
+	if len(runes) < 3 || len(runes) > 7 || !unicode.IsUpper(runes[0]) || !unicode.IsUpper(runes[1]) {
+		return false
+	}
+	upper := strings.ToUpper(token)
+	if capitalITAbbreviations[upper] {
+		return true
+	}
+	for _, ending := range abbreviationEndings {
+		if base, found := strings.CutSuffix(upper, strings.ToUpper(ending)); found && capitalITAbbreviations[base] {
 			return true
 		}
 	}
