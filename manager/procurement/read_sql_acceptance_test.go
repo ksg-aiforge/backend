@@ -291,6 +291,74 @@ func TestTenderListSQLPublishesChangedSettingsAtomically(t *testing.T) {
 	require.True(t, row.Prepared)
 }
 
+func TestTenderListSQLSwitchesMatchingScopeWithAnUnrelatedTenderLocked(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	store := storecockroach.New(slog.Default(), db)
+	changed := tenderListSQLSettings()
+	changed.MatchingPipeline = "matching-v2"
+	scope := matching.Digest(changed.MatchingPipeline, changed.QualificationVersion, "g1")
+
+	// A worker can complete a match in the new scope before the list switches to it.
+	next := entities.ProcurementKey{Source: "tektorg", ExternalID: "postpay"}
+	var inputVersion string
+	require.NoError(t, db.GetContext(t.Context(), &inputVersion, `
+		SELECT input_version FROM procurement_qualification WHERE (source,external_id)=($1,$2)
+	`, next.Source, next.ExternalID))
+	version := matching.Digest(inputVersion, changed.QualificationVersion, "g1", changed.MatchingPipeline)
+	_, err := db.ExecContext(t.Context(), `
+		UPDATE procurement_match SET scope=$3,version=$4 WHERE (source,external_id,lot)=($1,$2,'')
+	`, next.Source, next.ExternalID, scope, version)
+	require.NoError(t, err)
+	require.NoError(t, store.RebuildTenderListProjection(t.Context(), next))
+
+	var untouchedFingerprint string
+	require.NoError(t, db.GetContext(t.Context(), &untouchedFingerprint, `
+		SELECT list_settings_fingerprint FROM procurement_list_unit
+		WHERE (source,external_id,lot)=('bidzaar','null-price','')
+	`))
+	writer, err := db.BeginTxx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Rollback() })
+	_, err = writer.ExecContext(t.Context(), `
+		UPDATE procurement SET last_seen=last_seen+INTERVAL '1 second'
+		WHERE (source,external_id)=('bidzaar','null-price')
+	`)
+	require.NoError(t, err)
+	_, err = writer.ExecContext(t.Context(), `
+		UPDATE procurement_list_unit SET list_settings_fingerprint='writer-in-progress'
+		WHERE (source,external_id,lot)=('bidzaar','null-price','')
+	`)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	needed, err := store.PrepareTenderListProjection(ctx, changed, false, false)
+	require.NoError(t, err, "a matching-only switch must finish while an unrelated tender is locked")
+	require.False(t, needed)
+	require.NoError(t, writer.Rollback())
+
+	settings, publishedScope, err := store.ReadTenderListSettings(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, changed, settings)
+	require.Equal(t, scope, publishedScope)
+	var rows []struct {
+		ID          string `db:"external_id"`
+		PaymentRisk int    `db:"list_payment_risk"`
+		Fingerprint string `db:"list_settings_fingerprint"`
+	}
+	require.NoError(t, db.SelectContext(t.Context(), &rows, `
+		SELECT external_id,list_payment_risk,list_settings_fingerprint FROM procurement_list_unit
+		WHERE (source,external_id,lot) IN (
+			('bidzaar','null-price',''),('tektorg','postpay',''),('tektorg','prepay','')
+		) ORDER BY external_id
+	`))
+	require.Len(t, rows, 3)
+	require.Equal(t, untouchedFingerprint, rows[0].Fingerprint)
+	require.Equal(t, 2, rows[1].PaymentRisk, "the next scope's completed match becomes current")
+	require.Equal(t, 3, rows[2].PaymentRisk, "the old scope's prepayment no longer affects the list")
+}
+
 func TestTenderListSQLIgnoresOldScopeCompletionDuringIndexBuild(t *testing.T) {
 	db := tenderListSQLDatabase(t)
 	seedTenderListSQLFixtures(t, db)
