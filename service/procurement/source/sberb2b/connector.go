@@ -155,6 +155,9 @@ func (c *Connector) record(record requestRecord) entities.ProcurementCard {
 	if record.WithoutPrice != nil && *record.WithoutPrice {
 		properties["нмц"] = "без НМЦ"
 	}
+	if categories := record.categoryNames(); categories != "" {
+		properties["categories"] = categories
+	}
 	card := entities.ProcurementCard{
 		ProcurementSummary:  c.summary(record),
 		Currency:            "RUB",
