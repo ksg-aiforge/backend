@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -791,4 +792,110 @@ func TestSubjectFirstNoIsNotFinalWhenDocumentsAreUnread(t *testing.T) {
 			}
 		})
 	}
+}
+
+func multiLotInput(id string, lots int) entities.QualificationInput {
+	input := subjectFirstInput("tektorg", id)
+	input.Card.Properties = map[string]string{"Порядок подачи предложений": "Разрешена подача по отдельным лотам"}
+	input.Card.Lots = nil
+	for i := range lots {
+		number := strconv.Itoa(i + 1)
+		input.Card.Lots = append(input.Card.Lots, entities.ProcurementLot{
+			ID: number, Subject: "Бумага офисная номер " + number,
+			Items: []entities.ProcurementItem{{Name: "Бумага офисная номер " + number}},
+		})
+	}
+	return input
+}
+
+func TestSubjectFirstLotLimitKeepsTheLeaseBudget(t *testing.T) {
+	for lots, wantSubject := range map[int]int{3: 3, subjectFirstMaxLots: subjectFirstMaxLots, subjectFirstMaxLots + 1: 0} {
+		var calls subjectFirstCalls
+		m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+			return nil, nil
+		})
+		results, _ := m.qualify(t.Context(), multiLotInput("40", lots))
+		require.Len(t, results, lots)
+		require.Len(t, calls.subject, wantSubject, "%d lots", lots)
+		// Lots the subject call leaves undecided, or never gets, are checked by the common model.
+		require.Equal(t, lots, countOf(calls.model, entities.QualificationSoftware), "%d lots", lots)
+	}
+}
+
+func countOf(values []string, want string) int {
+	count := 0
+	for _, value := range values {
+		if value == want {
+			count++
+		}
+	}
+	return count
+}
+
+func TestSubjectFirstMultiLotStopsAtTheLeaseDeadlineAndRetries(t *testing.T) {
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		time.Sleep(25 * time.Millisecond)
+		return nil, errors.New("slow")
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	defer cancel()
+	results, retry := m.qualify(ctx, multiLotInput("41", subjectFirstMaxLots))
+	require.True(t, retry, "the work is retried (at most 3 attempts are enforced by ProcessNext)")
+	require.Len(t, results, subjectFirstMaxLots)
+	require.Less(t, len(calls.subject), subjectFirstMaxLots, "calls stop at the deadline")
+	last := results[len(results)-1]
+	require.Equal(t, entities.QualificationModelError, last.Conditions[0].ReasonCode)
+}
+
+func TestSubjectFirstLogCarriesGroupSettingsAndEstimatedCost(t *testing.T) {
+	var out bytes.Buffer
+	classifier := &infoClassifier{}
+	m := NewQualificationManager(nil, nil, qualificationModelFunc(func(
+		context.Context, qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		return nil, qualification.ModelUsage{}, nil
+	}), "test", slog.New(slog.NewJSONHandler(&out, nil)), WithSubjectFirst(classifier, 40))
+	key := entities.ProcurementKey{Source: "tektorg", ExternalID: "1"}
+	for i := range 100 {
+		key.ExternalID = strconv.Itoa(i)
+		if qualification.InCanary(key, 40) {
+			break
+		}
+	}
+	m.qualifyUnit(t.Context(), subjectFirstInput(key.Source, key.ExternalID), nil)
+	var found map[string]any
+	for _, line := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n")) {
+		var record map[string]any
+		require.NoError(t, json.Unmarshal(line, &record))
+		if record["msg"] == "qualification subject usage" {
+			found = record
+		}
+	}
+	require.NotNil(t, found)
+	require.Equal(t, key.Source+":"+key.ExternalID, found["key"])
+	require.EqualValues(t, qualification.CanaryGroup(key), found["group"])
+	require.EqualValues(t, 40, found["percent"])
+	require.Equal(t, "test-model", found["subject_model"])
+	require.Equal(t, "low", found["subject_reasoning"])
+	require.EqualValues(t, 2800, found["subject_max_tokens"])
+	require.Equal(t, "subject-v-1", found["subject_version"])
+	require.Equal(t, true, found["cost_estimated"])
+	require.InDelta(t, 0.0012, found["cost_estimate"], 1e-9)
+	require.Equal(t, "subject-first", found["path"])
+}
+
+type infoClassifier struct{}
+
+func (infoClassifier) Info() qualification.SubjectInfo {
+	return qualification.SubjectInfo{Model: "test-model", Reasoning: "low", MaxTokens: 2800, Version: "subject-v-1"}
+}
+
+func (infoClassifier) Classify(
+	context.Context, qualification.ModelRequest,
+) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+	estimate := 0.0012
+	return nil, qualification.ModelUsage{Model: "test-model", CostEstimate: &estimate}, nil
 }

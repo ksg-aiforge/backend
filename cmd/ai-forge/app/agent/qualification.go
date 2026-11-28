@@ -41,6 +41,9 @@ type SubjectFirstConfig struct {
 	Percent   int    `yaml:"percent"`
 	Reasoning string `yaml:"reasoning"`
 	MaxTokens int32  `yaml:"maxTokens"`
+	// Optional prices per 1M tokens for the cost estimate in the log ("estimate", not the bill).
+	PriceInputPer1M  float64 `yaml:"priceInputPer1M"`
+	PriceOutputPer1M float64 `yaml:"priceOutputPer1M"`
 }
 
 func (c *SubjectFirstConfig) applyDefaults() error {
@@ -48,6 +51,9 @@ func (c *SubjectFirstConfig) applyDefaults() error {
 	// version that includes the subject prompt, shared by the API and matching readers.
 	if c.Percent < 0 || c.Percent > subjectFirstMaxPercent {
 		return errors.New("procurement.qualification.subjectFirst.percent must be between 0 and 99")
+	}
+	if c.PriceInputPer1M < 0 || c.PriceOutputPer1M < 0 {
+		return errors.New("procurement.qualification.subjectFirst prices cannot be negative")
 	}
 	if c.MaxTokens < 0 {
 		return errors.New("procurement.qualification.subjectFirst.maxTokens cannot be negative")
@@ -162,7 +168,8 @@ func qualificationModel(
 		Model:       stage.Model,
 		Reasoning:   subjectFirst.Reasoning,
 		MaxTokens:   subjectFirst.MaxTokens,
-		CallTimeout: proxy.CallTimeout,
+		CallTimeout: proxy.CallTimeout, PriceInputPer1M: subjectFirst.PriceInputPer1M,
+		PriceOutputPer1M: subjectFirst.PriceOutputPer1M,
 	})
 	if err != nil {
 		closeModel()

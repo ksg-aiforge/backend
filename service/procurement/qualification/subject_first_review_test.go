@@ -1,11 +1,13 @@
 package qualification
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
+	proxyv1 "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
 )
 
 func noVerdictFor(fragments []EvidenceFragment, id, quote string) entities.QualificationCheck {
@@ -121,4 +123,36 @@ func TestSubjectFirstNoHeldForUnreadDocumentsOfTheLot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSubjectClassifierEstimatesCostFromTokens(t *testing.T) {
+	reply := func(context.Context, *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
+		response := validChatResponse()
+		response.Content = `{"software_subject":"unknown","mixed":false,"reason":"неясно","evidence":""}`
+		response.Usage = &proxyv1.Usage{PromptTokens: 2000, CompletionTokens: 1000}
+		return response, nil
+	}
+	request := ModelRequest{Evidence: subjectEvidence(), Criteria: []string{entities.QualificationSoftware}, LotID: "1"}
+	priced, err := NewSubjectClassifier(testChatClient(t, reply), testKey, SubjectSettings{
+		Model: testModel, Reasoning: "low", MaxTokens: 2800, PriceInputPer1M: 0.1, PriceOutputPer1M: 0.5,
+	})
+	require.NoError(t, err)
+	_, usage, err := priced.Classify(t.Context(), request)
+	require.NoError(t, err)
+	require.NotNil(t, usage.CostEstimate)
+	require.InDelta(t, 0.0007, *usage.CostEstimate, 1e-12)
+	require.Nil(t, usage.Cost, "the provider cost stays unknown")
+	info := priced.Info()
+	require.Equal(t, SubjectInfo{Model: testModel, Reasoning: "low", MaxTokens: 2800, Version: info.Version}, info)
+	require.Len(t, info.Version, 64)
+
+	plain, err := NewSubjectClassifier(testChatClient(t, reply), testKey,
+		SubjectSettings{Model: testModel, Reasoning: "low", MaxTokens: 2800})
+	require.NoError(t, err)
+	_, usage, err = plain.Classify(t.Context(), request)
+	require.NoError(t, err)
+	require.Nil(t, usage.CostEstimate)
+	_, err = NewSubjectClassifier(testChatClient(t, reply), testKey,
+		SubjectSettings{Model: testModel, Reasoning: "low", MaxTokens: 1, PriceInputPer1M: -1})
+	require.Error(t, err)
 }

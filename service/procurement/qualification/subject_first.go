@@ -56,6 +56,17 @@ type SubjectSettings struct {
 	Reasoning   string
 	MaxTokens   int32
 	CallTimeout time.Duration
+	// Optional prices per 1M tokens: they only feed the cost estimate in the log.
+	PriceInputPer1M  float64
+	PriceOutputPer1M float64
+}
+
+// SubjectInfo describes the call settings and the version of the subject path for logs.
+type SubjectInfo struct {
+	Model     string
+	Reasoning string
+	MaxTokens int32
+	Version   string
 }
 
 // SubjectClassifier decides the software_subject criterion from the short text of a lot
@@ -69,6 +80,11 @@ type SubjectClassifier struct {
 	callTimeout time.Duration
 	session     string
 	system      string
+
+	effortName string
+	version    string
+	priceIn    float64
+	priceOut   float64
 }
 
 func NewSubjectClassifier(
@@ -99,11 +115,28 @@ func NewSubjectClassifier(
 	}
 	identity := fmt.Sprintf("subject-first-v1\x00%s\x00%s\x00%q\x00%d\x00%s\x00%s",
 		ProviderOpenRouter, model, effort, settings.MaxTokens, system, subjectSchema)
+	if settings.PriceInputPer1M < 0 || settings.PriceOutputPer1M < 0 {
+		return nil, errors.New("subject classifier prices cannot be negative")
+	}
+	version := fingerprintNeuralSettings(identity)
 	return &SubjectClassifier{
 		client: client, key: key, model: model, reasoning: effort, maxTokens: settings.MaxTokens,
-		callTimeout: timeout, system: system,
-		session: fingerprintNeuralSettings("ai-forge-procurement-subject\x00" + fingerprintNeuralSettings(identity)),
+		callTimeout: timeout, system: system, effortName: settings.Reasoning, version: version,
+		priceIn: settings.PriceInputPer1M, priceOut: settings.PriceOutputPer1M,
+		session: fingerprintNeuralSettings("ai-forge-procurement-subject\x00" + version),
 	}, nil
+}
+
+// Info returns the settings and the version of the subject path.
+func (c *SubjectClassifier) Info() SubjectInfo {
+	return SubjectInfo{Model: c.model, Reasoning: c.effortName, MaxTokens: c.maxTokens, Version: c.version}
+}
+
+// CanaryGroup is the 0..99 group of a procurement; it is in the canary when group < percent.
+func CanaryGroup(key entities.ProcurementKey) int {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(key.Source + ":" + key.ExternalID))
+	return int(hash.Sum32() % 100)
 }
 
 // InCanary reports whether a procurement belongs to the subject-first sample.
@@ -114,9 +147,7 @@ func InCanary(key entities.ProcurementKey, percent int) bool {
 	if percent >= 100 {
 		return true
 	}
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(key.Source + ":" + key.ExternalID))
-	return int(hash.Sum32()%100) < percent
+	return CanaryGroup(key) < percent
 }
 
 type subjectAnswer struct {
@@ -179,6 +210,7 @@ func (c *SubjectClassifier) Classify(
 		return nil, usage, errors.New("NeuralProxy returned a different subject model")
 	}
 	usage = neuralUsage(response)
+	c.estimateCost(&usage)
 	if response.GetFinishReason() != proxyv1.FinishReason_FINISH_REASON_STOP ||
 		!response.GetStructuredOutput().GetValid() {
 
@@ -189,6 +221,14 @@ func (c *SubjectClassifier) Classify(
 		return nil, usage, err
 	}
 	return []ModelFinding{finding}, usage, nil
+}
+
+func (c *SubjectClassifier) estimateCost(usage *ModelUsage) {
+	if (c.priceIn == 0 && c.priceOut == 0) || usage.PromptTokens == nil || usage.CompletionTokens == nil {
+		return
+	}
+	estimate := (float64(*usage.PromptTokens)*c.priceIn + float64(*usage.CompletionTokens)*c.priceOut) / 1e6
+	usage.CostEstimate = &estimate
 }
 
 // subjectFinding turns the model answer into a finding. Policy: yes/no keep their verdict

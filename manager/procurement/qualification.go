@@ -30,6 +30,11 @@ type SubjectClassifier interface {
 	) ([]qualification.ModelFinding, qualification.ModelUsage, error)
 }
 
+// subjectFirstMaxLots caps the per-lot subject calls of one procurement: the lease is 10 minutes
+// (minus 20 s), a call takes about 10 s and may take up to 75 s, and an attempt is repeated at
+// most 3 times. Bigger procurements keep the common path.
+const subjectFirstMaxLots = 8
+
 type QualificationManager struct {
 	store     storage.ProcurementQualification
 	documents DocumentExtractor
@@ -104,7 +109,7 @@ func (m *QualificationManager) qualify(
 	texts := make(map[string]qualification.DocumentText)
 	failed := false
 	for _, unit := range scoped {
-		result, retry := m.qualifyUnit(ctx, unit, texts)
+		result, retry := m.qualifyScoped(ctx, unit, texts, len(scoped) <= subjectFirstMaxLots)
 		decisions = append(decisions, result)
 		failed = failed || retry
 	}
@@ -113,6 +118,14 @@ func (m *QualificationManager) qualify(
 
 func (m *QualificationManager) qualifyUnit(
 	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
+) (entities.QualificationAdmission, bool) {
+
+	return m.qualifyScoped(ctx, unit, texts, true)
+}
+
+func (m *QualificationManager) qualifyScoped(
+	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
+	subjectAllowed bool,
 ) (entities.QualificationAdmission, bool) {
 
 	facts := qualificationCardFacts(unit)
@@ -135,13 +148,13 @@ func (m *QualificationManager) qualifyUnit(
 		describeUnknown(&facts, entities.QualificationIncompleteSource,
 			" Часть источников недоступна или прочитана не полностью.")
 	}
-	modelOK := m.assessEvidence(ctx, &facts, evidence, unit)
+	modelOK := m.assessEvidence(ctx, &facts, evidence, unit, subjectAllowed)
 	return qualification.Decide(facts), !ok || !modelOK
 }
 
 func (m *QualificationManager) assessEvidence(
 	ctx context.Context, facts *entities.QualificationFacts, evidence qualification.EvidenceSet,
-	unit entities.QualificationInput,
+	unit entities.QualificationInput, subjectAllowed bool,
 ) bool {
 
 	key := unit.Key
@@ -150,7 +163,7 @@ func (m *QualificationManager) assessEvidence(
 		return true
 	}
 	ok := true
-	canary := m.subject != nil && qualification.InCanary(key, m.subjectPercent)
+	canary := subjectAllowed && m.subject != nil && qualification.InCanary(key, m.subjectPercent)
 	for i := range facts.Conditions {
 		if ctx.Err() != nil {
 			describeUnknown(facts, entities.QualificationModelError, " Истёкло время на проверку закупки.")
@@ -220,7 +233,17 @@ func (m *QualificationManager) assessSubject(
 		slog.Duration("elapsed", time.Since(start)),
 		slog.Any("prompt_tokens", usage.PromptTokens), slog.Any("completion_tokens", usage.CompletionTokens),
 		slog.Any("cached_tokens", usage.CachedTokens), slog.Any("cost", usage.Cost),
-		slog.String("generation_id", usage.GenerationID),
+		slog.String("generation_id", usage.GenerationID), slog.String("path", "subject-first"),
+		slog.Int("group", qualification.CanaryGroup(key)), slog.Int("percent", m.subjectPercent),
+		slog.Any("cost_estimate", usage.CostEstimate), slog.Bool("cost_estimated", usage.CostEstimate != nil),
+	}
+	if info, ok := m.subject.(interface {
+		Info() qualification.SubjectInfo
+	}); ok {
+		settings := info.Info()
+		attrs = append(attrs, slog.String("subject_model", settings.Model),
+			slog.String("subject_reasoning", settings.Reasoning),
+			slog.Int("subject_max_tokens", int(settings.MaxTokens)), slog.String("subject_version", settings.Version))
 	}
 	if err != nil {
 		check.ReasonCode = entities.QualificationModelError

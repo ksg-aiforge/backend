@@ -108,3 +108,18 @@ func TestSubjectFirstConfigDefaultsAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestSubjectFirstConfigPrices(t *testing.T) {
+	var document yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(
+		"procurement: {qualification: {subjectFirst: {percent: 5, priceInputPer1M: 0.1, priceOutputPer1M: 0.5}}}"), &document))
+	config, err := DecodeConfigNode(document.Content[0])
+	require.NoError(t, err)
+	require.InDelta(t, 0.1, config.Procurement.Qualification.SubjectFirst.PriceInputPer1M, 1e-12)
+	require.InDelta(t, 0.5, config.Procurement.Qualification.SubjectFirst.PriceOutputPer1M, 1e-12)
+
+	require.NoError(t, yaml.Unmarshal([]byte(
+		"procurement: {qualification: {subjectFirst: {priceOutputPer1M: -1}}}"), &document))
+	_, err = DecodeConfigNode(document.Content[0])
+	require.ErrorContains(t, err, "prices")
+}

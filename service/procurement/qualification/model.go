@@ -54,9 +54,11 @@ type ModelUsage struct {
 	CacheWriteTokens *int64   `json:"-"`
 	Cost             *float64 `json:"cost"`
 	CacheDiscount    *float64 `json:"cache_discount"`
-	GenerationID     string   `json:"-"`
-	Model            string   `json:"-"`
-	Provider         string   `json:"-"`
+	// CostEstimate is a price-list estimate from token counts (subject path only), not the provider's bill.
+	CostEstimate *float64 `json:"-"`
+	GenerationID string   `json:"-"`
+	Model        string   `json:"-"`
+	Provider     string   `json:"-"`
 }
 
 const submissionStage = "submission"
