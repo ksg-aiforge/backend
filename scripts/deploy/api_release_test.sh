@@ -12,6 +12,7 @@ export API_RELEASE_TEST_FIXTURE="$fixture"
 export NAMESPACE=ai-forge CI_DEFAULT_BRANCH=main DOCKER_TAG=01234567
 export CI_COMMIT_SHA=0123456789abcdef0123456789abcdef01234567
 export API_CONFIG_NAME=ai-forge-api-config-0123456789ab-0123456789abcdef01234567
+export PLATFORM_CONFIG_NAME=ai-forge-agent-config-0123456789abcdef01234567
 export API_CHART="$fixture/chart" API_VALUES_FILE="$fixture/values.yaml" HELM_TIMEOUT=5m
 export CHART_VERSION_SELECTEL=0.1.7
 repo=registry.example.invalid/limits-registry/ai-forge-backend
@@ -36,6 +37,9 @@ cat >"$fixture/bin/kubectl" <<'MOCK'
 set -euo pipefail
 [[ "$1 $2" == '--namespace ai-forge' ]]
 shift 2
+for arg in "$@"; do
+  [[ $arg != --request-timeout* ]] || exit 1
+done
 printf '%s\n' "$*" >>"$API_RELEASE_TEST_FIXTURE/kubectl.calls"
 case "$1 $2" in
   'rollout status')
@@ -45,10 +49,12 @@ case "$1 $2" in
     jq -n \
       --arg image "${LIVE_IMAGE:-registry.example.invalid/limits-registry/ai-forge-backend:01234567}" \
       --arg config "${LIVE_CONFIG:-$API_CONFIG_NAME}" \
+      --arg shared "${LIVE_SHARED_CONFIG:-$PLATFORM_CONFIG_NAME}" \
       --argjson available "${AVAILABLE_REPLICAS:-1}" \
       '{metadata:{uid:"deployment-uid",annotations:{"deployment.kubernetes.io/revision":"7"}},
         spec:{replicas:1,template:{spec:{containers:[{name:"ai-forge-api",image:$image}],
-        volumes:[{name:"config",configMap:{name:$config}}]}}},status:{availableReplicas:$available}}'
+        volumes:[{name:"config",configMap:{name:$config}},{name:"shared-config",configMap:{name:$shared}}]}}},
+        status:{availableReplicas:$available}}'
     ;;
   'get replicasets')
     jq -n \
@@ -82,6 +88,13 @@ case "$1 $2" in
       exit 1
     fi
     ;;
+  'get --raw')
+    [[ ${HEALTH_READY:-true} != false ]] || exit 1
+    if [[ ${HEALTH_READY:-true} == retry ]]; then
+      [[ $(grep -c '^get --raw ' "$API_RELEASE_TEST_FIXTURE/kubectl.calls") == 2 ]] || exit 1
+    fi
+    printf '%s\n' "${HEALTH_BODY:-ok}"
+    ;;
   'get ingress')
     jq -n \
       --arg host "${LIVE_HOST:-api.softline.ksg.rocks}" \
@@ -96,7 +109,19 @@ case "$1 $2" in
     ;;
 esac
 MOCK
-chmod +x "$fixture/bin/git" "$fixture/bin/helm" "$fixture/bin/kubectl"
+cat >"$fixture/bin/timeout" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1 $2" == "10 kubectl" ]]
+printf '%s\n' "$*" >>"$API_RELEASE_TEST_FIXTURE/timeout.calls"
+shift
+exec "$@"
+MOCK
+cat >"$fixture/bin/sleep" <<'MOCK'
+#!/usr/bin/env bash
+[[ $1 == 10 ]]
+MOCK
+chmod +x "$fixture/bin/git" "$fixture/bin/helm" "$fixture/bin/kubectl" "$fixture/bin/sleep" "$fixture/bin/timeout"
 
 run() { (cd -- "$fixture" && bash "$script"); }
 no_helm_call() { [[ ! -s "$fixture/helm.calls" ]]; }
@@ -109,7 +134,13 @@ grep -Fq -- "--set-string image.repository=$repo" "$fixture/helm.calls"
 grep -Fq -- "--set-string image.tag=$DOCKER_TAG" "$fixture/helm.calls"
 if grep -Fq -- "--set-string image.tag=$DOCKER_TAG@" "$fixture/helm.calls"; then exit 1; fi
 grep -Fq -- "--set-string volumes[0].configMap.name=$API_CONFIG_NAME" "$fixture/helm.calls"
+grep -Fq -- "--set-string volumes[2].configMap.name=$PLATFORM_CONFIG_NAME" "$fixture/helm.calls"
 grep -Fqx 'rollout status deployment/ai-forge-api --timeout=5m' "$fixture/kubectl.calls"
+grep -Fqx '10 kubectl --namespace ai-forge get --raw /api/v1/namespaces/ai-forge/services/ai-forge-api:health/proxy/health/ready' "$fixture/timeout.calls"
+
+reset_calls
+if PLATFORM_CONFIG_NAME= run; then exit 1; fi
+no_helm_call
 
 reset_calls
 if REMOTE_SHA=ffffffffffffffffffffffffffffffffffffffff run; then exit 1; fi
@@ -124,12 +155,19 @@ printf '{"containerimage.digest":"%s"}\n' "$digest" >"$fixture/catalog-image.jso
 reset_calls
 if LIVE_IMAGE="$repo:old" run; then exit 1; fi
 if LIVE_CONFIG=ai-forge-api-config-0123456789ab-ffffffffffffffffffffffff run; then exit 1; fi
+if LIVE_SHARED_CONFIG=ai-forge-agent-config-ffffffffffffffffffffffff run; then exit 1; fi
 if WORKLOAD_AVAILABLE=false run; then exit 1; fi
 if AVAILABLE_REPLICAS=0 run; then exit 1; fi
 if CURRENT_IMAGE_ID="$repo@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" run; then exit 1; fi
 if SERVICE_AVAILABLE=false run; then exit 1; fi
 if LIVE_HOST=wrong.example.invalid run; then exit 1; fi
 if LIVE_ISSUER=wrong-issuer run; then exit 1; fi
+if HEALTH_READY=false run; then exit 1; fi
+if HEALTH_BODY=unexpected run; then exit 1; fi
+
+reset_calls
+HEALTH_READY=retry run
+[[ $(grep -c '^get --raw ' "$fixture/kubectl.calls") == 2 ]]
 
 python3 - "$root/.gitlab-ci.yml" <<'PYTHON'
 import sys
@@ -151,6 +189,7 @@ assert deploy['variables']['API_CHART'].endswith('/limits-chart')
 assert deploy['needs'] == [
     {'job': 'build_selectel', 'artifacts': True},
     {'job': 'config_api', 'artifacts': True},
+    {'job': 'config_selectel', 'artifacts': True},
     {'job': 'deploy_selectel', 'artifacts': False},
 ]
 agent_deploy = pipeline['deploy_selectel']

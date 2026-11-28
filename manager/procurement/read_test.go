@@ -13,12 +13,49 @@ import (
 )
 
 type tenderReadStore struct {
-	procedures []entities.ProcurementReadProcedure
-	sources    []entities.ProcurementSourceReadState
-	matches    map[entities.MatchKey][]entities.MatchState
-	generation string
-	page       *entities.TenderListPage
-	request    entities.TenderListPageRequest
+	procedures   []entities.ProcurementReadProcedure
+	sources      []entities.ProcurementSourceReadState
+	matches      map[entities.MatchKey][]entities.MatchState
+	generation   string
+	page         *entities.TenderListPage
+	request      entities.TenderListPageRequest
+	listSettings *entities.ProcurementFixtureSettings
+	listScope    string
+}
+
+func (*tenderReadStore) ReadTenderFiles(
+	context.Context,
+	entities.ProcurementKey,
+	string,
+	string,
+) ([]entities.TenderReadFile, error) {
+
+	return nil, nil
+}
+
+func (s *tenderReadStore) RunInTx(ctx context.Context, fn func(context.Context) error) error {
+	return fn(ctx)
+}
+
+func (*tenderReadStore) CountTenderComments(
+	context.Context, []entities.TenderListPageKey,
+) (map[entities.TenderListPageKey]int, error) {
+
+	return map[entities.TenderListPageKey]int{}, nil
+}
+
+func (*tenderReadStore) InsertTenderComment(
+	context.Context, entities.TenderListPageKey, string, string,
+) error {
+
+	panic("unexpected comment insertion")
+}
+
+func (*tenderReadStore) ListTenderComments(
+	context.Context, entities.TenderListPageKey,
+) ([]entities.TenderComment, error) {
+
+	panic("unexpected comment read")
 }
 
 func (s *tenderReadStore) RunInReadTx(ctx context.Context, fn func(context.Context) error) error {
@@ -49,6 +86,13 @@ func (s *tenderReadStore) ReadTenderProcedure(
 	return entities.ProcurementReadProcedure{}, false, nil
 }
 
+func (s *tenderReadStore) ReadTenderFileAccess(
+	ctx context.Context, key entities.ProcurementKey, settings entities.ProcurementFixtureSettings,
+) (entities.ProcurementReadProcedure, bool, error) {
+
+	return s.ReadTenderProcedure(ctx, key, settings, time.Time{})
+}
+
 func (s *tenderReadStore) ReadTenderListPage(
 	_ context.Context,
 	request entities.TenderListPageRequest,
@@ -58,7 +102,7 @@ func (s *tenderReadStore) ReadTenderListPage(
 	if s.page != nil {
 		return *s.page, nil
 	}
-	result := entities.TenderListPage{Total: len(s.procedures)}
+	result := entities.TenderListPage{}
 	for i := range s.procedures {
 		procedure := &s.procedures[i]
 		lot := ""
@@ -73,6 +117,48 @@ func (s *tenderReadStore) ReadTenderListPage(
 		}
 	}
 	return result, nil
+}
+
+func (s *tenderReadStore) ReadTenderListSettings(
+	context.Context,
+) (entities.ProcurementFixtureSettings, string, error) {
+
+	version := "qualification-v1"
+	if s.listSettings != nil {
+		return *s.listSettings, s.listScope, nil
+	}
+	if len(s.procedures) > 0 && s.procedures[0].QualificationVersion != "" {
+		version = s.procedures[0].QualificationVersion
+	}
+	return entities.ProcurementFixtureSettings{QualificationVersion: version}, "", nil
+}
+
+func (s *tenderReadStore) ReadTenderExportKeys(
+	ctx context.Context,
+	request entities.TenderListPageRequest,
+) ([]entities.TenderListPageKey, error) {
+
+	page, err := s.ReadTenderListPage(ctx, request)
+	return page.Keys, err
+}
+
+func TestTenderReadManagerUsesPublishedQualificationVersionForHydration(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	procedure := readProcedure("stale-list", now.Add(4*time.Hour), admission("", entities.QualificationAdmitted))
+	procedure.QualificationVersion = "stale-version"
+	current := entities.ProcurementFixtureSettings{QualificationVersion: "current-version"}
+	store := &tenderReadStore{
+		procedures: []entities.ProcurementReadProcedure{procedure},
+		page:       tenderReadPage(procedure.Key, ""), listSettings: &current,
+	}
+	manager := NewTenderReadManager(
+		store,
+		entities.ProcurementFixtureSettings{QualificationVersion: "configured-version"},
+	)
+	result, err := manager.List(t.Context(), now, TenderReadQuery{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Len(t, result.Items, 1)
+	require.Equal(t, "processing", result.Items[0].Status)
 }
 
 func (s *tenderReadStore) ReadTenderListPageProcedures(
@@ -417,7 +503,7 @@ func readProcedure(
 }
 
 func tenderReadPage(key entities.ProcurementKey, lots ...string) *entities.TenderListPage {
-	page := &entities.TenderListPage{Total: len(lots)}
+	page := &entities.TenderListPage{}
 	for _, lot := range lots {
 		page.Keys = append(page.Keys, entities.TenderListPageKey{ProcurementKey: key, Lot: lot})
 	}

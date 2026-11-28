@@ -256,8 +256,11 @@ func (x *ListTendersRequest) GetPageToken() string {
 
 // ListTendersResponse is the stable frontend list envelope.
 type ListTendersResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Items         []*Tender              `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Items []*Tender              `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	// Deprecated: live list responses no longer provide a total count.
+	//
+	// Deprecated: Marked as deprecated in procurement/v1/tender_api.proto.
 	Total         int32                  `protobuf:"varint,2,opt,name=total,proto3" json:"total,omitempty"`
 	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	Sources       []*SourceStatus        `protobuf:"bytes,4,rep,name=sources,proto3" json:"sources,omitempty"`
@@ -304,6 +307,7 @@ func (x *ListTendersResponse) GetItems() []*Tender {
 	return nil
 }
 
+// Deprecated: Marked as deprecated in procurement/v1/tender_api.proto.
 func (x *ListTendersResponse) GetTotal() int32 {
 	if x != nil {
 		return x.Total
@@ -445,6 +449,149 @@ func (x *GetTenderRequest) GetId() string {
 	return ""
 }
 
+// ListCommentsRequest identifies the public tender unit whose comments to list.
+type ListCommentsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListCommentsRequest) Reset() {
+	*x = ListCommentsRequest{}
+	mi := &file_procurement_v1_tender_api_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListCommentsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListCommentsRequest) ProtoMessage() {}
+
+func (x *ListCommentsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_procurement_v1_tender_api_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListCommentsRequest.ProtoReflect.Descriptor instead.
+func (*ListCommentsRequest) Descriptor() ([]byte, []int) {
+	return file_procurement_v1_tender_api_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ListCommentsRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+// ListCommentsResponse contains the tender's comments, oldest first.
+type ListCommentsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Items         []*FeedEntry           `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListCommentsResponse) Reset() {
+	*x = ListCommentsResponse{}
+	mi := &file_procurement_v1_tender_api_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListCommentsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListCommentsResponse) ProtoMessage() {}
+
+func (x *ListCommentsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_procurement_v1_tender_api_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListCommentsResponse.ProtoReflect.Descriptor instead.
+func (*ListCommentsResponse) Descriptor() ([]byte, []int) {
+	return file_procurement_v1_tender_api_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ListCommentsResponse) GetItems() []*FeedEntry {
+	if x != nil {
+		return x.Items
+	}
+	return nil
+}
+
+// AddCommentRequest carries the text of a new comment for a public tender unit.
+type AddCommentRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Text          string                 `protobuf:"bytes,2,opt,name=text,proto3" json:"text,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AddCommentRequest) Reset() {
+	*x = AddCommentRequest{}
+	mi := &file_procurement_v1_tender_api_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AddCommentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AddCommentRequest) ProtoMessage() {}
+
+func (x *AddCommentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_procurement_v1_tender_api_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AddCommentRequest.ProtoReflect.Descriptor instead.
+func (*AddCommentRequest) Descriptor() ([]byte, []int) {
+	return file_procurement_v1_tender_api_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *AddCommentRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *AddCommentRequest) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
 var File_procurement_v1_tender_api_proto protoreflect.FileDescriptor
 
 const file_procurement_v1_tender_api_proto_rawDesc = "" +
@@ -475,10 +622,10 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\b_nmc_minB\n" +
 	"\n" +
 	"\b_nmc_maxB\r\n" +
-	"\v_page_token\"\xbb\x02\n" +
+	"\v_page_token\"\xbf\x02\n" +
 	"\x13ListTendersResponse\x12,\n" +
-	"\x05items\x18\x01 \x03(\v2\x16.procurement.v1.TenderR\x05items\x12\x14\n" +
-	"\x05total\x18\x02 \x01(\x05R\x05total\x129\n" +
+	"\x05items\x18\x01 \x03(\v2\x16.procurement.v1.TenderR\x05items\x12\x18\n" +
+	"\x05total\x18\x02 \x01(\x05B\x02\x18\x01R\x05total\x129\n" +
 	"\n" +
 	"updated_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x126\n" +
 	"\asources\x18\x04 \x03(\v2\x1c.procurement.v1.SourceStatusR\asources\x12,\n" +
@@ -491,11 +638,21 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\x05error\x18\x03 \x01(\tH\x00R\x05error\x88\x01\x01B\b\n" +
 	"\x06_error\"\"\n" +
 	"\x10GetTenderRequest\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id2\xc0\x02\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"%\n" +
+	"\x13ListCommentsRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"G\n" +
+	"\x14ListCommentsResponse\x12/\n" +
+	"\x05items\x18\x01 \x03(\v2\x19.procurement.v1.FeedEntryR\x05items\"7\n" +
+	"\x11AddCommentRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04text\x18\x02 \x01(\tR\x04text2\xbc\x04\n" +
 	"\tTenderAPI\x12W\n" +
 	"\x04Ping\x12\x1b.procurement.v1.PingRequest\x1a\x1c.procurement.v1.PingResponse\"\x14\x82\xd3\xe4\x93\x02\x0e\x12\f/api/v1/ping\x12o\n" +
 	"\vListTenders\x12\".procurement.v1.ListTendersRequest\x1a#.procurement.v1.ListTendersResponse\"\x17\x82\xd3\xe4\x93\x02\x11\x12\x0f/api/v1/tenders\x12i\n" +
-	"\tGetTender\x12 .procurement.v1.GetTenderRequest\x1a\x1c.procurement.v1.TenderDetail\"\x1c\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/tenders/{id}BFZDgit.limits.run/ksg/ai_forge/backend/gen/procurement/v1;procurementv1b\x06proto3"
+	"\tGetTender\x12 .procurement.v1.GetTenderRequest\x1a\x1c.procurement.v1.TenderDetail\"\x1c\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/tenders/{id}\x12\x80\x01\n" +
+	"\fListComments\x12#.procurement.v1.ListCommentsRequest\x1a$.procurement.v1.ListCommentsResponse\"%\x82\xd3\xe4\x93\x02\x1f\x12\x1d/api/v1/tenders/{id}/comments\x12w\n" +
+	"\n" +
+	"AddComment\x12!.procurement.v1.AddCommentRequest\x1a\x1c.procurement.v1.TenderDetail\"(\x82\xd3\xe4\x93\x02\":\x01*\"\x1d/api/v1/tenders/{id}/commentsBFZDgit.limits.run/ksg/ai_forge/backend/gen/procurement/v1;procurementv1b\x06proto3"
 
 var (
 	file_procurement_v1_tender_api_proto_rawDescOnce sync.Once
@@ -509,7 +666,7 @@ func file_procurement_v1_tender_api_proto_rawDescGZIP() []byte {
 	return file_procurement_v1_tender_api_proto_rawDescData
 }
 
-var file_procurement_v1_tender_api_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_procurement_v1_tender_api_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_procurement_v1_tender_api_proto_goTypes = []any{
 	(*PingRequest)(nil),           // 0: procurement.v1.PingRequest
 	(*PingResponse)(nil),          // 1: procurement.v1.PingResponse
@@ -517,27 +674,36 @@ var file_procurement_v1_tender_api_proto_goTypes = []any{
 	(*ListTendersResponse)(nil),   // 3: procurement.v1.ListTendersResponse
 	(*SourceStatus)(nil),          // 4: procurement.v1.SourceStatus
 	(*GetTenderRequest)(nil),      // 5: procurement.v1.GetTenderRequest
-	(*timestamppb.Timestamp)(nil), // 6: google.protobuf.Timestamp
-	(*Tender)(nil),                // 7: procurement.v1.Tender
-	(*TenderDetail)(nil),          // 8: procurement.v1.TenderDetail
+	(*ListCommentsRequest)(nil),   // 6: procurement.v1.ListCommentsRequest
+	(*ListCommentsResponse)(nil),  // 7: procurement.v1.ListCommentsResponse
+	(*AddCommentRequest)(nil),     // 8: procurement.v1.AddCommentRequest
+	(*timestamppb.Timestamp)(nil), // 9: google.protobuf.Timestamp
+	(*Tender)(nil),                // 10: procurement.v1.Tender
+	(*FeedEntry)(nil),             // 11: procurement.v1.FeedEntry
+	(*TenderDetail)(nil),          // 12: procurement.v1.TenderDetail
 }
 var file_procurement_v1_tender_api_proto_depIdxs = []int32{
-	6, // 0: procurement.v1.PingResponse.now:type_name -> google.protobuf.Timestamp
-	7, // 1: procurement.v1.ListTendersResponse.items:type_name -> procurement.v1.Tender
-	6, // 2: procurement.v1.ListTendersResponse.updated_at:type_name -> google.protobuf.Timestamp
-	4, // 3: procurement.v1.ListTendersResponse.sources:type_name -> procurement.v1.SourceStatus
-	6, // 4: procurement.v1.ListTendersResponse.now:type_name -> google.protobuf.Timestamp
-	0, // 5: procurement.v1.TenderAPI.Ping:input_type -> procurement.v1.PingRequest
-	2, // 6: procurement.v1.TenderAPI.ListTenders:input_type -> procurement.v1.ListTendersRequest
-	5, // 7: procurement.v1.TenderAPI.GetTender:input_type -> procurement.v1.GetTenderRequest
-	1, // 8: procurement.v1.TenderAPI.Ping:output_type -> procurement.v1.PingResponse
-	3, // 9: procurement.v1.TenderAPI.ListTenders:output_type -> procurement.v1.ListTendersResponse
-	8, // 10: procurement.v1.TenderAPI.GetTender:output_type -> procurement.v1.TenderDetail
-	8, // [8:11] is the sub-list for method output_type
-	5, // [5:8] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	9,  // 0: procurement.v1.PingResponse.now:type_name -> google.protobuf.Timestamp
+	10, // 1: procurement.v1.ListTendersResponse.items:type_name -> procurement.v1.Tender
+	9,  // 2: procurement.v1.ListTendersResponse.updated_at:type_name -> google.protobuf.Timestamp
+	4,  // 3: procurement.v1.ListTendersResponse.sources:type_name -> procurement.v1.SourceStatus
+	9,  // 4: procurement.v1.ListTendersResponse.now:type_name -> google.protobuf.Timestamp
+	11, // 5: procurement.v1.ListCommentsResponse.items:type_name -> procurement.v1.FeedEntry
+	0,  // 6: procurement.v1.TenderAPI.Ping:input_type -> procurement.v1.PingRequest
+	2,  // 7: procurement.v1.TenderAPI.ListTenders:input_type -> procurement.v1.ListTendersRequest
+	5,  // 8: procurement.v1.TenderAPI.GetTender:input_type -> procurement.v1.GetTenderRequest
+	6,  // 9: procurement.v1.TenderAPI.ListComments:input_type -> procurement.v1.ListCommentsRequest
+	8,  // 10: procurement.v1.TenderAPI.AddComment:input_type -> procurement.v1.AddCommentRequest
+	1,  // 11: procurement.v1.TenderAPI.Ping:output_type -> procurement.v1.PingResponse
+	3,  // 12: procurement.v1.TenderAPI.ListTenders:output_type -> procurement.v1.ListTendersResponse
+	12, // 13: procurement.v1.TenderAPI.GetTender:output_type -> procurement.v1.TenderDetail
+	7,  // 14: procurement.v1.TenderAPI.ListComments:output_type -> procurement.v1.ListCommentsResponse
+	12, // 15: procurement.v1.TenderAPI.AddComment:output_type -> procurement.v1.TenderDetail
+	11, // [11:16] is the sub-list for method output_type
+	6,  // [6:11] is the sub-list for method input_type
+	6,  // [6:6] is the sub-list for extension type_name
+	6,  // [6:6] is the sub-list for extension extendee
+	0,  // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_procurement_v1_tender_api_proto_init() }
@@ -555,7 +721,7 @@ func file_procurement_v1_tender_api_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_procurement_v1_tender_api_proto_rawDesc), len(file_procurement_v1_tender_api_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   6,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -13,28 +13,34 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"git.limits.run/ksg/ai_forge/backend/entities"
 	procurementv1 "git.limits.run/ksg/ai_forge/backend/gen/procurement/v1"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
 	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
 type TenderReader interface {
+	ExportRows(context.Context, time.Time, manager.TenderReadQuery) ([]manager.TenderExportRow, error)
 	List(context.Context, time.Time, manager.TenderReadQuery) (manager.TenderReadResult, error)
 	Get(context.Context, time.Time, string) (manager.TenderDetail, bool, error)
+	GetFile(context.Context, time.Time, string, string) (entities.TenderReadFile, bool, error)
+	ListComments(context.Context, time.Time, string) ([]manager.TenderFeedEntry, bool, error)
+	AddComment(context.Context, time.Time, string, string, string) (manager.TenderDetail, bool, error)
 }
 
 type TenderServer struct {
 	procurementv1.UnimplementedTenderAPIServer
 
-	reader TenderReader
-	now    func() time.Time
+	reader  TenderReader
+	objects TenderObjectReader
+	now     func() time.Time
 }
 
-func NewTenderServer(reader TenderReader, now func() time.Time) *TenderServer {
+func NewTenderServer(reader TenderReader, objects TenderObjectReader, now func() time.Time) *TenderServer {
 	if now == nil {
 		now = time.Now
 	}
-	return &TenderServer{reader: reader, now: now}
+	return &TenderServer{reader: reader, objects: objects, now: now}
 }
 
 func (s *TenderServer) Ping(
@@ -61,9 +67,6 @@ func (s *TenderServer) ListTenders(
 		}
 		return nil, status.Error(codes.Internal, "reading tenders")
 	}
-	if result.Total > math.MaxInt32 {
-		return nil, status.Error(codes.ResourceExhausted, "tender count exceeds the contract limit")
-	}
 	items := make([]*procurementv1.Tender, 0, len(result.Items))
 	for i := range result.Items {
 		items = append(items, tenderProto(result.Items[i]))
@@ -79,7 +82,7 @@ func (s *TenderServer) ListTenders(
 		nextPageToken = &result.NextPageToken
 	}
 	return &procurementv1.ListTendersResponse{
-		Items: items, Total: boundedInt32(result.Total), UpdatedAt: timestamppb.New(result.UpdatedAt.UTC()),
+		Items: items, UpdatedAt: timestamppb.New(result.UpdatedAt.UTC()),
 		Sources: sources, Now: timestamppb.New(result.Now.UTC()), NextPageToken: nextPageToken,
 	}, nil
 }
@@ -99,7 +102,49 @@ func (s *TenderServer) GetTender(
 	if !found {
 		return nil, status.Error(codes.NotFound, "tender not found")
 	}
-	return tenderDetailProto(detail), nil
+	return tenderDetailProto(detail, s.objects != nil), nil
+}
+
+func (s *TenderServer) ListComments(
+	ctx context.Context, request *procurementv1.ListCommentsRequest,
+) (*procurementv1.ListCommentsResponse, error) {
+
+	if request.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "tender ID is required")
+	}
+	entries, found, err := s.reader.ListComments(ctx, s.now().UTC(), request.GetId())
+	if err != nil {
+		return nil, status.Error(codes.Internal, "reading tender comments")
+	}
+	if !found {
+		return nil, status.Error(codes.NotFound, "tender not found")
+	}
+	return &procurementv1.ListCommentsResponse{Items: feedEntriesProto(entries)}, nil
+}
+
+func (s *TenderServer) AddComment(
+	ctx context.Context, request *procurementv1.AddCommentRequest,
+) (*procurementv1.TenderDetail, error) {
+
+	if request.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "tender ID is required")
+	}
+	text := strings.TrimSpace(request.GetText())
+	if text == "" {
+		return nil, status.Error(codes.InvalidArgument, "comment text is required")
+	}
+	author := UserName(ctx)
+	if author == "" {
+		author = defaultDemoUserName
+	}
+	detail, found, err := s.reader.AddComment(ctx, s.now().UTC(), request.GetId(), text, author)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "adding tender comment")
+	}
+	if !found {
+		return nil, status.Error(codes.NotFound, "tender not found")
+	}
+	return tenderDetailProto(detail, s.objects != nil), nil
 }
 
 func tenderReadQuery(request *procurementv1.ListTendersRequest) (manager.TenderReadQuery, error) {
@@ -282,7 +327,7 @@ func tenderProto(item manager.TenderSummary) *procurementv1.Tender {
 	}
 }
 
-func tenderDetailProto(detail manager.TenderDetail) *procurementv1.TenderDetail {
+func tenderDetailProto(detail manager.TenderDetail, serveFiles bool) *procurementv1.TenderDetail {
 	items := make([]*procurementv1.TenderItem, 0, len(detail.Items))
 	for _, item := range detail.Items {
 		view := &procurementv1.TenderItem{Name: item.Name, Qty: item.Qty, Unit: item.Unit}
@@ -295,10 +340,22 @@ func tenderDetailProto(detail manager.TenderDetail) *procurementv1.TenderDetail 
 	}
 	files := make([]*procurementv1.TenderFile, 0, len(detail.Files))
 	for _, file := range detail.Files {
-		files = append(files, &procurementv1.TenderFile{Name: file.Name, Url: file.URL})
+		files = append(files, tenderFileProto(detail.ID, file, serveFiles))
 	}
-	comments := make([]*procurementv1.FeedEntry, 0, len(detail.Comments))
-	for _, comment := range detail.Comments {
+	history := make([]*procurementv1.Decision, 0, len(detail.DecisionHistory))
+	for _, decision := range detail.DecisionHistory {
+		history = append(history, decisionProto(decision))
+	}
+	return &procurementv1.TenderDetail{
+		Tender: tenderProto(detail.TenderSummary), Items: items, Files: files,
+		Proposal: proposalProto(detail.Proposal), Comments: feedEntriesProto(detail.Comments), DecisionHistory: history,
+		Now: timestamppb.New(detail.Now.UTC()),
+	}
+}
+
+func feedEntriesProto(entries []manager.TenderFeedEntry) []*procurementv1.FeedEntry {
+	comments := make([]*procurementv1.FeedEntry, 0, len(entries))
+	for _, comment := range entries {
 		view := &procurementv1.FeedEntry{
 			Id: comment.ID, Kind: comment.Kind, AuthorName: comment.AuthorName,
 			CreatedAt: timestamppb.New(comment.CreatedAt.UTC()), Text: comment.Text,
@@ -309,15 +366,7 @@ func tenderDetailProto(detail manager.TenderDetail) *procurementv1.TenderDetail 
 		}
 		comments = append(comments, view)
 	}
-	history := make([]*procurementv1.Decision, 0, len(detail.DecisionHistory))
-	for _, decision := range detail.DecisionHistory {
-		history = append(history, decisionProto(decision))
-	}
-	return &procurementv1.TenderDetail{
-		Tender: tenderProto(detail.TenderSummary), Items: items, Files: files,
-		Proposal: proposalProto(detail.Proposal), Comments: comments, DecisionHistory: history,
-		Now: timestamppb.New(detail.Now.UTC()),
-	}
+	return comments
 }
 
 func proposalProto(proposal manager.TenderProposal) *procurementv1.Proposal {

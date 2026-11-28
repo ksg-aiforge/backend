@@ -80,8 +80,14 @@ func ProcurementMediaExtension(mediaType string) string {
 		return ".xls"
 	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
 		return ".xlsx"
+	case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+		return ".pptx"
+	case "application/vnd.oasis.opendocument.spreadsheet":
+		return ".ods"
 	case "application/vnd.oasis.opendocument.text":
 		return ".odt"
+	case "message/rfc822":
+		return ".eml"
 	case "application/rtf", "text/rtf":
 		return ".rtf"
 	case "text/csv":

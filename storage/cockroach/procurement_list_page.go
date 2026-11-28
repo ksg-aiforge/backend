@@ -20,10 +20,22 @@ import (
 
 const tenderListCursorVersion = 1
 
+type tenderListKeyRow struct {
+	Source     string `db:"source"`
+	ExternalID string `db:"external_id"`
+	Lot        string `db:"lot"`
+}
+
+func (row tenderListKeyRow) key() entities.TenderListPageKey {
+	return entities.TenderListPageKey{
+		ProcurementKey: entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID},
+		Lot:            row.Lot,
+	}
+}
+
 type tenderListPageRow struct {
-	Source        string   `db:"source"`
-	ExternalID    string   `db:"external_id"`
-	Lot           string   `db:"lot"`
+	tenderListKeyRow
+
 	Score         *int     `db:"score"`
 	DeadlineNano  int64    `db:"deadline_unix_nano"`
 	NMC           *float64 `db:"nmc"`
@@ -87,14 +99,17 @@ func (s *Storage) ReadTenderListPage(
 		}
 		request.Now = time.Unix(0, cursor.AnchorNow).UTC()
 	}
-	baseSQL, args := tenderListCandidatesSQL(request)
-	filters, filterArgs := tenderListFiltersSQL(request)
-	args = append(args, filterArgs...)
-
-	countQuery := sqlx.Rebind(sqlx.DOLLAR, baseSQL+" SELECT count(*) FROM candidates "+filters)
 	var result entities.TenderListPage
-	if err = s.connection(ctx).GetContext(ctx, &result.Total, countQuery, args...); err != nil {
-		return entities.TenderListPage{}, fmt.Errorf("counting tender list rows: %w", err)
+	projectionFingerprint := tenderListSettingsFingerprint(request.QualificationVersion, request.MatchingScope)
+	var prepared bool
+	if err = s.connection(ctx).GetContext(ctx, &prepared, `
+		SELECT EXISTS (SELECT 1 FROM procurement_list_projection
+			WHERE singleton AND prepared AND fingerprint=$1)
+	`, projectionFingerprint); err != nil {
+		return entities.TenderListPage{}, fmt.Errorf("checking tender list projection: %w", err)
+	}
+	if !prepared {
+		return entities.TenderListPage{}, storage.ErrTenderListNotPrepared
 	}
 	if err = s.connection(ctx).GetContext(ctx, &result.UpdatedAt, `
 		SELECT coalesce(max(last_seen), '1970-01-01T00:00:00Z'::TIMESTAMPTZ)
@@ -103,20 +118,7 @@ func (s *Storage) ReadTenderListPage(
 		return entities.TenderListPage{}, fmt.Errorf("reading tender list freshness: %w", err)
 	}
 
-	order := tenderListOrder(request, cursor)
-	seekSQL, seekArgs := tenderListSeekSQL(order)
-	pageArgs := append(slices.Clone(args), seekArgs...)
-	query := baseSQL + ` SELECT source,external_id,lot,score,deadline_unix_nano,nmc,
-		effective_published_unix_nano AS published_unix_nano,
-		title_sort,effective_vendor_sort AS vendor_sort,customer_sort,source_sort,status_rank,payment_risk,
-		effective_vendor_risk AS vendor_risk,number,
-		effective_lot_number AS lot_number
-		FROM candidates ` + filters + seekSQL + tenderListOrderSQL(order) + " LIMIT ?"
-	pageArgs = append(pageArgs, request.PageSize+1)
-	if cursor == nil && request.Page > 1 {
-		query += " OFFSET ?"
-		pageArgs = append(pageArgs, (request.Page-1)*request.PageSize)
-	}
+	query, pageArgs := buildTenderListPageSQL(request, cursor)
 	var rows []tenderListPageRow
 	if err = s.connection(ctx).SelectContext(
 		ctx, &rows, sqlx.Rebind(sqlx.DOLLAR, query), pageArgs...,
@@ -133,90 +135,75 @@ func (s *Storage) ReadTenderListPage(
 	}
 	result.Keys = make([]entities.TenderListPageKey, len(rows))
 	for i, row := range rows {
-		result.Keys[i] = entities.TenderListPageKey{
-			ProcurementKey: entities.ProcurementKey{Source: row.Source, ExternalID: row.ExternalID}, Lot: row.Lot,
-		}
+		result.Keys[i] = row.key()
 	}
 	return result, nil
 }
 
-func tenderListCandidatesSQL(request entities.TenderListPageRequest) (string, []any) {
-	pending := `(p.analysis_pending IS DISTINCT FROM false OR q.source IS NULL OR
-		(? <> '' AND q.pipeline_version <> ?) OR q.admission IS NULL OR q.retry_at IS NOT NULL)`
-	args := []any{
-		request.QualificationVersion, request.QualificationVersion,
-		request.MatchingScope, request.MatchingScope,
+func tenderListPageSQL(request entities.TenderListPageRequest) (string, []any) {
+	return buildTenderListPageSQL(request, nil)
+}
+
+func buildTenderListPageSQL(
+	request entities.TenderListPageRequest,
+	cursor *tenderListCursor,
+) (string, []any) {
+
+	query, args := tenderListProjectionSQL(request, true)
+	order := tenderListOrder(request, cursor)
+	if cursor != nil && request.Sort.Key == "" {
+		query += ` AND (list_queue_score,list_payment_risk,list_vendor_risk,list_queue_nmc,deadline_unix_nano,
+			source,number,list_lot_number,external_id,lot)>(?,?,?,?,?,?,?,?,?,?)`
+		args = append(args, queueScoreValue(cursor.Score), cursor.PaymentRisk, cursor.VendorRisk,
+			queueNMCValue(cursor.NMC), cursor.DeadlineNano, cursor.Source, cursor.Number,
+			cursor.LotNumber, cursor.ExternalID, cursor.Lot)
+	} else {
+		seekSQL, seekArgs := tenderListSeekSQL(order)
+		query += seekSQL
+		args = append(args, seekArgs...)
 	}
-	query := `WITH state AS (
-		SELECT u.*, p.last_seen, q.input_version,
-			(u.match_input_version=q.input_version AND current_match.source IS NOT NULL
-			 AND root.done AND root.reason='') AS match_current,
-			CASE WHEN u.match_input_version=q.input_version AND current_match.source IS NOT NULL
-				AND root.done AND root.reason='' THEN u.payment_kind ELSE 'unknown' END AS current_payment_kind,
-			CASE WHEN u.match_input_version=q.input_version AND current_match.source IS NOT NULL
-				AND root.done AND root.reason='' THEN u.payment_days END AS current_payment_days,
-			` + pending + ` OR coalesce(jsonb_array_length(q.admission),0)=0
-			 OR u.admission_state IS NULL AS procedure_pending
-		FROM procurement_list_unit u
-		JOIN procurement p USING (source,external_id)
-		LEFT JOIN procurement_qualification q USING (source,external_id)
-		LEFT JOIN procurement_match current_match
-			ON (current_match.source,current_match.external_id,current_match.lot)=(u.source,u.external_id,u.lot)
-			AND (?='' OR current_match.scope=?)
-		LEFT JOIN procurement_match_work root ON
-			(root.source,root.external_id,root.lot,root.unit)=
-			(current_match.source,current_match.external_id,current_match.lot,'')
-		WHERE p.status IN ('open','unknown')
-	), vendor_values AS (
-		SELECT DISTINCT u.source,u.external_id,u.lot,
-			CASE WHEN product.vendor_slug IN (
-				'astra_rusbitech','contentai','cryptopro','cyberprotect','drweb','kaspersky','pro32',
-				'usergate','yandex','basalt_spo','positive_technologies','redsoft','other'
-			) THEN product.vendor_slug ELSE 'other' END AS vendor
-		FROM procurement_list_unit u
-		CROSS JOIN LATERAL unnest(u.vendor_product_ids) AS ids(product_id)
-		JOIN catalog_products product ON product.product_id=ids.product_id
-		WHERE product.vendor_slug<>''
-	), vendor_rows AS (
-		SELECT source,external_id,lot,array_agg(vendor ORDER BY vendor) AS vendors
-		FROM vendor_values GROUP BY source,external_id,lot
-	), projected AS (
-		SELECT state.*,
-			CASE WHEN procedure_pending OR NOT match_current THEN '{}'::STRING[]
-				ELSE coalesce(vendor_rows.vendors,'{}'::STRING[]) END AS effective_vendors,
-			CASE WHEN procedure_pending OR NOT match_current OR cardinality(vendor_rows.vendors)=0 THEN NULL
-				ELSE ` + tenderVendorSortRankSQL("vendor_rows.vendors[1]") + ` END AS effective_vendor_sort,
-			CASE WHEN procedure_pending OR NOT match_current OR cardinality(vendor_rows.vendors)=0
-				OR 'other'=ANY(vendor_rows.vendors)
-				THEN 1 ELSE 0 END AS effective_vendor_risk,
-			CASE WHEN procedure_pending THEN 'unknown' ELSE current_payment_kind END AS effective_payment_kind,
-			(procedure_pending OR coalesce(evaluation_state,'')='pending') AS processing,
-			CASE WHEN procedure_pending OR coalesce(evaluation_state,'')='pending' THEN 'processing'
-				ELSE 'new' END AS public_status,
-			CASE WHEN NOT procedure_pending AND coalesce(evaluation_state,'')<>'pending'
-				AND admission_state='admitted' THEN
-				(CASE WHEN current_payment_kind='prepay' THEN 1 ELSE 0 END +
-				 CASE WHEN contract_format='by_invoice' THEN 1 ELSE 0 END +
-				 CASE WHEN has_tech_spec=false THEN 1 ELSE 0 END)
-			END AS score
-		FROM state LEFT JOIN vendor_rows USING(source,external_id,lot)
-		WHERE NOT (NOT procedure_pending AND coalesce(evaluation_state,'')<>'pending'
-			AND admission_state='excluded')
-	), candidates AS (
-		SELECT projected.*, coalesce(published_unix_nano,
-			(extract(epoch FROM last_seen)*1000000000)::INT8) AS effective_published_unix_nano,
-			CASE WHEN effective_payment_kind='prepay' THEN 0
-				WHEN effective_payment_kind='postpay' AND current_payment_days<=7 THEN 1
-				WHEN effective_payment_kind='postpay' AND current_payment_days IS NOT NULL THEN 2 ELSE 3 END AS payment_risk,
-			CASE public_status WHEN 'processing' THEN 0 WHEN 'new' THEN 1 ELSE 8 END AS status_rank,
-			coalesce(lot_number,'') AS effective_lot_number
-		FROM projected
-	)`
+	query += tenderListOrderSQL(order) + " LIMIT ?"
+	args = append(args, request.PageSize+1)
+	if cursor == nil && request.Page > 1 {
+		query += " OFFSET ?"
+		args = append(args, (request.Page-1)*request.PageSize)
+	}
 	return query, args
 }
 
-func tenderListFiltersSQL(request entities.TenderListPageRequest) (string, []any) {
-	conditions := []string{"true"}
+func (s *Storage) ReadTenderExportKeys(
+	ctx context.Context,
+	request entities.TenderListPageRequest,
+) ([]entities.TenderListPageKey, error) {
+
+	query, args := tenderListProjectionSQL(request, false)
+	query += tenderListOrderSQL(tenderListOrder(request, nil))
+	var rows []tenderListKeyRow
+	if err := s.connection(ctx).SelectContext(ctx, &rows, sqlx.Rebind(sqlx.DOLLAR, query), args...); err != nil {
+		return nil, fmt.Errorf("reading tender export keys: %w", err)
+	}
+	keys := make([]entities.TenderListPageKey, len(rows))
+	for i, row := range rows {
+		keys[i] = row.key()
+	}
+	return keys, nil
+}
+
+func tenderListProjectionSQL(request entities.TenderListPageRequest, detailed bool) (string, []any) {
+	columns := "source,external_id,lot"
+	if detailed {
+		columns += `,list_score AS score,deadline_unix_nano,nmc,
+			list_published_unix_nano AS published_unix_nano,title_sort,list_vendor_sort AS vendor_sort,
+			customer_sort,source_sort,list_status_rank AS status_rank,list_payment_risk AS payment_risk,
+			list_vendor_risk AS vendor_risk,number,list_lot_number AS lot_number`
+	}
+	query := "SELECT " + columns + " FROM procurement_list_unit WHERE list_visible"
+	filters, args := tenderListProjectionFiltersSQL(request)
+	return query + filters, args
+}
+
+func tenderListProjectionFiltersSQL(request entities.TenderListPageRequest) (string, []any) {
+	conditions := make([]string, 0, 10)
 	args := make([]any, 0, 12)
 	if value := strings.ToLower(strings.TrimSpace(request.Text)); value != "" {
 		conditions, args = append(conditions, "strpos(search_text,?)>0"), append(args, value)
@@ -225,7 +212,7 @@ func tenderListFiltersSQL(request entities.TenderListPageRequest) (string, []any
 		conditions, args = append(conditions, "public_source=ANY(?::STRING[])"), append(args, request.Sources)
 	}
 	if len(request.Statuses) > 0 {
-		conditions, args = append(conditions, "public_status=ANY(?::STRING[])"), append(args, request.Statuses)
+		conditions, args = append(conditions, "list_public_status=ANY(?::STRING[])"), append(args, request.Statuses)
 	}
 	if !request.IncludeArchived {
 		conditions = append(conditions, "deadline_unix_nano + ? > ?")
@@ -244,13 +231,16 @@ func tenderListFiltersSQL(request entities.TenderListPageRequest) (string, []any
 		conditions, args = append(conditions, "nmc<=?"), append(args, *request.NMCMax)
 	}
 	if len(request.Vendors) > 0 {
-		conditions, args = append(conditions, "effective_vendors && ?::STRING[]"), append(args, request.Vendors)
+		conditions, args = append(conditions, "list_vendors && ?::STRING[]"), append(args, request.Vendors)
 	}
 	if len(request.Scores) > 0 {
-		conditions = append(conditions, "coalesce(score::STRING,'none')=ANY(?::STRING[])")
+		conditions = append(conditions, "coalesce(list_score::STRING,'none')=ANY(?::STRING[])")
 		args = append(args, request.Scores)
 	}
-	return " WHERE " + strings.Join(conditions, " AND "), args
+	if len(conditions) == 0 {
+		return "", args
+	}
+	return " AND " + strings.Join(conditions, " AND "), args
 }
 
 func tenderListOrder(request entities.TenderListPageRequest, cursor *tenderListCursor) []tenderListOrderTerm {
@@ -285,21 +275,21 @@ func tenderListOrder(request entities.TenderListPageRequest, cursor *tenderListC
 	return append(
 		terms,
 		tenderListOrderTerm{
-			"coalesce(score,-1)", "DESC", value(func(c *tenderListCursor) any { return scoreValue(c.Score) }),
+			"list_queue_score", "ASC", value(func(c *tenderListCursor) any { return queueScoreValue(c.Score) }),
 		},
-		tenderListOrderTerm{"payment_risk", "ASC", value(func(c *tenderListCursor) any { return c.PaymentRisk })},
+		tenderListOrderTerm{"list_payment_risk", "ASC", value(func(c *tenderListCursor) any { return c.PaymentRisk })},
 		tenderListOrderTerm{
-			"effective_vendor_risk", "ASC", value(func(c *tenderListCursor) any { return c.VendorRisk }),
+			"list_vendor_risk", "ASC", value(func(c *tenderListCursor) any { return c.VendorRisk }),
 		},
 		tenderListOrderTerm{
-			"coalesce(nmc,-1)", "DESC", value(func(c *tenderListCursor) any { return nmcValue(c.NMC) }),
+			"list_queue_nmc", "ASC", value(func(c *tenderListCursor) any { return queueNMCValue(c.NMC) }),
 		},
 		tenderListOrderTerm{
 			"deadline_unix_nano", "ASC", value(func(c *tenderListCursor) any { return c.DeadlineNano }),
 		},
 		tenderListOrderTerm{"source", "ASC", value(func(c *tenderListCursor) any { return c.Source })},
 		tenderListOrderTerm{"number", "ASC", value(func(c *tenderListCursor) any { return c.Number })},
-		tenderListOrderTerm{"effective_lot_number", "ASC", value(func(c *tenderListCursor) any { return c.LotNumber })},
+		tenderListOrderTerm{"list_lot_number", "ASC", value(func(c *tenderListCursor) any { return c.LotNumber })},
 		tenderListOrderTerm{"external_id", "ASC", value(func(c *tenderListCursor) any { return c.ExternalID })},
 		tenderListOrderTerm{"lot", "ASC", value(func(c *tenderListCursor) any { return c.Lot })},
 	)
@@ -308,7 +298,7 @@ func tenderListOrder(request entities.TenderListPageRequest, cursor *tenderListC
 func tenderListSortExpression(key string) (string, bool) {
 	switch key {
 	case "score":
-		return "score", true
+		return "list_score", true
 	case "deadline":
 		return "deadline_unix_nano", false
 	case "nmc":
@@ -316,17 +306,17 @@ func tenderListSortExpression(key string) (string, bool) {
 	case "offer":
 		return "0", false
 	case "published":
-		return "effective_published_unix_nano", false
+		return "list_published_unix_nano", false
 	case "title":
 		return "title_sort", false
 	case "vendor":
-		return "effective_vendor_sort", true
+		return "list_vendor_sort", true
 	case "customer":
 		return "customer_sort", false
 	case "source":
 		return "source_sort", false
 	case "status":
-		return "status_rank", false
+		return "list_status_rank", false
 	default:
 		return "source", false
 	}
@@ -517,25 +507,16 @@ func tenderListCursorSortValue(cursor *tenderListCursor, key string) any {
 	}
 }
 
-func scoreValue(value *int) int {
+func queueScoreValue(value *int) int {
 	if value == nil {
-		return -1
+		return 1
 	}
-	return *value
+	return -*value
 }
 
-func nmcValue(value *float64) float64 {
+func queueNMCValue(value *float64) float64 {
 	if value == nil {
-		return -1
+		return 1
 	}
-	return *value
-}
-
-func tenderVendorSortRankSQL(expression string) string {
-	return `CASE ` + expression + `
-		WHEN 'basalt_spo' THEN 0 WHEN 'other' THEN 1 WHEN 'cyberprotect' THEN 2
-		WHEN 'cryptopro' THEN 3 WHEN 'redsoft' THEN 4 WHEN 'yandex' THEN 5
-		WHEN 'astra_rusbitech' THEN 6 WHEN 'contentai' THEN 7 WHEN 'drweb' THEN 8
-		WHEN 'kaspersky' THEN 9 WHEN 'positive_technologies' THEN 10
-		WHEN 'pro32' THEN 11 WHEN 'usergate' THEN 12 ELSE 1 END`
+	return -*value
 }

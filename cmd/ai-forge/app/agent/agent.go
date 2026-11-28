@@ -69,6 +69,7 @@ func run(ctx context.Context, config *Config, log *slog.Logger) error {
 		log,
 		store,
 		s3Storage.New(client),
+		client,
 		registry,
 	)
 	if err != nil {

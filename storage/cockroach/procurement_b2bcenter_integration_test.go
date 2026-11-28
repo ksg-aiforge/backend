@@ -55,7 +55,7 @@ func TestB2BCenterDuplicateSearchKeepsTheOriginalCardLease(t *testing.T) {
 	card := entities.ProcurementCard{ProcurementSummary: second.Observations[0]}
 	card.Title = "Лицензии"
 	require.NoError(t, store.SaveProcurementCard(ctx, claims[0], card))
-	require.NoError(t, store.FinishProcurementPoll(ctx, poll, true))
+	require.NoError(t, store.FinishProcurementPoll(ctx, poll, entities.ProcurementPollResult{Complete: true}))
 	duplicates, err := store.ClaimProcurementWork(ctx, entities.ProcurementStageCard, 1, []string{sourceID}, sourceID)
 	require.NoError(t, err)
 	require.Empty(t, duplicates)

@@ -1,7 +1,7 @@
 BIN_DIR := target/bin
 REPORTS_DIR := target/reports
 NEURAL_PROXY_API_REF := 9f79d4f6486f28be4ebfb60ea3f300bcdd2397f2
-API_PROTO_REF := c32a19b55597cee7d28f6540194b749f0bdc0036
+API_PROTO_REF := f99eb4e65df70aeb13b04f4fa8b9e773558e7692
 API_PROTO_REPO ?= https://git.limits.run/ksg/ai_forge/api.git
 BUF_VERSION := 1.68.1
 API_PROTO_SCRIPT := scripts/proto_api.sh

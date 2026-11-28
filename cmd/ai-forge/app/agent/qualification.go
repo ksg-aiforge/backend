@@ -103,12 +103,7 @@ func qualificationServices(
 		return nil, nil, fmt.Errorf("configuring qualification model: %w", err)
 	}
 
-	client := &http.Client{
-		Timeout: 75 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := converterHTTPClient(75 * time.Second)
 	var options []procurement.QualificationOption
 	if subject != nil {
 		options = append(options, procurement.WithSubjectFirst(subject, subjectSettings.Percent),
@@ -124,6 +119,15 @@ func qualificationServices(
 		services = append(services, worker.New(handler, log, entities.ProcurementStageQualification))
 	}
 	return services, closeModel, nil
+}
+
+func converterHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // qualificationModel builds the qualification model and, when the subject-first canary is on,

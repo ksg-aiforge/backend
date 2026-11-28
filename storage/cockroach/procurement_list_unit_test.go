@@ -47,3 +47,106 @@ func TestTenderListUnitsProjectsSeparateLotsAndExactFacts(t *testing.T) {
 	require.Nil(t, units[1].HasTechSpec)
 	require.Nil(t, units[2].NMC)
 }
+
+func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   tenderListProjectionInput
+		want tenderListProjection
+	}{
+		{
+			name: "pending is visible and clears derived facts",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "open", AnalysisPending: true, QualificationPresent: true,
+				QualificationCurrent: true, AdmissionState: string(entities.QualificationAdmitted),
+				EvaluationState: string(entities.QualificationEvaluationCurrent), NMC: nil,
+				PaymentKind: "prepay", MatchCurrent: true, Vendors: []string{tenderListVendorKaspersky},
+			},
+			want: tenderListProjection{
+				Visible: true, PublicStatus: "processing", QueueScore: 1, QueueNMC: 1,
+				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 0,
+			},
+		},
+		{
+			name: "current admitted result has exact non-null tuple",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "unknown", QualificationPresent: true, QualificationCurrent: true,
+				AdmissionState:  string(entities.QualificationAdmitted),
+				EvaluationState: string(entities.QualificationEvaluationCurrent), NMC: floatPtr(125000),
+				PaymentKind: "prepay", MatchCurrent: true, Vendors: []string{tenderListVendorKaspersky},
+				ContractFormat: "by_invoice", HasTechSpec: boolPtr(false),
+			},
+			want: tenderListProjection{
+				Visible: true, PublicStatus: "new", Score: intPtr(3), QueueScore: -3,
+				QueueNMC: -125000, PaymentRisk: 0, VendorRisk: 0, VendorSort: intPtr(9),
+				Vendors: []string{tenderListVendorKaspersky}, StatusRank: 1,
+			},
+		},
+		{
+			name: "current excluded result is hidden",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "open", QualificationPresent: true, QualificationCurrent: true,
+				AdmissionState:  string(entities.QualificationExcluded),
+				EvaluationState: string(entities.QualificationEvaluationCurrent),
+			},
+			want: tenderListProjection{
+				PublicStatus: "new", QueueScore: 1, QueueNMC: 1,
+				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 1,
+			},
+		},
+		{
+			name: "awaiting open is hidden even while pending",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "awaiting_open", AnalysisPending: true, NMC: floatPtr(10),
+			},
+			want: tenderListProjection{
+				PublicStatus: "processing", QueueScore: 1, QueueNMC: -10,
+				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 0,
+			},
+		},
+		{
+			name: "review retains current matching filters without a score",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "open", QualificationPresent: true, QualificationCurrent: true,
+				AdmissionState:  string(entities.QualificationReview),
+				EvaluationState: string(entities.QualificationEvaluationCurrent),
+				PaymentKind:     "postpay", PaymentDays: intPtr(5), MatchCurrent: true,
+				Vendors: []string{tenderListVendorKaspersky},
+			},
+			want: tenderListProjection{
+				Visible: true, PublicStatus: "new", QueueScore: 1, QueueNMC: 1,
+				PaymentRisk: 1, VendorRisk: 0, VendorSort: intPtr(9),
+				Vendors: []string{tenderListVendorKaspersky}, StatusRank: 1,
+			},
+		},
+		{
+			name: "evaluation pending retains matching filters but not score",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "open", QualificationPresent: true, QualificationCurrent: true,
+				AdmissionState:  string(entities.QualificationAdmitted),
+				EvaluationState: string(entities.QualificationEvaluationPending),
+				PaymentKind:     "postpay", PaymentDays: intPtr(30), MatchCurrent: true,
+				Vendors: []string{"other"},
+			},
+			want: tenderListProjection{
+				Visible: true, PublicStatus: "processing", QueueScore: 1, QueueNMC: 1,
+				PaymentRisk: 2, VendorRisk: 1, VendorSort: intPtr(1),
+				Vendors: []string{"other"}, StatusRank: 0,
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, test.want, projectTenderListUnit(test.in))
+		})
+	}
+}
+
+func floatPtr(value float64) *float64 { return &value }
+
+func intPtr(value int) *int { return &value }
+
+func boolPtr(value bool) *bool { return &value }

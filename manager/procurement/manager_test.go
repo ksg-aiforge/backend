@@ -21,7 +21,7 @@ type pollStore struct {
 	started      entities.ProcurementPoll
 	records      []entities.ProcurementSummary
 	cutoff       time.Time
-	complete     bool
+	outcome      entities.ProcurementPollResult
 	finishCalled bool
 }
 
@@ -45,8 +45,11 @@ func (s *pollStore) SaveProcurementListPage(
 	return nil
 }
 
-func (s *pollStore) FinishProcurementPoll(_ context.Context, _ entities.ProcurementPoll, complete bool) error {
-	s.finishCalled, s.complete = true, complete
+func (s *pollStore) FinishProcurementPoll(
+	_ context.Context, _ entities.ProcurementPoll, outcome entities.ProcurementPollResult,
+) error {
+
+	s.finishCalled, s.outcome = true, outcome
 	return nil
 }
 
@@ -99,9 +102,27 @@ func TestPollKeepsWatermarkAfterPageError(t *testing.T) {
 	require.ErrorIs(t, err, pageErr)
 	require.True(t, performed)
 	require.True(t, fake.finishCalled)
-	require.False(t, fake.complete)
+	require.False(t, fake.outcome.Complete)
+	require.Equal(t, "source_or_storage_error", fake.outcome.ErrorCode)
 	require.Len(t, fake.records, 1)
 	require.Equal(t, "2", c.queries[1].Cursor)
+}
+
+func TestPollShutdownDoesNotReportAListFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	fake := &pollStore{started: entities.ProcurementPoll{
+		Source: "tektorg", Mode: entities.ProcurementPollIncremental, StartedAt: time.Now().UTC(),
+	}}
+	connector := &sourceStub{pageErr: context.Canceled}
+	manager := New(fake, nil, map[string]Settings{"tektorg": {Connector: connector}})
+
+	performed, err := manager.Poll(ctx, "tektorg", entities.ProcurementPollIncremental)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, performed)
+	require.True(t, fake.finishCalled)
+	require.True(t, fake.outcome.Interrupted)
+	require.Empty(t, fake.outcome.ErrorCode)
 }
 
 func TestBootstrapPersistsFirstBoundary(t *testing.T) {
@@ -115,7 +136,7 @@ func TestBootstrapPersistsFirstBoundary(t *testing.T) {
 	performed, err := manager.Poll(t.Context(), "tektorg", entities.ProcurementPollBootstrap)
 	require.NoError(t, err)
 	require.True(t, performed)
-	require.True(t, fake.complete)
+	require.True(t, fake.outcome.Complete)
 	require.True(t, c.queries[0].From.IsZero())
 	require.Equal(t, started, c.queries[0].To)
 
@@ -148,7 +169,7 @@ func TestPollPassesCutoffAndLeavesUndatedPageIncomplete(t *testing.T) {
 
 	_, err := manager.Poll(t.Context(), "bidzaar", entities.ProcurementPollBootstrap)
 	require.ErrorContains(t, err, "without publication dates")
-	require.False(t, fake.complete)
+	require.False(t, fake.outcome.Complete)
 	require.Len(t, fake.records, 3)
 	require.Equal(t, c.queries[0].PublishedSince, fake.cutoff)
 	require.WithinDuration(t, publicationCutoff(now), fake.cutoff, time.Second)
@@ -212,7 +233,7 @@ func TestBootstrapStopsAtVerifiedOldTail(t *testing.T) {
 
 			_, err := manager.Poll(t.Context(), "bidzaar", entities.ProcurementPollBootstrap)
 			require.NoError(t, err)
-			require.True(t, fake.complete)
+			require.True(t, fake.outcome.Complete)
 			require.Len(t, connector.queries, scenario.wantPages)
 		})
 	}

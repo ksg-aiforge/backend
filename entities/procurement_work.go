@@ -7,6 +7,7 @@ type ProcurementStage string
 const (
 	ProcurementStageCard          ProcurementStage = "card"
 	ProcurementStageAttachment    ProcurementStage = "attachment"
+	ProcurementStageAttachmentPDF ProcurementStage = "attachment_pdf"
 	ProcurementStageQualification ProcurementStage = "qualification"
 )
 
@@ -17,6 +18,12 @@ type ProcurementPoll struct {
 	StartedAt        time.Time
 	CompletedThrough *time.Time
 	Cursor           string
+}
+
+type ProcurementPollResult struct {
+	Complete    bool // The requested range was exhausted. A bounded poll can succeed without this.
+	ErrorCode   string
+	Interrupted bool // Preserve the previous result after a shutdown cancellation.
 }
 
 type ProcurementObject struct {
@@ -47,6 +54,11 @@ type ProcurementClaim struct {
 	File          ProcurementFile
 	ETag          string
 	LastModified  string
+	AttachmentPDF *ProcurementAttachmentPDFInput
+}
+
+type ProcurementAttachmentPDFInput struct {
+	Original ProcurementObject
 }
 
 type ProcurementAttachment struct {

@@ -97,20 +97,35 @@ type tenderListDocumentFact struct {
 func (s *Storage) ReadTenderProcedures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
-	now time.Time,
+	_ time.Time,
 ) ([]entities.ProcurementReadProcedure, error) {
 
-	return s.readTenderProcedures(ctx, settings, now, nil)
+	return s.readTenderProcedures(ctx, settings, nil, true)
 }
 
 func (s *Storage) ReadTenderProcedure(
 	ctx context.Context,
 	key entities.ProcurementKey,
 	settings entities.ProcurementFixtureSettings,
-	now time.Time,
+	_ time.Time,
 ) (entities.ProcurementReadProcedure, bool, error) {
 
-	procedures, err := s.readTenderProcedures(ctx, settings, now, &key)
+	return s.readTenderProcedure(ctx, key, settings, true)
+}
+
+// ReadTenderFileAccess reads the card and current qualification used to authorize file requests.
+func (s *Storage) ReadTenderFileAccess(
+	ctx context.Context, key entities.ProcurementKey, settings entities.ProcurementFixtureSettings,
+) (entities.ProcurementReadProcedure, bool, error) {
+
+	return s.readTenderProcedure(ctx, key, settings, false)
+}
+
+func (s *Storage) readTenderProcedure(
+	ctx context.Context, key entities.ProcurementKey, settings entities.ProcurementFixtureSettings, includeDetails bool,
+) (entities.ProcurementReadProcedure, bool, error) {
+
+	procedures, err := s.readTenderProcedures(ctx, settings, &key, includeDetails)
 	if err != nil {
 		return entities.ProcurementReadProcedure{}, false, err
 	}
@@ -253,8 +268,8 @@ func (s *Storage) readTenderListProcedures(
 func (s *Storage) readTenderProcedures(
 	ctx context.Context,
 	settings entities.ProcurementFixtureSettings,
-	_ time.Time,
 	key *entities.ProcurementKey,
+	includeDetails bool,
 ) ([]entities.ProcurementReadProcedure, error) {
 
 	source, externalID := "", ""
@@ -333,11 +348,17 @@ func (s *Storage) readTenderProcedures(
 		if current {
 			procedure.InputVersion = procedureMeta.row.InputVersion
 		}
+		if !includeDetails {
+			continue
+		}
 		for _, admission := range admissionUnits(procedure.Admissions) {
 			facts := procedure.Facts[admission.LotID]
 			facts.HasTechSpec = qualification.HasTechSpec(procedure.Card, procedureMeta.documents, admission.LotID)
 			procedure.Facts[admission.LotID] = facts
 		}
+	}
+	if !includeDetails {
+		return procedures, nil
 	}
 	generation := ""
 	if settings.Index != "" && settings.MatchingPipeline != "" {
@@ -1041,16 +1062,12 @@ func (s *Storage) ReadTenderSourceStates(ctx context.Context) ([]entities.Procur
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
 		WITH freshness AS (
 			SELECT source, max(last_seen) AS updated_at FROM procurement GROUP BY source
-		), failures AS (
-			SELECT source, max(last_error) AS error
-			FROM procurement_work WHERE last_error IS NOT NULL GROUP BY source
 		)
 		SELECT s.source,
 			coalesce(s.completed_through, f.updated_at, '1970-01-01T00:00:00Z'::TIMESTAMPTZ) AS updated_at,
-			coalesce(e.error, '') AS error
+			s.last_poll_error AS error
 		FROM procurement_source_state s
 		LEFT JOIN freshness f ON f.source = s.source
-		LEFT JOIN failures e ON e.source = s.source
 		ORDER BY s.source
 	`)
 	if err != nil {

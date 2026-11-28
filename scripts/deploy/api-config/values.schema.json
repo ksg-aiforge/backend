@@ -10,6 +10,16 @@
         "commitSHA": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
       }
     },
+    "s3": {
+      "type": "object",
+      "required": ["endpoint", "bucket", "readinessProbeKey"],
+      "properties": {
+        "endpoint": {"type": "string", "minLength": 1},
+        "bucket": {"type": "string", "minLength": 1},
+        "useSsl": {"type": "boolean"},
+        "readinessProbeKey": {"type": "string", "pattern": "^sha256/[0-9a-f]{64}$"}
+      }
+    },
     "cockroach": {
       "type": "object",
       "required": ["host", "database", "sslMode", "caCert", "userFile", "passwordFile"],

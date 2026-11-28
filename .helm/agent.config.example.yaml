@@ -11,6 +11,7 @@ s3:
   endpoint: s3.example.invalid
   bucket: ai-forge
   useSsl: true
+  readinessProbeKey: sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   accessKeyId: ""
   secretAccessKey: ""
 
@@ -60,6 +61,7 @@ llmStages:
     keyFile: /var/run/ai-forge/matching/llm-key
 
 procurement:
+  attachmentPDFWorkers: 0
   matchingWorkers: 0
   qualificationWorkers: 0
   qualification:

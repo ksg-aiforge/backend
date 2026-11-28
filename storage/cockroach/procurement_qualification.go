@@ -562,12 +562,12 @@ func stableQualificationInput(input entities.QualificationInput) entities.Qualif
 	stable := input
 	stable.Card.Files = append([]entities.ProcurementFile(nil), input.Card.Files...)
 	for i := range stable.Card.Files {
-		stable.Card.Files[i].URL = unsignedURL(stable.Card.Files[i].URL)
+		stable.Card.Files[i].URL = entities.UnsignedProcurementURL(stable.Card.Files[i].URL)
 	}
 	stable.Documents = append([]entities.QualificationDocument(nil), input.Documents...)
 	for i := range stable.Documents {
 		document := &stable.Documents[i]
-		document.File.URL = unsignedURL(document.File.URL)
+		document.File.URL = entities.UnsignedProcurementURL(document.File.URL)
 		if document.Object != nil && document.Object.DownloadName != "" {
 			object := *document.Object
 			object.DownloadName = ""
@@ -646,8 +646,5 @@ func (s *Storage) qualificationDocuments(
 }
 
 func procurementFileID(file entities.ProcurementFile) string {
-	if file.ID != "" {
-		return file.LotID + "\x00" + file.ID
-	}
-	return file.LotID + "\x00" + unsignedURL(file.URL)
+	return entities.ProcurementFileIdentity(file)
 }

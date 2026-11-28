@@ -92,7 +92,7 @@ func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testi
 	require.Equal(t, qualificationVersion, selected["saved"].QualificationVersion)
 	require.Len(t, selected["saved"].Admissions, 1)
 	require.False(t, selected["saved"].QualificationPending)
-	require.Equal(t, []string{"kaspersky"}, selected["saved"].Vendors[""])
+	require.Equal(t, []string{tenderListVendorKaspersky}, selected["saved"].Vendors[""])
 	require.True(t, selected["pending"].QualificationPending)
 	require.Empty(t, selected["pending"].Admissions)
 	require.True(t, selected["pending"].CardUnavailable)
@@ -165,7 +165,7 @@ func TestReadTenderProceduresProjectsCurrentCardQualificationAndPending(t *testi
 		}
 	}
 	require.WithinDuration(t, now, state.UpdatedAt, time.Microsecond)
-	require.Equal(t, "http_503", state.Error)
+	require.Empty(t, state.Error, "card and attachment work must not set list health")
 
 	_, err = store.db.ExecContext(ctx, `
 		UPDATE procurement_qualification SET input_version = 'stale-version'
@@ -240,6 +240,13 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	require.NoError(t, err)
 	require.True(t, found)
 	require.False(t, current.QualificationPending)
+	access, found, err := store.ReadTenderFileAccess(ctx, key, settings)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.False(t, access.QualificationPending)
+	require.Equal(t, current.Admissions, access.Admissions)
+	require.Equal(t, current.InputVersion, access.InputVersion)
+	require.Empty(t, access.Facts)
 	_, err = store.db.ExecContext(ctx, `
 		UPDATE procurement SET qualification_summary = qualification_summary #- ARRAY['read','techSpecLots']
 		WHERE (source,external_id)=($1,$2)
