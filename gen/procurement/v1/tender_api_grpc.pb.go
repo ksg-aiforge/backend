@@ -19,16 +19,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	TenderAPI_Ping_FullMethodName        = "/procurement.v1.TenderAPI/Ping"
-	TenderAPI_ListTenders_FullMethodName = "/procurement.v1.TenderAPI/ListTenders"
-	TenderAPI_GetTender_FullMethodName   = "/procurement.v1.TenderAPI/GetTender"
+	TenderAPI_Ping_FullMethodName         = "/procurement.v1.TenderAPI/Ping"
+	TenderAPI_ListTenders_FullMethodName  = "/procurement.v1.TenderAPI/ListTenders"
+	TenderAPI_GetTender_FullMethodName    = "/procurement.v1.TenderAPI/GetTender"
+	TenderAPI_CountTenders_FullMethodName = "/procurement.v1.TenderAPI/CountTenders"
+	TenderAPI_ListComments_FullMethodName = "/procurement.v1.TenderAPI/ListComments"
+	TenderAPI_AddComment_FullMethodName   = "/procurement.v1.TenderAPI/AddComment"
 )
 
 // TenderAPIClient is the client API for TenderAPI service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// TenderAPI exposes the read-only tender API.
+// TenderAPI serves tender reads and manager comments.
 type TenderAPIClient interface {
 	// Ping reports that the API process is ready to serve requests.
 	Ping(ctx context.Context, in *PingRequest, opts ...grpc.CallOption) (*PingResponse, error)
@@ -36,6 +39,12 @@ type TenderAPIClient interface {
 	ListTenders(ctx context.Context, in *ListTendersRequest, opts ...grpc.CallOption) (*ListTendersResponse, error)
 	// GetTender returns the complete card for a public tender identifier.
 	GetTender(ctx context.Context, in *GetTenderRequest, opts ...grpc.CallOption) (*TenderDetail, error)
+	// CountTenders returns the exact number of admission units matching the filters.
+	CountTenders(ctx context.Context, in *CountTendersRequest, opts ...grpc.CallOption) (*CountTendersResponse, error)
+	// ListComments returns the tender's comments in chronological order.
+	ListComments(ctx context.Context, in *ListCommentsRequest, opts ...grpc.CallOption) (*ListCommentsResponse, error)
+	// AddComment saves a manager comment and returns the updated tender card.
+	AddComment(ctx context.Context, in *AddCommentRequest, opts ...grpc.CallOption) (*TenderDetail, error)
 }
 
 type tenderAPIClient struct {
@@ -76,11 +85,41 @@ func (c *tenderAPIClient) GetTender(ctx context.Context, in *GetTenderRequest, o
 	return out, nil
 }
 
+func (c *tenderAPIClient) CountTenders(ctx context.Context, in *CountTendersRequest, opts ...grpc.CallOption) (*CountTendersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CountTendersResponse)
+	err := c.cc.Invoke(ctx, TenderAPI_CountTenders_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *tenderAPIClient) ListComments(ctx context.Context, in *ListCommentsRequest, opts ...grpc.CallOption) (*ListCommentsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListCommentsResponse)
+	err := c.cc.Invoke(ctx, TenderAPI_ListComments_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *tenderAPIClient) AddComment(ctx context.Context, in *AddCommentRequest, opts ...grpc.CallOption) (*TenderDetail, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TenderDetail)
+	err := c.cc.Invoke(ctx, TenderAPI_AddComment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TenderAPIServer is the server API for TenderAPI service.
 // All implementations must embed UnimplementedTenderAPIServer
 // for forward compatibility.
 //
-// TenderAPI exposes the read-only tender API.
+// TenderAPI serves tender reads and manager comments.
 type TenderAPIServer interface {
 	// Ping reports that the API process is ready to serve requests.
 	Ping(context.Context, *PingRequest) (*PingResponse, error)
@@ -88,6 +127,12 @@ type TenderAPIServer interface {
 	ListTenders(context.Context, *ListTendersRequest) (*ListTendersResponse, error)
 	// GetTender returns the complete card for a public tender identifier.
 	GetTender(context.Context, *GetTenderRequest) (*TenderDetail, error)
+	// CountTenders returns the exact number of admission units matching the filters.
+	CountTenders(context.Context, *CountTendersRequest) (*CountTendersResponse, error)
+	// ListComments returns the tender's comments in chronological order.
+	ListComments(context.Context, *ListCommentsRequest) (*ListCommentsResponse, error)
+	// AddComment saves a manager comment and returns the updated tender card.
+	AddComment(context.Context, *AddCommentRequest) (*TenderDetail, error)
 	mustEmbedUnimplementedTenderAPIServer()
 }
 
@@ -106,6 +151,15 @@ func (UnimplementedTenderAPIServer) ListTenders(context.Context, *ListTendersReq
 }
 func (UnimplementedTenderAPIServer) GetTender(context.Context, *GetTenderRequest) (*TenderDetail, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetTender not implemented")
+}
+func (UnimplementedTenderAPIServer) CountTenders(context.Context, *CountTendersRequest) (*CountTendersResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CountTenders not implemented")
+}
+func (UnimplementedTenderAPIServer) ListComments(context.Context, *ListCommentsRequest) (*ListCommentsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListComments not implemented")
+}
+func (UnimplementedTenderAPIServer) AddComment(context.Context, *AddCommentRequest) (*TenderDetail, error) {
+	return nil, status.Error(codes.Unimplemented, "method AddComment not implemented")
 }
 func (UnimplementedTenderAPIServer) mustEmbedUnimplementedTenderAPIServer() {}
 func (UnimplementedTenderAPIServer) testEmbeddedByValue()                   {}
@@ -182,6 +236,60 @@ func _TenderAPI_GetTender_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TenderAPI_CountTenders_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CountTendersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TenderAPIServer).CountTenders(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TenderAPI_CountTenders_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TenderAPIServer).CountTenders(ctx, req.(*CountTendersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TenderAPI_ListComments_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListCommentsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TenderAPIServer).ListComments(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TenderAPI_ListComments_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TenderAPIServer).ListComments(ctx, req.(*ListCommentsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TenderAPI_AddComment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AddCommentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TenderAPIServer).AddComment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TenderAPI_AddComment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TenderAPIServer).AddComment(ctx, req.(*AddCommentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TenderAPI_ServiceDesc is the grpc.ServiceDesc for TenderAPI service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -200,6 +308,18 @@ var TenderAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetTender",
 			Handler:    _TenderAPI_GetTender_Handler,
+		},
+		{
+			MethodName: "CountTenders",
+			Handler:    _TenderAPI_CountTenders_Handler,
+		},
+		{
+			MethodName: "ListComments",
+			Handler:    _TenderAPI_ListComments_Handler,
+		},
+		{
+			MethodName: "AddComment",
+			Handler:    _TenderAPI_AddComment_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

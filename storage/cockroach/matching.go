@@ -80,7 +80,10 @@ func (s *Storage) ScheduleMatch(ctx context.Context, k entities.MatchKey) error 
 			k.ExternalID,
 			k.Lot,
 		)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.refreshTenderListProjection(ctx, k.ProcurementKey)
 	})
 }
 func (s *Storage) PruneMatches(ctx context.Context, k entities.ProcurementKey, keep []string) error {
@@ -105,7 +108,10 @@ func (s *Storage) PruneMatches(ctx context.Context, k entities.ProcurementKey, k
 			  AND NOT EXISTS (SELECT 1 FROM procurement
 				WHERE (source,external_id)=($1,$2) AND status='awaiting_open')
 		`, k.Source, k.ExternalID, keep, tenderListUnknownPayment)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.refreshTenderListProjection(ctx, k)
 	})
 }
 
@@ -124,14 +130,14 @@ func (s *Storage) rebuildTenderListMatchingState(
 		return fmt.Errorf("resetting tender list matching state: %w", err)
 	}
 	if settings.Index == "" || settings.MatchingPipeline == "" || settings.QualificationVersion == "" {
-		return nil
+		return s.refreshTenderListProjection(ctx, key)
 	}
 	generation, err := s.IndexGeneration(ctx, settings.Index)
 	if err != nil {
 		return fmt.Errorf("reading rebuilt matching generation: %w", err)
 	}
 	if generation == "" {
-		return nil
+		return s.refreshTenderListProjection(ctx, key)
 	}
 	wantScope := procurementmatching.Digest(
 		settings.MatchingPipeline, settings.QualificationVersion, generation,
@@ -183,7 +189,7 @@ func (s *Storage) rebuildTenderListMatchingState(
 			return vendorErr
 		}
 	}
-	return nil
+	return s.refreshTenderListProjection(ctx, key)
 }
 
 func (s *Storage) refreshTenderListVendors(
@@ -271,6 +277,7 @@ func (s *Storage) checkMatch(ctx context.Context, c entities.MatchClaim) error {
 	return err
 }
 
+//nolint:gocognit // Fenced completion persists the work tree and every list projection fact atomically.
 func (s *Storage) CompleteMatch(
 	ctx context.Context,
 	c entities.MatchClaim,
@@ -315,7 +322,10 @@ func (s *Storage) CompleteMatch(
 				return err
 			}
 		}
-		return s.refreshTenderListVendors(ctx, c.ProcurementKey, c.Lot)
+		if err = s.refreshTenderListVendors(ctx, c.ProcurementKey, c.Lot); err != nil {
+			return err
+		}
+		return s.refreshTenderListProjection(ctx, c.ProcurementKey)
 	})
 }
 
@@ -336,7 +346,10 @@ func (s *Storage) FailMatch(
 		if err != nil {
 			return err
 		}
-		return s.refreshTenderListVendors(ctx, c.ProcurementKey, c.Lot)
+		if err = s.refreshTenderListVendors(ctx, c.ProcurementKey, c.Lot); err != nil {
+			return err
+		}
+		return s.refreshTenderListProjection(ctx, c.ProcurementKey)
 	})
 }
 

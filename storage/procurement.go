@@ -11,8 +11,10 @@ import (
 var (
 	ErrPollActive                          = errors.New("procurement source already has an active poll")
 	ErrStaleLease                          = errors.New("procurement lease expired or changed owner")
+	ErrProcurementObjectNotFound           = errors.New("procurement object not found")
 	ErrAttachmentNotModifiedWithoutVersion = errors.New("attachment returned 304 without a current version")
 	ErrInvalidPageToken                    = errors.New("invalid page token")
+	ErrTenderListNotPrepared               = errors.New("tender list projection is not prepared")
 )
 
 type Procurement interface {
@@ -33,5 +35,7 @@ type Procurement interface {
 	) ([]entities.ProcurementClaim, error)
 	SaveProcurementCard(context.Context, entities.ProcurementClaim, entities.ProcurementCard) error
 	SaveProcurementAttachment(context.Context, entities.ProcurementClaim, entities.ProcurementAttachment) error
+	SaveProcurementAttachmentPDF(context.Context, entities.ProcurementClaim, entities.ProcurementObject) error
+	EnqueueMissingProcurementAttachmentPDFs(context.Context, int) (int, error)
 	FailProcurementWork(context.Context, entities.ProcurementClaim, entities.ProcurementWorkFailure) error
 }

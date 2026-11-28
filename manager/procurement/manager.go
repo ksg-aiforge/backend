@@ -26,10 +26,11 @@ type ObjectStorage interface {
 }
 
 type Manager struct {
-	store   storage.Procurement
-	objects ObjectStorage
-	sources map[string]Settings
-	metrics *Metrics
+	store       storage.Procurement
+	objects     ObjectStorage
+	sources     map[string]Settings
+	metrics     *Metrics
+	pdfRenderer AttachmentPDFRenderer
 
 	sourceIDs      []string
 	cardSlot       atomic.Uint64
@@ -54,6 +55,8 @@ func (m *Manager) ProcessNext(ctx context.Context, stage entities.ProcurementSta
 	case entities.ProcurementStageCard:
 	case entities.ProcurementStageAttachment:
 		slot = &m.attachmentSlot
+	case entities.ProcurementStageAttachmentPDF:
+		return m.processNextAttachmentPDF(ctx)
 	case entities.ProcurementStageQualification:
 		return false, errors.New("qualification work has a separate manager")
 	default:
@@ -79,7 +82,7 @@ func (m *Manager) ProcessNext(ctx context.Context, stage entities.ProcurementSta
 		err = m.processCard(ctx, claim, settings)
 	case entities.ProcurementStageAttachment:
 		err = m.processAttachment(ctx, claim, settings.Connector)
-	case entities.ProcurementStageQualification:
+	case entities.ProcurementStageQualification, entities.ProcurementStageAttachmentPDF:
 		err = errors.New("qualification work has a separate manager")
 	}
 	if errors.Is(err, storage.ErrStaleLease) {

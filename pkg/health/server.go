@@ -23,19 +23,39 @@ type Server struct {
 	log    *slog.Logger
 }
 
-func NewServer(config *HTTPConfig, log *slog.Logger, db *sql.DB) *Server {
+func NewServer(
+	config *HTTPConfig, log *slog.Logger, db *sql.DB, readinessChecks ...func(context.Context) error,
+) *Server {
+
 	mux := http.NewServeMux()
-	handler := func(w http.ResponseWriter, r *http.Request) {
+	ping := func(w http.ResponseWriter, r *http.Request) bool {
 		if err := db.PingContext(r.Context()); err != nil {
 			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
-			return
+			return false
 		}
-
+		return true
+	}
+	writeOK := func(w http.ResponseWriter) {
 		_, _ = w.Write([]byte("ok\n"))
 	}
 
-	mux.HandleFunc("GET /health", handler)
-	mux.HandleFunc("GET /health/ready", handler)
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if ping(w, r) {
+			writeOK(w)
+		}
+	})
+	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, r *http.Request) {
+		if !ping(w, r) {
+			return
+		}
+		for _, check := range readinessChecks {
+			if err := check(r.Context()); err != nil {
+				http.Error(w, "readiness check failed", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		writeOK(w)
+	})
 
 	return &Server{
 		server: &http.Server{

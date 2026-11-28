@@ -158,6 +158,8 @@ deploy_api:
       artifacts: true
     - job: config_api
       artifacts: true
+    - job: config_selectel
+      artifacts: true
     - job: deploy_selectel
       artifacts: false
   resource_group: ai-forge-api
