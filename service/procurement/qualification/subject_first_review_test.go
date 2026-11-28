@@ -2,8 +2,10 @@ package qualification
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -135,7 +137,12 @@ func TestSubjectClassifierEstimatesCostFromTokens(t *testing.T) {
 	}
 	request := ModelRequest{Evidence: subjectEvidence(), Criteria: []string{entities.QualificationSoftware}, LotID: "1"}
 	priced, err := NewSubjectClassifier(testChatClient(t, reply), testKey, SubjectSettings{
-		Model: testModel, Reasoning: "low", MaxTokens: 2800, PriceInputPer1M: 0.1, PriceOutputPer1M: 0.5,
+		Provider:         ProviderOpenRouter,
+		Model:            testModel,
+		Reasoning:        "low",
+		MaxTokens:        2800,
+		PriceInputPer1M:  0.1,
+		PriceOutputPer1M: 0.5,
 	})
 	require.NoError(t, err)
 	_, usage, err := priced.Classify(t.Context(), request)
@@ -144,17 +151,36 @@ func TestSubjectClassifierEstimatesCostFromTokens(t *testing.T) {
 	require.InDelta(t, 0.0007, *usage.CostEstimate, 1e-12)
 	require.Nil(t, usage.Cost, "the provider cost stays unknown")
 	info := priced.Info()
-	require.Equal(t, SubjectInfo{Model: testModel, Reasoning: "low", MaxTokens: 2800, Version: info.Version}, info)
+	require.Equal(
+		t,
+		SubjectInfo{
+			Model:       testModel,
+			Reasoning:   "low",
+			MaxTokens:   2800,
+			Version:     info.Version,
+			CallTimeout: neuralCallTimeout,
+		},
+		info,
+	)
 	require.Len(t, info.Version, 64)
 
 	plain, err := NewSubjectClassifier(testChatClient(t, reply), testKey,
-		SubjectSettings{Model: testModel, Reasoning: "low", MaxTokens: 2800})
+		SubjectSettings{Provider: ProviderOpenRouter, Model: testModel, Reasoning: "low", MaxTokens: 2800})
 	require.NoError(t, err)
 	_, usage, err = plain.Classify(t.Context(), request)
 	require.NoError(t, err)
 	require.Nil(t, usage.CostEstimate)
-	_, err = NewSubjectClassifier(testChatClient(t, reply), testKey,
-		SubjectSettings{Model: testModel, Reasoning: "low", MaxTokens: 1, PriceInputPer1M: -1})
+	_, err = NewSubjectClassifier(
+		testChatClient(t, reply),
+		testKey,
+		SubjectSettings{
+			Provider:        ProviderOpenRouter,
+			Model:           testModel,
+			Reasoning:       "low",
+			MaxTokens:       1,
+			PriceInputPer1M: -1,
+		},
+	)
 	require.Error(t, err)
 }
 
@@ -240,4 +266,88 @@ func TestSubjectEvidenceSplitsALongLotName(t *testing.T) {
 		require.Equal(t, "1", fragment.LotID)
 		require.Equal(t, lotSubjectSource, fragment.Source)
 	}
+}
+
+func TestSubjectFirstNoNeedsASubjectWordThatIsNotSoftwareLike(t *testing.T) {
+	for _, title := range []string{
+		"Оказание услуг по сопровождению", "Оказание информационных услуг", "Услуги по технической поддержке",
+		"Предоставление доступа", "Подписка", "Продление", "Сертификат", "Сервис", "Услуги по обновлению",
+		"Лицензии и сопровождение", "Консультационные услуги по настройке",
+	} {
+		check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: title}}, title)
+		require.Equal(t, entities.QualificationUnknown, check.Verdict, title)
+		require.Contains(t, check.Note, subjectFirstCohortNote, title)
+	}
+	for _, title := range []string{
+		"Поставка бумаги офисной", "Услуги по уборке помещений", "Ремонт кровли здания", "Поставка продуктов питания",
+		"Техническая поддержка автомобилей", "Сопровождение грузов",
+	} {
+		check := noVerdictFor([]EvidenceFragment{{ID: "e1", Source: cardTitleSource, Text: title}}, title)
+		require.Equal(t, entities.QualificationNo, check.Verdict, title)
+	}
+}
+
+func TestSubjectFirstItemWithoutNameOrContinuationIsNotAPositionName(t *testing.T) {
+	card := entities.QualificationInput{CardVersion: "v", Card: entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{Title: "Оказание услуг"},
+		Lots: []entities.ProcurementLot{{ID: "1", Items: []entities.ProcurementItem{
+			{Name: "", Description: "Кровельные работы на здании администрации"},
+			{Name: "Бумага офисная", Description: strings.Repeat("плотная белая бумага для печати ", 120)},
+		}}},
+	}}
+	set := BuildEvidence(card, nil)
+	text, _ := subjectText(set, "1")
+	require.NotContains(t, text, "позиция: Кровельные")
+	require.Contains(t, text, "описание: Кровельные работы на здании администрации")
+	for _, fragment := range set.Fragments {
+		check := ApplyFindings(
+			unknownSoftware("1"),
+			set,
+			noFinding(fragment.ID, "Кровельные работы на здании администрации", "1"),
+		)
+		require.Equal(t, entities.QualificationUnknown, check.Conditions[softwareIndex].Verdict)
+		check = ApplyFindings(unknownSoftware("1"), set, noFinding(fragment.ID, "плотная белая бумага для печати", "1"))
+		require.Equal(t, entities.QualificationUnknown, check.Conditions[softwareIndex].Verdict)
+	}
+	require.Equal(t, entities.QualificationNo, ApplyFindings(unknownSoftware("1"), set,
+		noFinding("e2", "Бумага офисная", "1")).Conditions[softwareIndex].Verdict)
+	// The old path sees the same JSON as before: the marker is not serialised.
+	for _, fragment := range set.Fragments {
+		require.NotContains(t, strings.ToLower(mustJSON(t, fragment)), "descriptiononly")
+	}
+}
+
+func mustJSON(t *testing.T, value any) string {
+	t.Helper()
+	data, err := json.Marshal(value)
+	require.NoError(t, err)
+	return string(data)
+}
+
+func TestNewSubjectClassifierAllowsOnlyOpenSourceModelsThroughOpenRouter(t *testing.T) {
+	client := testChatClient(t, subjectReply("{}"))
+	for name, settings := range map[string]SubjectSettings{
+		"other provider": {Provider: "anthropic", Model: testModel},
+		"closed model":   {Provider: ProviderOpenRouter, Model: "anthropic/claude-opus"},
+		"empty provider": {Model: testModel},
+	} {
+		settings.Reasoning, settings.MaxTokens = "low", 2800
+		_, err := NewSubjectClassifier(client, testKey, settings)
+		require.Error(t, err, name)
+	}
+	classifier, err := NewSubjectClassifier(client, testKey, SubjectSettings{
+		Provider:    ProviderOpenRouter,
+		Model:       "openai/gpt-oss-120b",
+		Reasoning:   "low",
+		MaxTokens:   2800,
+		CallTimeout: 120 * time.Second,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 120*time.Second, classifier.Info().CallTimeout)
+	plain, err := NewSubjectClassifier(client, testKey, SubjectSettings{
+
+		Provider: ProviderOpenRouter, Model: testModel, Reasoning: "low", MaxTokens: 2800,
+	})
+	require.NoError(t, err)
+	require.Equal(t, neuralCallTimeout, plain.Info().CallTimeout)
 }

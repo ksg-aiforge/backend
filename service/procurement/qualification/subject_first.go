@@ -34,6 +34,7 @@ const (
 	subjectYesMinRunes      = 4
 	lotItemsSource          = "card.lots.items"
 	lotSubjectSource        = "card.lot.subject"
+	subjectModelPrefix      = "openai/gpt-oss-"
 	subjectLabelDescription = "описание"
 	subjectLabelSubject     = "предмет закупки"
 	subjectStageUnknown     = "unknown"
@@ -52,6 +53,7 @@ const subjectSchema = `{"type":"object","additionalProperties":false,` +
 // SubjectSettings configures the subject-first classifier. The model must be the one
 // configured for the qualification stage: NeuralProxy echoes it back and it is checked.
 type SubjectSettings struct {
+	Provider    string
 	Model       string
 	Reasoning   string
 	MaxTokens   int32
@@ -67,6 +69,8 @@ type SubjectInfo struct {
 	Reasoning string
 	MaxTokens int32
 	Version   string
+	// CallTimeout is the longest the short call may take; the manager sizes the lease budget with it.
+	CallTimeout time.Duration
 }
 
 // SubjectClassifier decides the software_subject criterion from the short text of a lot
@@ -94,6 +98,10 @@ func NewSubjectClassifier(
 	model := strings.TrimSpace(settings.Model)
 	if model == "" || settings.MaxTokens <= 0 {
 		return nil, errors.New("subject classifier requires a model and a positive maxTokens")
+	}
+	// The short call is built and measured for open-source gpt-oss models through OpenRouter only.
+	if settings.Provider != ProviderOpenRouter || !strings.HasPrefix(model, subjectModelPrefix) {
+		return nil, errors.New("subject classifier needs an openai/gpt-oss-* model through openrouter")
 	}
 	if strings.TrimSpace(key) == "" {
 		return nil, errors.New("subject classifier provider key is empty")
@@ -129,7 +137,9 @@ func NewSubjectClassifier(
 
 // Info returns the settings and the version of the subject path.
 func (c *SubjectClassifier) Info() SubjectInfo {
-	return SubjectInfo{Model: c.model, Reasoning: c.effortName, MaxTokens: c.maxTokens, Version: c.version}
+	return SubjectInfo{
+		Model: c.model, Reasoning: c.effortName, MaxTokens: c.maxTokens, Version: c.version, CallTimeout: c.callTimeout,
+	}
 }
 
 // CanaryGroup is the 0..99 group of a procurement; it is in the canary when group < percent.
@@ -470,9 +480,24 @@ func genericSubjectWord(word string) bool {
 	}
 }
 
+// softwareLikeWord reports words that start a service, support or access phrase and may hide
+// software ("сопровождению", "подписка", "информационных", "сертификат"): by the prompt they are
+// not evidence of a non-software subject on their own.
+func softwareLikeWord(word string) bool {
+	for _, stem := range [...]string{
+		"сопровожд", "поддерж", "информацион", "доступ", "подписк", "продлен", "сертификат", "сервис", "лиценз",
+		"обновлен", "консультац", "настройк", "администрир", "облачн", "платформ", "техническ", "предоставлен",
+	} {
+		if strings.HasPrefix(word, stem) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasSubjectWord(loose string) bool {
 	for _, word := range strings.Fields(loose) {
-		if genericSubjectWord(word) || strings.Trim(word, "0123456789") == "" {
+		if genericSubjectWord(word) || softwareLikeWord(word) || strings.Trim(word, "0123456789") == "" {
 			continue
 		}
 		return true
@@ -528,7 +553,7 @@ func isSubjectNameLine(lotID string, fragment EvidenceFragment, line string) boo
 		return fragment.LotID != "" && fragment.LotID == lotID
 	case fragment.Source == lotItemsSource:
 		head, _, _ := strings.Cut(fragment.Text, "\n")
-		return !fragment.startsMidLine && fragment.LotID == lotID && line == head
+		return !fragment.startsMidLine && !fragment.descriptionOnly && fragment.LotID == lotID && line == head
 	default:
 		return false
 	}
@@ -616,7 +641,7 @@ func writeSubjectFragment(out *strings.Builder, fragment EvidenceFragment) {
 	label := subjectSourceLabel(fragment.Source)
 	if fragment.Source == lotItemsSource {
 		head, rest, _ := strings.Cut(fragment.Text, "\n")
-		if fragment.startsMidLine {
+		if fragment.startsMidLine || fragment.descriptionOnly {
 			head, rest = "", fragment.Text
 		}
 		writeSubjectLine(out, label, head)

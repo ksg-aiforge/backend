@@ -31,10 +31,13 @@ type EvidenceFragment struct {
 	FileID  string `json:"-"`
 
 	procedureSubject bool
-	document         bool
-	ambiguousLot     bool
-	startsMidLine    bool
-	endsMidLine      bool
+	// descriptionOnly marks lot item fragments that carry no position name: a nameless item or the
+	// continuation of a long one. Not serialised, so the common model sees the same JSON as before.
+	descriptionOnly bool
+	document        bool
+	ambiguousLot    bool
+	startsMidLine   bool
+	endsMidLine     bool
 }
 
 type EvidenceSet struct {
@@ -63,7 +66,11 @@ func BuildEvidence(input entities.QualificationInput, texts []DocumentText) Evid
 	}
 	for _, lot := range input.Card.Lots {
 		for _, item := range lot.Items {
+			from := len(builder.result.Fragments)
 			builder.add("card.lots.items", input.CardVersion, lot.ID, item.Name+"\n"+item.Description)
+			for k := from; k < len(builder.result.Fragments); k++ {
+				builder.result.Fragments[k].descriptionOnly = k > from || strings.TrimSpace(item.Name) == ""
+			}
 		}
 	}
 	builder.addDocuments(input.Documents, texts)

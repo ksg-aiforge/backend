@@ -47,7 +47,8 @@ func newTestSubjectClassifier(
 
 	t.Helper()
 	classifier, err := NewSubjectClassifier(testChatClient(t, handler), testKey, SubjectSettings{
-		Model: testModel, Reasoning: "high", MaxTokens: 8192,
+
+		Provider: ProviderOpenRouter, Model: testModel, Reasoning: "high", MaxTokens: 8192,
 	})
 	require.NoError(t, err)
 	return classifier
@@ -158,12 +159,14 @@ func TestSubjectClassifierRequest(t *testing.T) {
 
 	// Another configuration yields another session; the same one the same session.
 	other, err := NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey, SubjectSettings{
-		Model: testModel, Reasoning: "low", MaxTokens: 2800,
+
+		Provider: ProviderOpenRouter, Model: testModel, Reasoning: "low", MaxTokens: 2800,
 	})
 	require.NoError(t, err)
 	require.NotEqual(t, classifier.session, other.session)
 	same, err := NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey, SubjectSettings{
-		Model: testModel, Reasoning: "high", MaxTokens: 8192,
+
+		Provider: ProviderOpenRouter, Model: testModel, Reasoning: "high", MaxTokens: 8192,
 	})
 	require.NoError(t, err)
 	require.Equal(t, classifier.session, same.session)
@@ -315,14 +318,18 @@ func TestNewSubjectClassifierValidates(t *testing.T) {
 	client := testChatClient(t, subjectReply(""))
 	for _, settings := range []SubjectSettings{
 		{Reasoning: "low", MaxTokens: 1},
-		{Model: testModel, Reasoning: "low"},
-		{Model: testModel, Reasoning: "extreme", MaxTokens: 1},
-		{Model: testModel, Reasoning: "low", MaxTokens: 1, CallTimeout: -1},
+		{Provider: ProviderOpenRouter, Model: testModel, Reasoning: "low"},
+		{Provider: ProviderOpenRouter, Model: testModel, Reasoning: "extreme", MaxTokens: 1},
+		{Provider: ProviderOpenRouter, Model: testModel, Reasoning: "low", MaxTokens: 1, CallTimeout: -1},
 	} {
 		_, err := NewSubjectClassifier(client, testKey, settings)
 		require.Error(t, err)
 	}
-	_, err := NewSubjectClassifier(client, " ", SubjectSettings{Model: testModel, Reasoning: "low", MaxTokens: 1})
+	_, err := NewSubjectClassifier(
+		client,
+		" ",
+		SubjectSettings{Provider: ProviderOpenRouter, Model: testModel, Reasoning: "low", MaxTokens: 1},
+	)
 	require.Error(t, err)
 }
 
@@ -333,7 +340,7 @@ func TestSubjectFirstDoesNotChangePipelineVersion(t *testing.T) {
 	proxy, err := NewNeuralProxy(testChatClient(t, subjectReply("")), testKey, settings)
 	require.NoError(t, err)
 	_, err = NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey,
-		SubjectSettings{Model: testModel, Reasoning: "high", MaxTokens: 8192})
+		SubjectSettings{Provider: ProviderOpenRouter, Model: testModel, Reasoning: "high", MaxTokens: 8192})
 	require.NoError(t, err)
 	require.Equal(t, before, proxy.Version())
 	require.NotContains(t, subjectPrompt, "rules-v8")
