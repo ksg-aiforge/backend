@@ -391,7 +391,7 @@ func subjectNameCitations(finding ModelFinding, set EvidenceSet) []entities.Qual
 
 func subjectNameCitationsReason(finding ModelFinding, set EvidenceSet) ([]entities.QualificationEvidence, string) {
 	if ambiguousLots(set, finding.LotID) {
-		return nil, QuoteRejectedNoMatch
+		return nil, quoteRejectedAmbiguous
 	}
 	return matchSubjectCitationsReason(finding, set, cleanSubjectQuote,
 		func(fragment EvidenceFragment, line string) (string, bool) {
@@ -402,23 +402,64 @@ func subjectNameCitationsReason(finding ModelFinding, set EvidenceSet) ([]entiti
 		})
 }
 
-// Reasons a "no" quote is not accepted (quote_rejected in the fallback log).
+// Reasons a "no" quote is not accepted (quote_rejected in the fallback log), most specific first:
+// marker > stoplist > ambiguous > negated > nomatch. "veto" and "unread_docs" explain a "no" whose
+// quotes were accepted but which still goes to the common path.
 const (
-	QuoteRejectedStoplist = "stoplist" // only service words and numbers: proves nothing
-	QuoteRejectedMarker   = "marker"   // an IT marker or an information system in the quote
-	QuoteRejectedNoMatch  = "nomatch"  // the quote fits no name line of the lot
-	QuoteRejectedNegated  = "negated"  // the quote is negated in the line
+	quoteRejectedMarker     = "marker"      // an IT marker in the quote or in the whole name line
+	quoteRejectedStoplist   = "stoplist"    // only service words and numbers: proves nothing
+	quoteRejectedAmbiguous  = "ambiguous"   // several lots and the finding is not tied to one
+	quoteRejectedNegated    = "negated"     // the quote is negated in the line
+	quoteRejectedNoMatch    = "nomatch"     // the quote fits no name line of the lot
+	quoteRejectedVeto       = "veto"        // signs of software in a source of the lot
+	quoteRejectedUnreadDocs = "unread_docs" // the lot documents are not read
 )
 
-// SubjectNoQuoteRejection explains why the quotes of a subject-first "no" were not accepted:
-// the reason of the first rejected quote (the most specific one wins over "nomatch"). It is
-// empty for another verdict, for an accepted "no" and for a "no" without quotes.
+// quoteRejectionRank orders the reasons: a bigger rank is the more specific one.
+func quoteRejectionRank(reason string) int {
+	switch reason {
+	case quoteRejectedMarker:
+		return 5
+	case quoteRejectedStoplist:
+		return 4
+	case quoteRejectedAmbiguous:
+		return 3
+	case quoteRejectedNegated:
+		return 2
+	case quoteRejectedNoMatch:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func moreSpecificRejection(current, candidate string) string {
+	if quoteRejectionRank(candidate) > quoteRejectionRank(current) {
+		return candidate
+	}
+	return current
+}
+
+// SubjectNoQuoteRejection explains why a subject-first "no" went to the common path: the most
+// specific reason over its quotes, or "veto" / "unread_docs" when the quotes were accepted. It is
+// empty for another verdict and for a "no" that was accepted whole.
 func SubjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
 	if finding.Verdict != entities.QualificationNo || !finding.subjectFirst() {
 		return ""
 	}
-	_, reason := subjectNameCitationsReason(finding, set)
-	return reason
+	proofs, reason := subjectNameCitationsReason(finding, set)
+	switch {
+	case len(proofs) == 0 && reason == "":
+		return quoteRejectedNoMatch // a "no" without quotes
+	case len(proofs) == 0:
+		return reason
+	case SubjectFirstVeto(finding, set):
+		return quoteRejectedVeto
+	case incompleteDocumentsFor(set, finding.LotID):
+		return quoteRejectedUnreadDocs
+	default:
+		return ""
+	}
 }
 
 // matchSubjectCitations resolves citations against intact lines. prepare turns the model quote
@@ -432,18 +473,18 @@ func matchSubjectCitations(
 	return result
 }
 
-// matchSubjectCitationsReason also returns, when no citation was accepted, the rejection reason
-// of the first citation (the most specific reason over all lines and fragments).
+// matchSubjectCitationsReason also returns, when no citation was accepted, the most specific
+// rejection reason over all citations, lines and fragments.
 func matchSubjectCitationsReason(
 	finding ModelFinding, set EvidenceSet, prepareQuote func(string) string,
 	prepareLine func(EvidenceFragment, string) (string, bool),
 ) ([]entities.QualificationEvidence, string) {
 
 	var result []entities.QualificationEvidence
-	firstReason := ""
+	bestReason := ""
 	for _, citation := range finding.Evidence {
 		quote := prepareQuote(citation.Quote)
-		reason := QuoteRejectedNoMatch
+		reason := quoteRejectedNoMatch
 		accepted := false
 		for _, fragment := range set.Fragments {
 			if !subjectFragmentEligible(finding, citation.ID, fragment) {
@@ -458,21 +499,19 @@ func matchSubjectCitationsReason(
 				accepted = true
 				break
 			}
-			if lineReason != QuoteRejectedNoMatch {
-				reason = lineReason
-			}
+			reason = moreSpecificRejection(reason, lineReason)
 			if finding.Verdict != entities.QualificationNo {
 				break // a yes quote is bound to the fragment the model named
 			}
 		}
-		if !accepted && firstReason == "" {
-			firstReason = reason
+		if !accepted {
+			bestReason = moreSpecificRejection(bestReason, reason)
 		}
 	}
 	if len(result) > 0 {
-		firstReason = ""
+		bestReason = ""
 	}
-	return result, firstReason
+	return result, bestReason
 }
 
 // subjectFragmentEligible: a yes is checked in the fragment the quote names; a no is checked
@@ -492,7 +531,7 @@ func matchSubjectLine(
 	prepareLine func(EvidenceFragment, string) (string, bool),
 ) (string, string) {
 
-	reason := QuoteRejectedNoMatch
+	reason := quoteRejectedNoMatch
 	for _, line := range fragment.intactLines() {
 		compact, usable := prepareLine(fragment, line)
 		if !usable || !subjectQuoteFits(finding.Verdict, quote, compact) {
@@ -502,9 +541,14 @@ func matchSubjectLine(
 			if rejected := nonSoftwareSubjectRejection(stripSubjectQuote(rawQuote)); rejected != "" {
 				return "", rejected
 			}
+			// The quote may be a harmless part of a line that names software ("Хостинг сайта: аренда
+			// мощностей"): the whole line is screened, not only the quote.
+			if subjectTextMarker(subjectQuoteTail.ReplaceAllString(line, "")) {
+				return "", quoteRejectedMarker
+			}
 		}
 		if subjectNegated(line, quoteText(finding.Verdict, rawQuote)) {
-			reason = QuoteRejectedNegated
+			reason = moreSpecificRejection(reason, quoteRejectedNegated)
 			continue
 		}
 		return line, ""
@@ -570,33 +614,90 @@ func hasSubjectWord(loose string) bool {
 	return false
 }
 
-var informationSystemWords = regexp.MustCompile(
-	`(?:^| )(?:информационн\S*(?: \S+){0,2} систем\S*|ис|еис|аис|гис)(?: |$)`,
-)
-
-// subjectSoftwareMarkers are explicit IT markers anywhere in a "no" quote (the loose form: lower
-// case, words separated by one space). One marker sends the lot to the general path: the quote
-// may name software, a licence, a server, a signature, a legal-reference system and the like.
-// Bare weak words ("подписка", "система", "ключ", "программа") are not markers.
+// subjectSoftwareMarkers are explicit IT markers in the loose form of a text (lower case, words
+// separated by one space). One marker sends the lot to the general path. Stems cover whole families
+// of names; products are listed only where no other sign (Latin letters, capital abbreviation)
+// catches them. Bare weak words ("подписка", "система", "ключ", "программа") are not markers.
 var subjectSoftwareMarkers = regexp.MustCompile(`(?:^| )(?:` + strings.Join([]string{
 	`программн\S*`, `программ\S* для (?:эвм|электронн\S*)`, `эвм`, `1[сc]`, `сервер\S*`, `баз\S* данн\S*`,
-	`антивирус\S*`, `антиспам\S*`, `касперск\S*`, `лиценз\S*`, `хостинг\S*`, `сайт\S*`, `эцп`, `эдо`, `сэд`,
-	`документооборот\S*`, `асу`, `облачн\S*`, `консультантплюс`, `консультант плюс`, `справочно правов\S*`,
-	`гарант(?: систем\S*)?`, `электронн\S* подпис\S*`, `подпис\S* электронн\S*`, `ключ\S* активаци\S*`,
-	`криптопро`, `доменн\S* им\S*`, `домен(?:а|ов|ы|у|ом)?`,
+	`антивирус\S*`, `антиспам\S*`, `касперск\S*`, `лиценз\S*`, `хостинг\S*`, `сайт\S*`,
+	`документооборот\S*`, `облачн\S*`, `консультантплюс`, `консультант плюс`, `консультант(?:а|у|ом)?`,
+	`гарант(?:а|у|ом|е)?`, `справочно правов\S*`, `электронн\S* подпис\S*`, `подпис\S* электронн\S*`,
+	`ключ\S* активаци\S*`, `криптопро`, `доменн\S* им\S*`, `домен(?:а|ов|ы|у|ом)?`,
+	`информационн\S*(?: \S+){0,2} систем\S*`, `информационн\S* ресурс\S*`, `автоматизированн\S*`,
+	`справочн\S*(?: \S+){0,2} систем\S*`, `электронн\S* журнал\S*`, `библиотечн\S*`, `торгов\S* площадк\S*`,
+	`доступ\S* к систем\S*`, `приложени\S*`, `портал\S*`, `веб\S*`, `виртуальн\S*`, `конфигурац\S*`,
+	`нейросет\S*`, `дата центр\S*`, `колокац\S*`, `телефони\S*`, `рутокен\S*`, `ред ос`, `мой ?офис\S*`,
+	`р7`, `битрикс\S*`, `сбис\S*`, `тензор\S*`, `яндекс\S*`, `гранд смет\S*`, `астрал\S*`, `контур\S*`,
+	`антиплагиат\S*`, `лань`,
+	`асу`, `эцп`, `эдо`, `сэд`, `ис`, `еис`, `аис`, `гис`, `фгис`, `мис`, `арм`, `атс`, `суфд`, `эбс`, `этп`,
+	`цод`, `кэп`, `укэп`, `скзи`, `егаис`,
 }, "|") + `)(?: |$)`)
 
+// safeLatinTokens are Latin words that are not signs of software (units of measure).
+var safeLatinTokens = map[string]bool{"kg": true, "mm": true, "cm": true, "ml": true, "pcs": true}
+
+// nonITAbbreviations are capital abbreviations that name no IT system.
+var nonITAbbreviations = map[string]bool{
+	"ООО": true, "ОАО": true, "ЗАО": true, "ПАО": true, "АО": true, "ИП": true, "МУП": true, "ГУП": true,
+	"ФГУП": true, "МБУ": true, "МАУ": true, "МКУ": true, "ГБУ": true, "ГКУ": true, "ФГБУ": true, "ГБОУ": true,
+	"МБОУ": true, "ДОУ": true, "СОШ": true, "ЦРБ": true, "ФАП": true, "ГОСТ": true, "НДС": true, "РФ": true,
+	"ТО": true, "ТР": true, "ТУ": true, "СП": true, "СНИП": true, "ОКПД": true, "ОКВЭД": true, "ИНН": true,
+	"КПП": true, "ОГРН": true, "ГСМ": true, "ЖКХ": true, "МКД": true, "ТКО": true, "ТСЖ": true, "УК": true,
+	"ПВХ": true, "ДСП": true, "МДФ": true, "ЛДСП": true, "ПНД": true, "ТЭЦ": true, "КТП": true, "ЛЭП": true,
+	"АЗС": true, "ТМЦ": true, "СМИ": true, "УЗИ": true, "ЭКГ": true, "МРТ": true, "ЭЭГ": true, "ДТП": true,
+	"НИР": true, "НИОКР": true, "ОКР": true, "ГО": true, "ЧС": true, "ТБ": true, "ПБ": true,
+	// function words of an all-capital title
+	"ДЛЯ": true, "НА": true, "ИЗ": true, "ОТ": true, "ПРИ": true, "БЕЗ": true, "ПОД": true, "НАД": true,
+	"ИЛИ": true, "ВСЕ": true, "ЧТО": true, "КАК": true, "ПРО": true, "ДО": true, "ВО": true,
+}
+
+// capitalITAbbreviations are read from an all-capital text.
+var capitalITAbbreviations = map[string]bool{"ПО": true, "ИТ": true, "ЭП": true}
+
+// subjectTokenMarker reports the signs read from the original case: a Latin word (two or more
+// Latin letters), or a capital abbreviation of 2-5 letters that is not a known non-IT one ("ПО",
+// "ИС", "ЕИС", "СУФД"; the lower-case preposition "по" is not a sign).
+//
+// In a text without any lower-case letter (an all-capital title) ordinary words look like
+// abbreviations, so only a few IT ones are read from it; the rest is caught by the stems.
+func subjectTokenMarker(text string) bool {
+	allCapital := !strings.ContainsFunc(text, unicode.IsLower)
+	for _, token := range strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) }) {
+		latin, upper, size := 0, true, 0
+		for _, r := range token {
+			size++
+			if r < unicode.MaxASCII && unicode.IsLetter(r) {
+				latin++
+			}
+			upper = upper && unicode.IsUpper(r)
+		}
+		if latin >= 2 && !safeLatinTokens[strings.ToLower(token)] {
+			return true
+		}
+		if upper && size >= 2 && size <= 5 && !nonITAbbreviations[token] &&
+			(!allCapital || capitalITAbbreviations[token]) {
+
+			return true
+		}
+	}
+	return false
+}
+
+// subjectTextMarker reports whether a quote or a whole name line carries any sign of software.
+func subjectTextMarker(text string) bool {
+	return subjectTokenMarker(text) || subjectSoftwareMarkers.MatchString(subjectLoose(text))
+}
+
 // nonSoftwareSubjectRejection screens the quote itself: it returns "" when the quote may prove a
-// non-software subject, "stoplist" when it holds only general and weak words, "marker" when it
-// holds an IT marker or an information system (the phrase "информационная система" or the words
-// ИС, ЕИС, АИС, ГИС; "информационный центр" is not a system).
+// non-software subject, "marker" when it holds any sign of software, "stoplist" when it holds only
+// general and weak words.
 func nonSoftwareSubjectRejection(quote string) string {
-	loose := subjectLoose(quote)
 	switch {
-	case !hasSubjectWord(loose):
-		return QuoteRejectedStoplist
-	case informationSystemWords.MatchString(loose) || subjectSoftwareMarkers.MatchString(loose):
-		return QuoteRejectedMarker
+	case subjectTextMarker(quote):
+		return quoteRejectedMarker
+	case !hasSubjectWord(subjectLoose(quote)):
+		return quoteRejectedStoplist
 	default:
 		return ""
 	}

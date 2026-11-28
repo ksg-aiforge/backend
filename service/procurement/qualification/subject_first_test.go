@@ -707,9 +707,115 @@ func TestSubjectNoQuoteRejectionReasons(t *testing.T) {
 	reason := func(quote string) string {
 		return SubjectNoQuoteRejection(noFinding("e1", quote, "1")[0], set)
 	}
-	require.Equal(t, QuoteRejectedMarker, reason("Сопровождение программного обеспечения"))
-	require.Equal(t, QuoteRejectedStoplist, reason("Оказание услуг"))
-	require.Equal(t, QuoteRejectedNoMatch, reason("Ремонт дорог общего пользования"))
-	require.Empty(t, reason("Ремонт кровли здания"))
+	require.Equal(t, quoteRejectedMarker, reason("Сопровождение программного обеспечения"))
+	require.Equal(t, quoteRejectedStoplist, reason("Оказание услуг"))
+	require.Equal(t, quoteRejectedNoMatch, reason("Ремонт дорог общего пользования"))
+	// The quote is accepted, but the software title of the first position vetoes the "no".
+	require.Equal(t, quoteRejectedVeto, reason("Ремонт кровли здания"))
 	require.Empty(t, SubjectNoQuoteRejection(ModelFinding{Verdict: entities.QualificationYes}, set))
+	clean := EvidenceSet{Complete: true, Fragments: set.Fragments[2:]}
+	require.Empty(t, SubjectNoQuoteRejection(noFinding("e3", "Ремонт кровли здания", "1")[0], clean))
+}
+
+var realSoftwareNames = []string{
+	"Подписка Microsoft 365", "Поставка Microsoft Office 2021", "Microsoft Windows 11 Pro",
+	"Продление подписки Adobe Creative Cloud", "Техническая поддержка Битрикс24", "Сопровождение СБИС",
+	"Сопровождение Тензор", "Продление Directum RX", "Поставка ESET NOD32", "Продление ViPNet",
+	"СКЗИ ViPNet Client", "Техническая поддержка SAP", "Postgres Pro Enterprise", "Поставка РЕД ОС",
+	"Подписка МойОфис", "Продление Р7-Офис", "Яндекс 360 для бизнеса", "Подписка на облако Яндекс",
+	"Гранд-Смета", "Сопровождение ПК Смета", "Астрал Отчет", "Подписка на сервис Контур.Фокус",
+	"Право использования ПО Контур", "Сопровождение ЕГАИС", "Сопровождение ФГИС Меркурий", "Сопровождение МИС",
+	"Сопровождение АРМ", "Сопровождение СУФД", "Доступ к ЭБС Лань", "Доступ к ЭТП", "Тариф на ЭТП",
+	"Модернизация ЦОД", "Изготовление КЭП", "Выпуск УКЭП", "Носитель Рутокен Lite", "SSL-сертификат",
+	"Сертификат SSL", "Разработка мобильного приложения", "Создание веб-портала",
+	"Сопровождение интернет-портала", "Внедрение CRM", "Доработка конфигурации",
+	"Аренда виртуальной инфраструктуры", "Услуги дата-центра", "Колокация оборудования", "Виртуальная АТС",
+	"IP-телефония", "Техподдержка ИТ-инфраструктуры", "Сопровождение информационного ресурса",
+	"Сопровождение автоматизированной системы", "Обновление справочной системы", "Сопровождение Консультант",
+	"Сопровождение Гаранта", "Разработка нейросети", "Software license renewal", "Электронный журнал",
+	"Электронная библиотечная система", "Доступ к системе Антиплагиат", "Электронная торговая площадка",
+	"Доступ к Scopus", "Сопровождение ПО Парус", "Сопровождение программного обеспечения",
+	"Сопровождение 1С", "Хостинг сервера", "Продление лицензий Касперский", "Сопровождение баз данных",
+	"Электронная подпись руководителя", "Облачное хранилище", "Сопровождение Гарант", "Сопровождение Гарантом",
+}
+
+var plainSubjectNames = []string{
+	"Сопровождение автомобилей", "Обслуживание лифтов", "Система вентиляции", "Ремонт системы отопления",
+	"Ключи гаечные", "Электронные весы", "Программа обучения водителей", "Передача электроэнергии",
+	"Подписка на газеты", "Гарантийный ремонт автомобиля", "Гарантийное обслуживание котлов",
+	"Банковская гарантия", "Ремонт доменной печи", "Сервировка стола", "Поставка сайдинга",
+	"Изготовление ключей", "Поставка продуктов питания", "Ремонт кровли здания", "Поставка бумаги A4 (60 шт)",
+	"Поставка ГОСТ 123 труб, 20 kg", "Услуги по ремонту дорог",
+}
+
+func TestRealSoftwareNamesAreNotSubjectQuotes(t *testing.T) {
+	for _, name := range realSoftwareNames {
+		require.False(t, describesNonSoftwareSubject(name), name)
+		set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: name},
+		}}
+		facts := ApplyFindings(unknownSoftware("1"), set, noFinding("e1", name, "1"))
+		require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict, name)
+	}
+}
+
+func TestPlainSubjectNamesStayAccepted(t *testing.T) {
+	for _, name := range plainSubjectNames {
+		require.True(t, describesNonSoftwareSubject(name), name)
+		set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: name},
+		}}
+		facts := ApplyFindings(unknownSoftware("1"), set, noFinding("e1", name, "1"))
+		require.Equal(t, entities.QualificationNo, facts.Conditions[softwareIndex].Verdict, name)
+	}
+}
+
+// The marker is looked for in the whole name line, not only in the quote.
+func TestSubjectMarkerInWholeLine(t *testing.T) {
+	for _, tc := range []struct{ line, quote string }{
+		{"Хостинг сайта: аренда вычислительных мощностей для размещения", "аренда вычислительных мощностей для размещения"},
+		{"Обслуживание рабочих станций и серверов", "Обслуживание рабочих станций"},
+		{"Поставка мебели для офиса ПО договору", "Поставка мебели для офиса"},
+	} {
+		set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: tc.line},
+		}}
+		finding := noFinding("e1", tc.quote, "1")
+		facts := ApplyFindings(unknownSoftware("1"), set, finding)
+		require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict, tc.line)
+		require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(finding[0], set), tc.line)
+	}
+}
+
+func TestSubjectNoQuoteRejectionMostSpecificAndExtraReasons(t *testing.T) {
+	set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Оказание услуг"},
+		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Сопровождение 1С"},
+		{ID: "e3", Source: "card.lots.items", LotID: "1", Text: "Ремонт кровли здания"},
+	}}
+	two := func(first, second string) ModelFinding {
+		finding := noFinding("e1", first, "1")[0]
+		finding.Evidence = append(finding.Evidence, ModelCitation{ID: "e1", Quote: second})
+		return finding
+	}
+	require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(two("Оказание услуг", "Сопровождение 1С"), set))
+	require.Equal(t, quoteRejectedStoplist,
+		SubjectNoQuoteRejection(two("Ремонт дорог общего пользования", "Оказание услуг"), set))
+
+	several := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Ремонт кровли здания"},
+		{ID: "e2", Source: "card.lots.items", LotID: "2", Text: "Ремонт кровли здания"},
+	}}
+	require.Equal(t, quoteRejectedAmbiguous,
+		SubjectNoQuoteRejection(noFinding("e1", "Ремонт кровли здания", "")[0], several))
+
+	veto := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Ремонт кровли здания"},
+		{ID: "e2", Source: "card.Описание", Text: "Передача права использования программного обеспечения"},
+	}}
+	require.Equal(t, quoteRejectedVeto, SubjectNoQuoteRejection(noFinding("e1", "Ремонт кровли здания", "1")[0], veto))
+
+	unread := EvidenceSet{Complete: true, incompleteDocumentLots: []string{"1"}, Fragments: set.Fragments[2:]}
+	require.Equal(t, quoteRejectedUnreadDocs,
+		SubjectNoQuoteRejection(noFinding("e3", "Ремонт кровли здания", "1")[0], unread))
 }
