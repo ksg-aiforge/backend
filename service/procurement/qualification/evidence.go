@@ -12,6 +12,8 @@ import (
 )
 
 const fragmentMaxBytes = 2400
+
+const descriptionProperty = "description"
 const cardTitleSource = "card.title"
 
 type DocumentText struct {
@@ -145,7 +147,7 @@ func (b *evidenceBuilder) add(source, version, lot, text string) {
 }
 
 func evidenceProperty(label string) bool {
-	return label == "description" || label == "информация о процедуре" || label == "описание" ||
+	return label == descriptionProperty || label == "информация о процедуре" || label == "описание" ||
 		label == "предмет закупки" || label == "deliveryterms" || strings.Contains(label, "заяв") ||
 		strings.Contains(label, "процедур") || strings.Contains(label, "цен") ||
 		strings.Contains(label, "нмц") || strings.Contains(label, "мсп") ||

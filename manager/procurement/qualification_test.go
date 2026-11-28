@@ -386,7 +386,7 @@ func (m *QualificationManager) qualifyUnit(
 	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
 ) (entities.QualificationAdmission, bool) {
 
-	return m.qualifyScoped(ctx, unit, texts, true, nil)
+	return m.qualifyScoped(ctx, unit, texts, subjectLotScope{})
 }
 
 func (subjectClassifierFunc) Info() qualification.SubjectInfo { return qualification.SubjectInfo{} }
@@ -734,29 +734,27 @@ func subjectFirstInputWithDocument(id string) entities.QualificationInput {
 
 func TestSubjectFirstUndecidedGoesBackToTheCommonPathWithDocuments(t *testing.T) {
 	const tz = "Предмет закупки: Лицензия Kaspersky Endpoint Security"
-	undecided := func(req qualification.ModelRequest) []qualification.ModelFinding {
-		return []qualification.ModelFinding{{
-			Code: entities.QualificationSoftware, Verdict: entities.QualificationUnknown, LotID: req.LotID,
-			Reason: "неясно", Origin: qualification.OriginSubjectFirst,
-		}}
-	}
-	unknown := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
-		return undecided(req), nil
-	}
-	mixed := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
-		findings := undecided(req)
+	mixed := func(req qualification.ModelRequest) []qualification.ModelFinding {
+		findings := undecidedFindings(req)
 		findings[0].Mixed = true
-		return findings, nil
+		return findings
 	}
-	unaccepted := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
-		return subjectFinding(req, entities.QualificationNo, "Поставка канцелярских товаров"), nil
+	unaccepted := func(req qualification.ModelRequest) []qualification.ModelFinding {
+		return subjectFinding(req, entities.QualificationNo, "Поставка канцелярских товаров")
 	}
-	for name, answer := range map[string]func(qualification.ModelRequest) ([]qualification.ModelFinding, error){
-		"unknown": unknown, "mixed": mixed, "unaccepted quote": unaccepted,
+	for name, answer := range map[string]func(qualification.ModelRequest) []qualification.ModelFinding{
+		"unknown": undecidedFindings, "mixed": mixed, "unaccepted quote": unaccepted,
 	} {
 		t.Run(name, func(t *testing.T) {
 			var calls subjectFirstCalls
-			m := subjectFirstWithDocument(&calls, answer, tz, false)
+			m := subjectFirstWithDocument(
+				&calls,
+				func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+					return answer(req), nil
+				},
+				tz,
+				false,
+			)
 			got, retry := m.qualifyUnit(
 				t.Context(),
 				subjectFirstInputWithDocument("20"),
@@ -858,8 +856,8 @@ func TestSubjectFirstBudgetOfTheLeaseDecidesPerLot(t *testing.T) {
 		budget      time.Duration
 		wantSubject int
 	}{
-		"less than two full calls left": {150*time.Second - time.Second, 0},
-		"enough for two full calls":     {150*time.Second + time.Minute, 3},
+		"less than two full calls left":      {149 * time.Second, 0},
+		"only the last lot fits the reserve": {580 * time.Second, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var calls subjectFirstCalls
@@ -927,7 +925,7 @@ func TestSubjectFirstSkippedLogsLotsAndBudget(t *testing.T) {
 	require.EqualValues(t, subjectFirstMaxLots+1, skipped[0]["lots"])
 	require.EqualValues(t, subjectFirstMaxLots, skipped[0]["limit"])
 	require.EqualValues(t, 100, skipped[0]["percent"])
-	require.Equal(t, "common", skipped[0]["path"])
+	require.Equal(t, "canary-common", skipped[0]["path"])
 
 	out.Reset()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -995,8 +993,176 @@ func undecidedSubject(req qualification.ModelRequest) ([]qualification.ModelFind
 func commonNoByTitle(req qualification.ModelRequest) []qualification.ModelFinding {
 	return []qualification.ModelFinding{{
 		Code: entities.QualificationSoftware, Verdict: entities.QualificationNo, LotID: req.LotID, Reason: "общее",
-		Evidence: []qualification.ModelCitation{{ID: "e1", Quote: "Оказание услуг"}},
+		Evidence: []qualification.ModelCitation{{ID: "e1", Quote: req.Evidence.Fragments[0].Text}},
 	}}
+}
+
+func TestSubjectFirstDoesNotExcludeAmbiguousLots(t *testing.T) {
+	for name, ids := range map[string][]string{
+		"two bundled lots": {"1", "2"}, "five bundled lots": {"1", "2", "3", "4", "5"},
+		"missing lot ID": {""}, "repeated lot ID": {"1", "1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const title = "Возмещение транспортных расходов"
+			input := subjectFirstInput("tektorg", "bundled")
+			input.Card.Title, input.Card.Lots = title, nil
+			for _, id := range ids {
+				input.Card.Lots = append(
+					input.Card.Lots,
+					entities.ProcurementLot{ID: id, Subject: "Обновление КиберЩит"},
+				)
+			}
+			if name == "repeated lot ID" {
+				input.Card.Lots[0].Subject = title
+				input.Card.Properties = map[string]string{"Порядок подачи предложений": "По отдельным лотам"}
+			}
+			shortCalls := 0
+			m, _ := subjectFirstFallbackManager(
+				func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+					shortCalls++
+					finding := subjectFinding(req, entities.QualificationNo, title)
+					finding[0].Evidence[0].ID = "e1"
+					return finding, nil
+				}, func(req qualification.ModelRequest) []qualification.ModelFinding {
+					return []qualification.ModelFinding{{
+						Code: entities.QualificationSoftware, Verdict: entities.QualificationNo, LotID: req.LotID,
+						Evidence: []qualification.ModelCitation{{ID: "e1", Quote: req.Evidence.Fragments[0].Text}},
+					}}
+				}, "", false,
+			)
+			results, retry := m.qualify(t.Context(), input)
+			require.False(t, retry)
+			require.Zero(t, shortCalls)
+			for _, result := range results {
+				require.Equal(t, entities.QualificationUnknown, result.Conditions[0].Verdict)
+				require.Equal(t, entities.QualificationUnverifiedFinding, result.Conditions[0].ReasonCode)
+			}
+		})
+	}
+}
+
+func TestSubjectFirstFallbackRejectsGenericTitle(t *testing.T) {
+	m, _ := subjectFirstFallbackManager(undecidedSubject, commonNoByTitle, "", false)
+	input := subjectFirstInput("tektorg", "generic")
+	input.Card.Lots[0].Items = nil
+	result, retry := m.qualifyUnit(t.Context(), input, nil)
+	require.False(t, retry)
+	require.Equal(t, entities.QualificationUnknown, result.Conditions[0].Verdict)
+	require.Equal(t, entities.QualificationUnverifiedFinding, result.Conditions[0].ReasonCode)
+}
+
+func TestSubjectFirstUsesLotNameWhenItIsTheOnlyEvidence(t *testing.T) {
+	input := lotSubjectInput("only-lot-name")
+	input.Card.Title = ""
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		require.Len(t, req.Evidence.Fragments, 1)
+		fragment := req.Evidence.Fragments[0]
+		require.Equal(t, req.LotID, fragment.LotID)
+		finding := subjectFinding(req, entities.QualificationYes, input.Card.Lots[0].Subject)
+		finding[0].Evidence[0].ID = fragment.ID
+		return finding, nil
+	})
+	got, retry := m.qualifyUnit(t.Context(), input, nil)
+	require.False(t, retry)
+	require.Equal(t, entities.QualificationYes, got.Conditions[0].Verdict)
+	require.Equal(t, []string{entities.QualificationSoftware}, calls.subject)
+	require.Empty(t, calls.model)
+}
+
+func TestSubjectFirstFallbackKeepsVetoFromLotName(t *testing.T) {
+	input := lotSubjectInput("fallback-lot-name")
+	m, _ := subjectFirstFallbackManager(undecidedSubject, commonNoByTitle, "", false)
+	got, retry := m.qualifyUnit(t.Context(), input, nil)
+	require.False(t, retry)
+	require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
+	require.Equal(t, entities.QualificationUnverifiedFinding, got.Conditions[0].ReasonCode)
+}
+
+func TestSubjectFirstProtectsTimeForUncachedDocuments(t *testing.T) {
+	input := multiLotInput("next-document", 2)
+	input.Documents = subjectFirstInputWithDocument("next-document").Documents
+	input.Documents[0].File.LotID = "2"
+	var lots []string
+	m, _ := subjectFirstFallbackManager(
+		func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+			lots = append(lots, req.LotID)
+			return undecidedSubject(req)
+		}, commonNoByTitle, "Бумага офисная", false,
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 580*time.Second)
+	defer cancel()
+	results, retry := m.qualify(ctx, input)
+	require.False(t, retry)
+	require.Equal(t, []string{"2"}, lots)
+	require.Len(t, results, 2)
+	require.Equal(t, entities.QualificationNo, results[0].Conditions[0].Verdict)
+}
+
+func TestSubjectFirstStoresFallbackPathAndVersion(t *testing.T) {
+	m, _ := subjectFirstFallbackManager(undecidedSubject, commonNoByTitle, "", false)
+	m.subject = infoClassifier{}
+	input := subjectFirstInput("tektorg", "persist-path")
+	got, _ := m.qualifyUnit(t.Context(), input, nil)
+	data, err := json.Marshal(got.Conditions[0])
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"subjectPath":"subject-first-fallback"`)
+	require.Contains(t, string(data), `"subjectVersion":"subject-v-1"`)
+}
+
+func TestSubjectFirstBudgetRequiresSlackForCommonAssessments(t *testing.T) {
+	m := subjectFirstManager(&subjectFirstCalls{}, undecidedSubject)
+	facts := qualificationCardFacts(subjectFirstInput("tektorg", "reserve"))
+	commonCalls := 0
+	for _, check := range facts.Conditions {
+		if needsModel(check, facts) {
+			commonCalls++
+		}
+	}
+	require.Greater(t, commonCalls, 1)
+	reserve := defaultCallTimeout + time.Duration(commonCalls)*qualification.DefaultAssessmentBudget
+	require.False(t, m.subjectFits(reserve-time.Nanosecond, facts, 0, subjectLotScope{}))
+	require.False(t, m.subjectFits(reserve, facts, 0, subjectLotScope{}))
+	require.True(t, m.subjectFits(reserve+time.Nanosecond, facts, 0, subjectLotScope{}))
+	require.False(t, m.subjectFits(reserve+time.Minute, facts, 0, subjectLotScope{unconverted: true}))
+}
+
+func TestSubjectFirstSkippedCommonPathHoldsNoForUnreadDocuments(t *testing.T) {
+	for _, reason := range []string{"budget", "lots", "no_subject_text"} {
+		t.Run(reason, func(t *testing.T) {
+			input := subjectFirstInputWithDocument("common-incomplete")
+			input.Card.Title = "Возмещение транспортных расходов"
+			input.Card.Lots[0].Items = nil
+			scope := subjectLotScope{}
+			switch reason {
+			case "lots":
+				scope.limit = &lotsSkip{lots: 5}
+			case "no_subject_text":
+				input.Card.Title = ""
+			}
+			m, log := subjectFirstFallbackManager(
+				undecidedSubject, commonNoByTitle, "Предмет закупки: Возмещение транспортных расходов", true,
+			)
+			m.subject = infoClassifier{}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			got, retry := m.qualifyScoped(ctx, input, make(map[string]qualification.DocumentText), scope)
+			require.False(t, retry)
+			check := got.Conditions[0]
+			require.Equal(t, entities.QualificationUnknown, check.Verdict)
+			require.Equal(t, entities.QualificationIncompleteSource, check.ReasonCode)
+			require.Equal(t, entities.QualificationSubjectCanaryCommon, check.Path)
+			skips := logRecords(t, log, "qualification subject skipped")
+			require.Len(t, skips, 1)
+			require.Equal(t, reason, skips[0]["reason"])
+
+			m.subjectPercent = 0
+			control, retry := m.qualifyScoped(ctx, input, make(map[string]qualification.DocumentText), scope)
+			require.False(t, retry)
+			require.Equal(t, entities.QualificationNo, control.Conditions[0].Verdict)
+			require.Empty(t, control.Conditions[0].Path)
+		})
+	}
 }
 
 func TestSubjectFirstFallbackNoDoesNotExcludeWithUnreadDocuments(t *testing.T) {
@@ -1010,9 +1176,11 @@ func TestSubjectFirstFallbackNoDoesNotExcludeWithUnreadDocuments(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, _ := subjectFirstFallbackManager(undecidedSubject, commonNoByTitle, tc.text, tc.limited)
+			input := subjectFirstInputWithDocument("61")
+			input.Card.Title = "Возмещение транспортных расходов"
 			got, retry := m.qualifyUnit(
 				t.Context(),
-				subjectFirstInputWithDocument("61"),
+				input,
 				make(map[string]qualification.DocumentText),
 			)
 			require.False(t, retry)
@@ -1226,17 +1394,17 @@ func TestSubjectFirstLotWithoutTextIsLogged(t *testing.T) {
 	require.Equal(t, "no_subject_text", skipped[0]["reason"])
 	require.Equal(t, "tektorg:73", skipped[0]["key"])
 	require.Equal(t, "1", skipped[0]["lot"])
-	require.Equal(t, "common", skipped[0]["path"])
+	require.Equal(t, "canary-common", skipped[0]["path"])
 }
 
 func TestSubjectFirstBudgetFollowsTheConfiguredTimeouts(t *testing.T) {
-	// Both calls may take 120 s each: two full calls need 240 s of lease.
+	// The short call costs 120 s. Common subject, submission and SMB each cost up to 150 s.
 	for name, tc := range map[string]struct {
 		left        time.Duration
 		wantSubject int
 	}{
-		"fits the default but not 2x120": {200 * time.Second, 0},
-		"fits 2x120":                     {260 * time.Second, 1},
+		"too little for all criteria": {500 * time.Second, 0},
+		"fits all criteria":           {580 * time.Second, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var calls subjectFirstCalls
@@ -1264,11 +1432,15 @@ func TestSubjectFirstBudgetFollowsTheConfiguredTimeouts(t *testing.T) {
 					timedClassifier{subject, 120 * time.Second},
 					100,
 				),
-				WithCommonCallTimeout(120*time.Second),
+				WithCommonCallBudget(150*time.Second),
 			)
 			ctx, cancel := context.WithTimeout(t.Context(), tc.left)
 			defer cancel()
-			m.qualifyScoped(ctx, subjectFirstInput("tektorg", "80"), nil, true, nil)
+			input := subjectFirstInput("tektorg", "80")
+			price := "10000"
+			input.Card.InitialPrice = &price
+			input.Card.Currency = "RUB"
+			m.qualifyUnit(ctx, input, nil)
 			require.Len(t, calls.subject, tc.wantSubject)
 		})
 	}

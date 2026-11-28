@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -31,11 +32,6 @@ type SubjectClassifier interface {
 	Info() qualification.SubjectInfo
 }
 
-// Lease budget of the canary. The lease is 10 minutes (work stops 20 s before it), a call takes
-// about 10 s but may take as long as its timeout, and one lot can need two calls (the short one and,
-// when it does not settle the subject, the common recheck with documents). So a procurement with
-// more than subjectFirstMaxLots lots keeps the common path, and a lot gets the short call only while
-// both timeouts (short + common, from the configuration) still fit before the deadline.
 const (
 	subjectFirstMaxLots = 4
 	defaultCallTimeout  = 75 * time.Second
@@ -50,7 +46,7 @@ type QualificationManager struct {
 
 	subject        SubjectClassifier
 	subjectPercent int
-	commonTimeout  time.Duration
+	commonBudget   time.Duration
 }
 
 // QualificationOption configures optional manager behaviour.
@@ -67,12 +63,11 @@ func WithSubjectFirst(classifier SubjectClassifier, percent int) QualificationOp
 	}
 }
 
-// WithCommonCallTimeout sets the timeout of the common model call, used to size the lease budget
-// of the canary; it defaults to 75 s like the NeuralProxy default.
-func WithCommonCallTimeout(timeout time.Duration) QualificationOption {
+// WithCommonCallBudget sets the upper duration of one common assessment including model warm-up.
+func WithCommonCallBudget(budget time.Duration) QualificationOption {
 	return func(m *QualificationManager) {
-		if timeout > 0 {
-			m.commonTimeout = timeout
+		if budget > 0 {
+			m.commonBudget = budget
 		}
 	}
 }
@@ -83,7 +78,8 @@ func NewQualificationManager(
 ) *QualificationManager {
 
 	m := &QualificationManager{
-		store: store, documents: documents, model: model, version: version, log: log, commonTimeout: defaultCallTimeout,
+		store: store, documents: documents, model: model, version: version, log: log,
+		commonBudget: qualification.DefaultAssessmentBudget,
 	}
 	for _, option := range options {
 		option(m)
@@ -96,6 +92,7 @@ func (m *QualificationManager) Schedule(ctx context.Context) error {
 }
 
 func (m *QualificationManager) ProcessNext(ctx context.Context, _ entities.ProcurementStage) (bool, error) {
+	start := time.Now()
 	input, err := m.store.ClaimQualification(ctx, m.version)
 	if err != nil || input == nil {
 		return false, err
@@ -110,6 +107,7 @@ func (m *QualificationManager) ProcessNext(ctx context.Context, _ entities.Procu
 		retryAt = &next
 	}
 	err = m.store.SaveQualification(ctx, *input, decisions, retryAt)
+	m.logAttempt(ctx, *input, decisions, start, workCtx.Err(), retryAt != nil, err)
 	if errors.Is(err, storage.ErrStaleQualification) {
 		return true, nil
 	}
@@ -127,16 +125,31 @@ func (m *QualificationManager) qualify(
 	decisions := make([]entities.QualificationAdmission, 0, len(scoped))
 	texts := make(map[string]qualification.DocumentText)
 	failed := false
-	var skip *lotsSkip // reported once per procurement, by the first lot that reaches the canary check
-	if len(scoped) > subjectFirstMaxLots {
-		skip = &lotsSkip{lots: len(scoped)}
+	scope := subjectLotScope{ambiguous: ambiguousSubjectLots(input.Card.Lots, len(scoped))}
+	if len(input.Card.Lots) > subjectFirstMaxLots {
+		scope.limit = &lotsSkip{lots: len(input.Card.Lots)}
 	}
-	for _, unit := range scoped {
-		result, retry := m.qualifyScoped(ctx, unit, texts, skip == nil, skip)
+	for i, unit := range scoped {
+		scope.following = scoped[i+1:]
+		result, retry := m.qualifyScoped(ctx, unit, texts, scope)
 		decisions = append(decisions, result)
 		failed = failed || retry
 	}
 	return decisions, failed
+}
+
+func ambiguousSubjectLots(lots []entities.ProcurementLot, units int) bool {
+	if len(lots) > 1 && units == 1 {
+		return true
+	}
+	seen := make(map[string]struct{}, len(lots))
+	for _, lot := range lots {
+		if _, duplicate := seen[lot.ID]; duplicate || lot.ID == "" {
+			return true
+		}
+		seen[lot.ID] = struct{}{}
+	}
+	return false
 }
 
 type lotsSkip struct {
@@ -144,9 +157,16 @@ type lotsSkip struct {
 	logged bool
 }
 
+type subjectLotScope struct {
+	ambiguous   bool
+	limit       *lotsSkip
+	following   []entities.QualificationInput
+	unconverted bool
+}
+
 func (m *QualificationManager) qualifyScoped(
 	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
-	subjectAllowed bool, skip *lotsSkip,
+	scope subjectLotScope,
 ) (entities.QualificationAdmission, bool) {
 
 	facts := qualificationCardFacts(unit)
@@ -163,34 +183,37 @@ func (m *QualificationManager) qualifyScoped(
 	if len(unit.Documents) == 0 && initial.State == entities.QualificationExcluded {
 		return initial, false
 	}
-	if skip != nil && !skip.logged && m.subject != nil && qualification.InCanary(unit.Key, m.subjectPercent) {
+	canary := m.subject != nil && qualification.InCanary(unit.Key, m.subjectPercent)
+	if skip := scope.limit; skip != nil && !skip.logged && canary {
 		skip.logged = true
 		m.log.InfoContext(ctx, "qualification subject skipped",
 			append(m.canaryAttrs(unit.Key, ""), slog.String("reason", "lots"), slog.Int("lots", skip.lots),
-				slog.Int("limit", subjectFirstMaxLots), slog.String("path", "common"))...)
+				slog.Int("limit", subjectFirstMaxLots), slog.String("path", "canary-common"))...)
 	}
 	docs, ok := m.extractDocuments(ctx, unit, texts)
+	if canary && scope.limit == nil && !scope.ambiguous {
+		scope.unconverted = hasUnconvertedDocuments(scope.following, texts)
+	}
 	evidence := qualification.BuildEvidence(unit, docs)
 	if !evidence.Complete {
 		describeUnknown(&facts, entities.QualificationIncompleteSource,
 			" Часть источников недоступна или прочитана не полностью.")
 	}
-	modelOK := m.assessEvidence(ctx, &facts, evidence, unit, subjectAllowed)
+	modelOK := m.assessEvidence(ctx, &facts, evidence, unit, scope, canary)
 	return qualification.Decide(facts), !ok || !modelOK
 }
 
 func (m *QualificationManager) assessEvidence(
 	ctx context.Context, facts *entities.QualificationFacts, evidence qualification.EvidenceSet,
-	unit entities.QualificationInput, subjectAllowed bool,
+	unit entities.QualificationInput, scope subjectLotScope, canary bool,
 ) bool {
 
 	key := unit.Key
 	*facts = qualification.ApplyFindings(*facts, evidence, nil)
-	if m.model == nil || len(evidence.Fragments) == 0 {
+	if m.model == nil || (!canary && len(evidence.Fragments) == 0) {
 		return true
 	}
 	ok := true
-	canary := subjectAllowed && m.subject != nil && qualification.InCanary(key, m.subjectPercent)
 	for i := range facts.Conditions {
 		if ctx.Err() != nil {
 			describeUnknown(facts, entities.QualificationModelError, " Истёкло время на проверку закупки.")
@@ -206,22 +229,60 @@ func (m *QualificationManager) assessEvidence(
 			continue
 		}
 		request := qualification.ModelRequest{Evidence: evidence, Criteria: []string{check.Code}, LotID: facts.LotID}
-		// A lot with no title, positions or description has nothing for the subject classifier:
-		// it takes the previous path (common model with documents).
 		if canary && check.Code == entities.QualificationSoftware {
-			if handled, subjectOK := m.trySubject(ctx, facts, i, unit, request); handled {
-				ok = subjectOK && ok
-				continue
-			}
+			ok = m.assessCanarySubject(ctx, facts, i, unit, request, scope) && ok
+			continue
+		}
+		if len(evidence.Fragments) == 0 {
+			continue
 		}
 		path := "control"
 		if canary {
-			path = "canary-common"
+			path = string(entities.QualificationSubjectCanaryCommon)
 		}
 		ok = m.assessCommon(ctx, facts, i, request, append(m.canaryAttrs(key, facts.LotID),
 			slog.String("path", path), slog.String("criterion", check.Code))) && ok
 	}
 	return ok
+}
+
+func (m *QualificationManager) assessCanarySubject(
+	ctx context.Context, facts *entities.QualificationFacts, index int, unit entities.QualificationInput,
+	request qualification.ModelRequest, scope subjectLotScope,
+) bool {
+
+	shortRequest := request
+	shortRequest.Evidence = qualification.SubjectEvidence(request.Evidence, unit.Card, unit.CardVersion)
+	switch {
+	case scope.limit != nil:
+	case scope.ambiguous:
+		m.logSubjectSkip(ctx, unit.Key, facts.LotID, "ambiguous_lot")
+	default:
+		if handled, ok := m.trySubject(ctx, facts, index, unit.Key, shortRequest, request, scope); handled {
+			return ok
+		}
+	}
+	if len(request.Evidence.Fragments) == 0 {
+		return true
+	}
+	attrs := append(m.canaryAttrs(unit.Key, facts.LotID),
+		slog.String("path", string(entities.QualificationSubjectCanaryCommon)),
+		slog.String("criterion", entities.QualificationSoftware))
+	ok := m.assessCommon(ctx, facts, index, request, attrs)
+	check := &facts.Conditions[index]
+	if qualification.GuardCanarySubjectNo(check, shortRequest.Evidence, facts.LotID, scope.ambiguous) {
+		m.markSubjectPath(check, entities.QualificationSubjectCanaryCommon)
+	}
+	return ok
+}
+
+func (m *QualificationManager) logSubjectSkip(
+	ctx context.Context, key entities.ProcurementKey, lot, reason string, extra ...any,
+) {
+
+	attrs := append(m.canaryAttrs(key, lot), slog.String("reason", reason),
+		slog.String("path", string(entities.QualificationSubjectCanaryCommon)))
+	m.log.InfoContext(ctx, "qualification subject skipped", append(attrs, extra...)...)
 }
 
 func needsModel(check entities.QualificationCheck, facts entities.QualificationFacts) bool {
@@ -233,36 +294,56 @@ func needsModel(check entities.QualificationCheck, facts entities.QualificationF
 // trySubject runs the short call for a canary lot when the lot has text to read and the lease
 // budget allows; otherwise it reports false and the lot takes the common path.
 func (m *QualificationManager) trySubject(
-	ctx context.Context, facts *entities.QualificationFacts, index int, unit entities.QualificationInput,
-	request qualification.ModelRequest,
+	ctx context.Context, facts *entities.QualificationFacts, index int, key entities.ProcurementKey,
+	short, common qualification.ModelRequest, scope subjectLotScope,
 ) (bool, bool) {
 
-	subjectEvidence := qualification.SubjectEvidence(request.Evidence, unit.Card, unit.CardVersion)
-	if !qualification.HasSubjectText(subjectEvidence, facts.LotID) {
-		m.log.InfoContext(ctx, "qualification subject skipped",
-			append(m.canaryAttrs(unit.Key, facts.LotID), slog.String("reason", "no_subject_text"),
-				slog.String("path", "common"))...)
+	if !qualification.HasSubjectText(short.Evidence, facts.LotID) {
+		m.logSubjectSkip(ctx, key, facts.LotID, "no_subject_text")
 		return false, false
 	}
-	if deadline, has := ctx.Deadline(); has && time.Until(deadline) < m.callBudget() {
-		m.log.InfoContext(ctx, "qualification subject skipped",
-			append(m.canaryAttrs(unit.Key, facts.LotID), slog.String("reason", "budget"),
-				slog.Duration("left", time.Until(deadline)), slog.String("path", "common"))...)
+	if deadline, has := ctx.Deadline(); has && !m.subjectFits(time.Until(deadline), *facts, index, scope) {
+		m.logSubjectSkip(ctx, key, facts.LotID, "budget", slog.Duration("left", time.Until(deadline)))
 		return false, false
 	}
-	subjectRequest := request
-	subjectRequest.Evidence = subjectEvidence
-	return true, m.assessSubject(ctx, facts, index, unit.Key, subjectRequest, request)
+	return true, m.assessSubject(ctx, facts, index, key, short, common)
 }
 
-// callBudget is the lease time that must remain for the short call and the common recheck,
-// each as long as its configured timeout.
-func (m *QualificationManager) callBudget() time.Duration {
+func (m *QualificationManager) subjectFits(
+	left time.Duration, facts entities.QualificationFacts, index int, scope subjectLotScope,
+) bool {
+
 	short := m.subject.Info().CallTimeout
 	if short <= 0 {
 		short = defaultCallTimeout
 	}
-	return short + m.commonTimeout
+	if scope.unconverted || left <= short {
+		return false
+	}
+	// Four criteria per unprepared unit are the upper bound, including its common subject call.
+	commonCalls := len(facts.Conditions) * len(scope.following)
+	for _, check := range facts.Conditions[index:] {
+		if needsModel(check, facts) {
+			commonCalls++
+		}
+	}
+	return time.Duration(commonCalls) <= (left-short-1)/m.commonBudget
+}
+
+func hasUnconvertedDocuments(
+	following []entities.QualificationInput, texts map[string]qualification.DocumentText,
+) bool {
+
+	for _, unit := range following {
+		for _, file := range unit.Documents {
+			if file.State == qualificationDocumentReady && file.Object != nil {
+				if _, cached := texts[qualificationDocumentKey(file)]; !cached {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (m *QualificationManager) canaryAttrs(key entities.ProcurementKey, lot string) []any {
@@ -270,6 +351,33 @@ func (m *QualificationManager) canaryAttrs(key entities.ProcurementKey, lot stri
 		slog.String("key", key.Source+":"+key.ExternalID), slog.String("lot", lot),
 		slog.Int("group", qualification.CanaryGroup(key)), slog.Int("percent", m.subjectPercent),
 	}
+}
+
+func (m *QualificationManager) logAttempt(
+	ctx context.Context, input entities.QualificationInput, decisions []entities.QualificationAdmission,
+	start time.Time, workErr error, retry bool, saveErr error,
+) {
+
+	outcome := "saved"
+	switch {
+	case errors.Is(saveErr, storage.ErrStaleQualification):
+		outcome = "stale"
+	case saveErr != nil:
+		outcome = "save_error"
+	case retry:
+		outcome = "retry"
+	}
+	modelError := errors.Is(workErr, context.DeadlineExceeded) || slices.ContainsFunc(
+		decisions, func(admission entities.QualificationAdmission) bool {
+			return slices.ContainsFunc(admission.Conditions, func(check entities.QualificationCheck) bool {
+				return check.ReasonCode == entities.QualificationModelError
+			})
+		})
+	attrs := append(m.canaryAttrs(input.Key, ""), slog.String("pipeline_version", m.version),
+		slog.Int("attempt", input.Attempts), slog.String("outcome", outcome),
+		slog.Duration("elapsed", time.Since(start)), slog.Bool("model_error", modelError),
+		slog.Bool("lease_expired", !time.Now().Before(input.LeaseUntil)))
+	m.log.InfoContext(ctx, "qualification attempt", attrs...)
 }
 
 // assessCommon asks the common model; extra log attributes mark a canary recheck.
@@ -320,28 +428,30 @@ func (m *QualificationManager) assessSubject(
 	if err != nil {
 		check.ReasonCode = entities.QualificationModelError
 		check.Note += " Модель не смогла проверить условие."
+		m.markSubjectPath(check, entities.QualificationSubjectFirst)
 		m.log.InfoContext(ctx, "qualification subject usage", append(attrs, slog.String("verdict", "error"))...)
 		return false
 	}
 	if len(findings) != 1 || findings[0].Code != check.Code {
 		m.log.InfoContext(ctx, "qualification subject usage",
 			append(attrs, slog.String("verdict", "none"), slog.Bool("fallback", true))...)
-		return m.recheckSubject(ctx, facts, index, key, common)
+		m.markSubjectPath(check, entities.QualificationSubjectFirst)
+		return m.recheckSubject(ctx, facts, index, key, common, request.Evidence)
 	}
 	finding := findings[0]
 	// The extended evidence (with the lot name) serves the subject only: take just that condition so
 	// that the price, submission and SMB checks never see the added fragment.
 	applied := qualification.ApplyFindings(*facts, request.Evidence, findings)
 	facts.Conditions[index] = applied.Conditions[index]
+	m.markSubjectPath(&facts.Conditions[index], entities.QualificationSubjectFirst)
 	after := facts.Conditions[index]
 	// Anything the short text did not settle (unknown, mixed, rejected quote, veto, unread
 	// documents) goes back to the common path with documents, as the rollout decision says.
 	fallback := after.Verdict == entities.QualificationUnknown && !after.Conflict
 	if fallback {
-		attrs = append(
-			attrs,
-			slog.String("quote_rejected", qualification.SubjectNoQuoteRejection(finding, request.Evidence)),
-		)
+		if reason := qualification.SubjectQuoteRejection(finding, request.Evidence); reason != "" {
+			attrs = append(attrs, slog.String("quote_rejected", reason))
+		}
 	}
 	m.log.InfoContext(ctx, "qualification subject usage", append(attrs,
 		slog.String("verdict", string(finding.Verdict)), slog.Bool("mixed", finding.Mixed),
@@ -350,9 +460,17 @@ func (m *QualificationManager) assessSubject(
 		slog.Bool("fallback", fallback),
 	)...)
 	if fallback {
-		return m.recheckSubject(ctx, facts, index, key, common)
+		return m.recheckSubject(ctx, facts, index, key, common, request.Evidence)
 	}
 	return true
+}
+
+func (m *QualificationManager) markSubjectPath(
+	check *entities.QualificationCheck,
+	path entities.QualificationSubjectPath,
+) {
+
+	check.Path, check.SubjectVersion = path, m.subject.Info().Version
 }
 
 // recheckSubject sends the subject back to the common model with documents. The lot is checked
@@ -360,16 +478,18 @@ func (m *QualificationManager) assessSubject(
 // is marked so that the canary cohort stays identifiable whatever the verdict is.
 func (m *QualificationManager) recheckSubject(
 	ctx context.Context, facts *entities.QualificationFacts, index int, key entities.ProcurementKey,
-	common qualification.ModelRequest,
+	common qualification.ModelRequest, subjectEvidence qualification.EvidenceSet,
 ) bool {
 
-	if !needsModel(facts.Conditions[index], *facts) {
+	if len(common.Evidence.Fragments) == 0 || !needsModel(facts.Conditions[index], *facts) {
 		return true
 	}
 	extra := append(m.canaryAttrs(key, facts.LotID),
 		slog.String("path", "subject-first-fallback"), slog.String("criterion", entities.QualificationSoftware))
 	ok := m.assessCommon(ctx, facts, index, common, extra)
-	qualification.FinishSubjectFallback(&facts.Conditions[index], common.Evidence, facts.LotID)
+	qualification.GuardCanarySubjectNo(&facts.Conditions[index], subjectEvidence, facts.LotID, false)
+	qualification.FinishSubjectFallback(&facts.Conditions[index])
+	m.markSubjectPath(&facts.Conditions[index], entities.QualificationSubjectFallback)
 	return ok
 }
 
@@ -405,7 +525,7 @@ func (m *QualificationManager) extractDocuments(
 			texts = append(texts, qualification.DocumentText{File: file, Limited: true})
 			continue
 		}
-		key := file.Object.SHA256 + "\x00" + file.File.Name + "\x00" + file.Object.DownloadName
+		key := qualificationDocumentKey(file)
 		result, found := cache[key]
 		if !found {
 			var err error
@@ -421,6 +541,10 @@ func (m *QualificationManager) extractDocuments(
 		texts = append(texts, result)
 	}
 	return texts, ok
+}
+
+func qualificationDocumentKey(file entities.QualificationDocument) string {
+	return file.Object.SHA256 + "\x00" + file.File.Name + "\x00" + file.Object.DownloadName
 }
 
 func (m *QualificationManager) logUsage(

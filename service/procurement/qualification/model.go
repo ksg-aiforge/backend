@@ -36,6 +36,8 @@ type ModelFinding struct {
 	// as a significant part of a name line of the lot instead of a label or regexp.
 	Origin FindingOrigin `json:"-"`
 	Mixed  bool          `json:"-"`
+
+	displayedSubject []EvidenceFragment
 }
 
 // FindingOrigin tells which path produced a finding. The zero value is the common model.

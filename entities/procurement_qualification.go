@@ -10,6 +10,7 @@ type QualificationVerdict string
 type QualificationSelection string
 type QualificationReasonCode string
 type QualificationEvaluationState string
+type QualificationSubjectPath string
 
 const (
 	QualificationAdmitted QualificationState = "admitted"
@@ -36,6 +37,16 @@ const (
 	QualificationEvaluationCurrent QualificationEvaluationState = "current"
 	QualificationEvaluationPending QualificationEvaluationState = "pending"
 )
+
+const (
+	QualificationSubjectFirst        QualificationSubjectPath = "subject-first"
+	QualificationSubjectFallback     QualificationSubjectPath = "subject-first-fallback"
+	QualificationSubjectCanaryCommon QualificationSubjectPath = "canary-common"
+)
+
+func (p QualificationSubjectPath) IsCanary() bool {
+	return p == QualificationSubjectFirst || p == QualificationSubjectFallback || p == QualificationSubjectCanaryCommon
+}
 
 const (
 	QualificationMissingEvidence     QualificationReasonCode = "missing_evidence"
@@ -66,6 +77,10 @@ type QualificationCheck struct {
 	ReasonCode QualificationReasonCode `json:"reasonCode,omitempty"`
 	Evidence   []QualificationEvidence `json:"evidence,omitempty"`
 	Conflict   bool                    `json:"-"`
+
+	// Path identifies canary participation in the stored subject result.
+	Path           QualificationSubjectPath `json:"subjectPath,omitempty"`
+	SubjectVersion string                   `json:"subjectVersion,omitempty"`
 }
 
 type QualificationFacts struct {

@@ -61,14 +61,12 @@ func (c *SubjectFirstConfig) applyDefaults() error {
 	if c.Reasoning == "" {
 		c.Reasoning = subjectFirstDefaultReasoning
 	}
-	switch c.Reasoning {
-	case "off", "minimal", "low", "medium", "high":
-	default:
+	if err := qualification.ValidateReasoning(c.Reasoning); err != nil {
 		return errors.New("procurement.qualification.subjectFirst.reasoning must be off, minimal, low, medium or high")
 	}
 	if c.MaxTokens == 0 {
 		c.MaxTokens = subjectFirstDefaultMaxTokens
-		if c.Reasoning == "high" {
+		if c.Reasoning == qualification.ReasoningHigh {
 			c.MaxTokens = subjectFirstHighMaxTokens
 		}
 	}
@@ -107,7 +105,7 @@ func qualificationServices(
 	var options []procurement.QualificationOption
 	if subject != nil {
 		options = append(options, procurement.WithSubjectFirst(subject, subjectSettings.Percent),
-			procurement.WithCommonCallTimeout(config.NeuralProxy.CallTimeout))
+			procurement.WithCommonCallBudget(model.AssessmentBudget()))
 	}
 	handler := procurement.NewQualificationManager(
 		db, qualification.NewConverter(client, converterURL, signer), model, model.Version(), log, options...,

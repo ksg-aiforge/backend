@@ -26,9 +26,13 @@ const (
 	ProviderOpenRouter = "openrouter"
 	reasoningLow       = "low"
 	reasoningMedium    = "medium"
+	ReasoningHigh      = "high"
 	neuralCallTimeout  = 75 * time.Second
 	firstCallWaitLimit = 30 * time.Second
 	cacheUsageField    = "openrouter.prompt_tokens_details.cached_tokens"
+
+	// DefaultAssessmentBudget bounds a common assessment with default settings.
+	DefaultAssessmentBudget = neuralCallTimeout + firstCallWaitLimit
 )
 
 //go:embed prompt.txt
@@ -133,6 +137,12 @@ func fingerprintNeuralSettings(identity string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+// ValidateReasoning checks a configured qualification reasoning level.
+func ValidateReasoning(value string) error {
+	_, err := reasoningEffort(value)
+	return err
+}
+
 func reasoningEffort(value string) (proxyv1.ReasoningEffort, error) {
 	switch value {
 	case "off":
@@ -143,7 +153,7 @@ func reasoningEffort(value string) (proxyv1.ReasoningEffort, error) {
 		return proxyv1.ReasoningEffort_REASONING_EFFORT_LOW, nil
 	case reasoningMedium:
 		return proxyv1.ReasoningEffort_REASONING_EFFORT_MEDIUM, nil
-	case "high":
+	case ReasoningHigh:
 		return proxyv1.ReasoningEffort_REASONING_EFFORT_HIGH, nil
 	default:
 		return 0, errors.New("qualification llm.reasoning must be off, minimal, low, medium or high")
@@ -152,6 +162,12 @@ func reasoningEffort(value string) (proxyv1.ReasoningEffort, error) {
 
 func (c *NeuralProxy) Version() string {
 	return c.version
+}
+
+// AssessmentBudget includes waiting for the first request to warm the common model.
+func (c *NeuralProxy) AssessmentBudget() time.Duration {
+	const maxDuration = time.Duration(1<<63 - 1)
+	return min(c.callTimeout, maxDuration-firstCallWaitLimit) + firstCallWaitLimit
 }
 
 func (c *NeuralProxy) Assess(ctx context.Context, input ModelRequest) ([]ModelFinding, ModelUsage, error) {
