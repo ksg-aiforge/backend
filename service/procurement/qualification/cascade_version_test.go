@@ -12,7 +12,7 @@ import (
 func testCascadeSettings() CascadeSettings {
 	subject := SubjectSettings{Provider: ProviderOpenRouter, Model: testModel, Reasoning: "low", MaxTokens: 2800}
 	second := SubjectSettings{
-		Provider: ProviderOpenRouter, Model: "openai/gpt-oss-120b", Reasoning: "low", MaxTokens: 2800,
+		Provider: ProviderOpenRouter, Model: gptOSS120BModel, Reasoning: "low", MaxTokens: 2800,
 	}
 	return CascadeSettings{Common: testNeuralSettings(), Subject: &subject, Second: &second}
 }
@@ -29,16 +29,16 @@ func TestPipelineVersionChangesWithEveryIdentityField(t *testing.T) {
 	require.Equal(t, base, cascadeVersion(t, testCascadeSettings()), "the version is deterministic")
 
 	mutations := map[string]func(*CascadeSettings){
-		"common model":      func(s *CascadeSettings) { s.Common.Model = "openai/gpt-oss-120b" },
+		"common model":      func(s *CascadeSettings) { s.Common.Model = gptOSS120BModel },
 		"common reasoning":  func(s *CascadeSettings) { s.Common.Reasoning = "high" },
 		"common max tokens": func(s *CascadeSettings) { s.Common.MaxTokens = 4000 },
 		"common provider":   func(s *CascadeSettings) { s.Common.Provider = "anthropic" },
 		"first stage off":   func(s *CascadeSettings) { s.Subject, s.Second = nil, nil },
-		"first model":       func(s *CascadeSettings) { s.Subject.Model = "openai/gpt-oss-120b" },
+		"first model":       func(s *CascadeSettings) { s.Subject.Model = gptOSS120BModel },
 		"first reasoning":   func(s *CascadeSettings) { s.Subject.Reasoning = "high" },
 		"first max tokens":  func(s *CascadeSettings) { s.Subject.MaxTokens = 8192 },
 		"second stage off":  func(s *CascadeSettings) { s.Second = nil },
-		"second model":      func(s *CascadeSettings) { s.Second.Model = "deepseek/deepseek-v4-flash" },
+		"second model":      func(s *CascadeSettings) { s.Second.Model = secondStageDeepSeekModel },
 		"second reasoning":  func(s *CascadeSettings) { s.Second.Reasoning = "high" },
 		"second max tokens": func(s *CascadeSettings) { s.Second.MaxTokens = 8192 },
 	}

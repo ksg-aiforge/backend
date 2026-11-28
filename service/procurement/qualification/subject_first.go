@@ -1033,6 +1033,12 @@ var safeLatinTokens = map[string]bool{
 	"panasonic": true, "toshiba": true, "sony": true, "hikvision": true, "dahua": true, "apc": true, "eaton": true,
 }
 
+const (
+	vpsToken          = "vps"
+	ispdnAbbreviation = "ИСПДН"
+	smevAbbreviation  = "СМЭВ"
+)
+
 // shortSoftwareTokens are the only Latin words of 2-3 letters read as a sign of software (lower
 // case). Any other short Latin word of a name is a model or type code ("AA", "PL", "MS", "SN"):
 // codes of this kind made one third of the false hits on lots that are not software.
@@ -1045,7 +1051,7 @@ var shortSoftwareTokens = map[string]bool{
 	"ocr": true, "ecm": true, "dms": true, "mes": true, "wms": true, "pdm": true, "plm": true, "ssl": true,
 	"tls": true, "iis": true, "pgp": true, "ssh": true, "ftp": true, "lms": true, "bpm": true, "hrm": true,
 	"mdm": true, "iam": true, "waf": true, "ips": true, "ids": true, "soc": true, "etl": true, "apm": true,
-	"cms": true, "dwh": true, "ide": true, "jdk": true, "dns": true, "vdi": true, "vps": true, "rdp": true,
+	"cms": true, "dwh": true, "ide": true, "jdk": true, "dns": true, "vdi": true, vpsToken: true, "rdp": true,
 	"wps": true, "git": true, "aws": true, "vds": true, "iot": true, "pdf": true,
 }
 
@@ -1060,7 +1066,7 @@ var descriptionStrongLatin = map[string]bool{
 	"adobe": true, "autocad": true, "eset": true, "trueconf": true, "jira": true, "confluence": true,
 	"postgres": true, "linux": true, "ubuntu": true, "server": true, "cloud": true, "license": true,
 	"software": true, "saas": true, "kaspersky": true, "vipnet": true, "scada": true, "crm": true,
-	"erp": true, "sql": true, "vpn": true, "vps": true, "vds": true, "zoom": true, "android": true,
+	"erp": true, "sql": true, "vpn": true, vpsToken: true, "vds": true, "zoom": true, "android": true,
 	"aws": true, "git": true, "docker": true, "kubernetes": true,
 	"dicom": true, "pacs": true, "jacarta": true, "macroscop": true,
 	"maxpatrol": true, "zabbix": true, "moodle": true, "trassir": true, "revit": true, "arcgis": true,
@@ -1079,7 +1085,7 @@ var capitalITAbbreviations = map[string]bool{
 	"СКУД": true, "АСУТП": true, "ЛВС": true, "СКС": true, "ИИ": true, "ЦОД": true, "КЭП": true, "ЭЦП": true,
 	"УКЭП": true, "ЭДО": true, "СЭД": true, "ЕИС": true, "ГИС": true, "МИС": true, "АРМ": true, "АТС": true,
 	"ЭТП": true, "ЭБС": true, "СУФД": true, "СКЗИ": true, "ЕГАИС": true, "АИС": true, "ИС": true,
-	"ИСПДН": true, "СМЭВ": true, "ЕСИА": true, "СХД": true, "ККТ": true, "ЭДМ": true, "ИСУ": true,
+	ispdnAbbreviation: true, smevAbbreviation: true, "ЕСИА": true, "СХД": true, "ККТ": true, "ЭДМ": true, "ИСУ": true,
 	"ЕСМЭВ": true, "РИС": true, "РМИС": true, "ЕБС": true, "ЕИАС": true,
 	"ЕГИСЗ": true, "ИБ": true, "КИИ": true, "ЭБ": true, "ЕРП": true, "СБИС": true, "ФГИС": true, "ПК": true,
 }
@@ -1091,7 +1097,7 @@ var capitalITAbbreviations = map[string]bool{
 //nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
 var descriptionITAbbreviations = map[string]bool{
 	"ПО": true, "СЗИ": true, "СКЗИ": true, "СУБД": true, "САПР": true, "ЭЦП": true, "КЭП": true, "УКЭП": true,
-	"ЭДО": true, "СЭД": true, "ЕИС": true, "ЕГАИС": true, "СМЭВ": true, "ЕСИА": true, "ИСПДН": true,
+	"ЭДО": true, "СЭД": true, "ЕИС": true, "ЕГАИС": true, smevAbbreviation: true, "ЕСИА": true, ispdnAbbreviation: true,
 	"АИС": true, "ГИС": true, "ФГИС": true, "МИС": true, "ЭБС": true,
 }
 

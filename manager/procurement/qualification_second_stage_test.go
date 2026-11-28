@@ -68,7 +68,7 @@ func newSecondStage(calls *secondCalls, first, second stageAnswer, o secondOptio
 	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
 
 		if req.Criteria[0] == entities.QualificationSoftware {
-			calls.order = append(calls.order, "common")
+			calls.order = append(calls.order, pathCommon)
 			if o.common != nil {
 				return o.common(req), qualification.ModelUsage{}, nil
 			}
@@ -151,10 +151,10 @@ func TestSubjectSecondStageRules(t *testing.T) {
 			require.Equal(t, tc.wantVerdict, check.Verdict)
 			require.NotEqual(t, entities.QualificationModelError, check.ReasonCode)
 			require.NotEqual(t, entities.QualificationExcluded, got.State, "the second stage never excludes")
-			require.Equal(t, tc.wantCommon, calls.count("common") == 1,
+			require.Equal(t, tc.wantCommon, calls.count(pathCommon) == 1,
 				"a dispute goes to the common path with documents")
 			if tc.wantCommon {
-				require.Less(t, calls.index("second"), calls.index("common"),
+				require.Less(t, calls.index("second"), calls.index(pathCommon),
 					"the second stage runs before the common recheck")
 			}
 			if tc.wantDispute {
@@ -215,7 +215,7 @@ func TestSubjectSecondStageDisputeDropsTheFirstStageClaim(t *testing.T) {
 		answerWith(entities.QualificationNo, roofingName))
 	got, retry := m.qualifyUnit(t.Context(), roofingInput("9"), nil)
 	require.False(t, retry)
-	require.Equal(t, 1, calls.count("common"))
+	require.Equal(t, 1, calls.count(pathCommon))
 	check := got.Conditions[0]
 	require.Equal(t, entities.QualificationUnknown, check.Verdict)
 	require.Contains(t, check.Note, "Спор ступеней")
@@ -242,7 +242,7 @@ func TestSubjectSecondStageDisputeExcludesOnlyThroughACommonNo(t *testing.T) {
 		secondOptions{withSecond: true, extractor: extractor, common: commonNoByTitle})
 	got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
 	require.False(t, retry)
-	require.Equal(t, []string{"first", "second", "common"}, calls.order[:3])
+	require.Equal(t, []string{"first", "second", pathCommon}, calls.order[:3])
 	require.Equal(t, entities.QualificationNo, got.Conditions[0].Verdict)
 	require.Equal(t, entities.QualificationExcluded, got.State, "excluded by the common path, not by the second stage")
 
@@ -281,7 +281,7 @@ func TestSubjectSecondStageDisputeStaysUnknownWithUnreadDocuments(t *testing.T) 
 			require.Equal(t, 1, calls.count("second"))
 			require.NotEqual(t, entities.QualificationExcluded, got.State)
 			require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
-			require.Equal(t, 1, calls.count("common"))
+			require.Equal(t, 1, calls.count(pathCommon))
 		})
 	}
 }
@@ -297,7 +297,7 @@ func TestSubjectSecondStageKeepsTheQuoteRulesOfTheFirstStage(t *testing.T) {
 		require.False(t, retry)
 		require.Equal(t, 1, calls.count("second"))
 		require.Equal(t, entities.QualificationYes, got.Conditions[0].Verdict, "no accepted quote, no dispute")
-		require.Zero(t, calls.count("common"))
+		require.Zero(t, calls.count(pathCommon))
 	})
 	t.Run("a quote shorter than the floor is not accepted", func(t *testing.T) {
 		var calls secondCalls

@@ -12,8 +12,6 @@ import (
 	proxyv1 "git.limits.run/ksg/ai_forge/backend/gen/proxy/v1"
 )
 
-const secondTestModel = "deepseek/deepseek-v4-flash"
-
 func TestSubjectVerifierUsesOwnPromptSettingsAndSession(t *testing.T) {
 	var got *proxyv1.ChatRequest
 	handler := func(_ context.Context, r *proxyv1.ChatRequest) (*proxyv1.ChatResponse, error) {
@@ -21,11 +19,11 @@ func TestSubjectVerifierUsesOwnPromptSettingsAndSession(t *testing.T) {
 		response, err := subjectReply(
 			`{"software_subject":"yes","mixed":false,"reason":"лицензии","evidence":"Лицензия Альфа-Учёт"}`,
 		)(nil, r)
-		response.Model = secondTestModel
+		response.Model = secondStageDeepSeekModel
 		return response, err
 	}
 	settings := SubjectSettings{
-		Provider: ProviderOpenRouter, Model: secondTestModel, Reasoning: "low", MaxTokens: 2800,
+		Provider: ProviderOpenRouter, Model: secondStageDeepSeekModel, Reasoning: "low", MaxTokens: 2800,
 		CallTimeout: 40 * time.Second,
 	}
 	verifier, err := NewSubjectVerifier(testChatClient(t, handler), testKey, settings)
@@ -36,7 +34,7 @@ func TestSubjectVerifierUsesOwnPromptSettingsAndSession(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, findings, 1)
 	require.Equal(t, OriginSubjectFirst, findings[0].Origin, "same quote rules as the first stage")
-	require.Equal(t, secondTestModel, got.GetModel())
+	require.Equal(t, secondStageDeepSeekModel, got.GetModel())
 	require.Equal(t, strings.TrimSpace(subjectPrompt+"\n\n"+subjectSecondAddendum), got.GetMessages()[0].GetContent())
 	require.NotEqual(t, strings.TrimSpace(subjectPrompt), got.GetMessages()[0].GetContent())
 	require.Equal(t, proxyv1.ReasoningEffort_REASONING_EFFORT_LOW, got.GetReasoningEffort())
@@ -44,7 +42,7 @@ func TestSubjectVerifierUsesOwnPromptSettingsAndSession(t *testing.T) {
 	require.Equal(t, subjectSchema, got.GetResponseFormat().GetSchema()) //nolint:testifylint // byte equality
 
 	info := verifier.Info()
-	require.Equal(t, secondTestModel, info.Model)
+	require.Equal(t, secondStageDeepSeekModel, info.Model)
 	require.Equal(t, "low", info.Reasoning)
 	require.EqualValues(t, 2800, info.MaxTokens)
 	require.Equal(t, 40*time.Second, info.CallTimeout)
@@ -77,17 +75,17 @@ func TestSubjectVerifierAllowsOnlyOpenModelsThroughOpenRouter(t *testing.T) {
 	} {
 		require.Error(t, build(ProviderOpenRouter, model), model)
 	}
-	require.ErrorContains(t, build("anthropic", secondTestModel), "openrouter")
-	require.ErrorContains(t, build("", secondTestModel), "openrouter")
+	require.ErrorContains(t, build("anthropic", secondStageDeepSeekModel), "openrouter")
+	require.ErrorContains(t, build("", secondStageDeepSeekModel), "openrouter")
 
 	_, err := NewSubjectVerifier(testChatClient(t, subjectReply("")), "", SubjectSettings{
-		Provider: ProviderOpenRouter, Model: secondTestModel, Reasoning: "low", MaxTokens: 2800,
+		Provider: ProviderOpenRouter, Model: secondStageDeepSeekModel, Reasoning: "low", MaxTokens: 2800,
 	})
 	require.Error(t, err)
 
 	// the first stage keeps its narrower rule
 	_, err = NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey, SubjectSettings{
-		Provider: ProviderOpenRouter, Model: secondTestModel, Reasoning: "low", MaxTokens: 2800,
+		Provider: ProviderOpenRouter, Model: secondStageDeepSeekModel, Reasoning: "low", MaxTokens: 2800,
 	})
 	require.ErrorContains(t, err, "gpt-oss")
 }

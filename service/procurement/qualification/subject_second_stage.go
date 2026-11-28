@@ -16,12 +16,17 @@ import (
 //go:embed subject_second_stage_prompt.txt
 var subjectSecondAddendum string
 
+const (
+	gptOSS120BModel          = "openai/gpt-oss-120b"
+	secondStageDeepSeekModel = "deepseek/deepseek-v4-flash"
+)
+
 // openSubjectModels is the explicit list of verified open-weight models the second stage may run on.
 // Add a model only after its licence has been checked.
 // glm-5.3-flash: open weights, MIT licence (checked against the Hugging Face card on 28.11;
 // read the LICENSE file before enabling it).
 func openSubjectModels() []string {
-	return []string{"openai/gpt-oss-120b", "openai/gpt-oss-20b", "deepseek/deepseek-v4-flash", "z-ai/glm-5.3-flash"}
+	return []string{gptOSS120BModel, "openai/gpt-oss-20b", secondStageDeepSeekModel, "z-ai/glm-5.3-flash"}
 }
 
 // OpenSubjectModels returns the names of the verified open-weight models, for configuration errors.

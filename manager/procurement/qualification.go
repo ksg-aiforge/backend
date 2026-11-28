@@ -53,8 +53,11 @@ func markerAttrs(rejected string, finding qualification.ModelFinding, set qualif
 
 const subjectSecondDisputeNote = "Спор ступеней: первая ступень определила предмет как ПО, вторая нет."
 
-// pathCascadeCommon marks log records of a cascade lot that takes the common path.
-const pathCascadeCommon = "cascade-common"
+const (
+	pathCommon             = "common"
+	pathCascadeCommon      = "cascade-common"
+	qualificationNoVerdict = "none"
+)
 
 // Lease budget of the cascade. The lease is 10 minutes (work stops 20 s before it), a call takes
 // about 10 s but may take as long as its timeout, and one lot can need two calls (the short one and,
@@ -274,7 +277,7 @@ func (m *QualificationManager) assessEvidence(
 		if len(evidence.Fragments) == 0 {
 			continue
 		}
-		path := "common"
+		path := pathCommon
 		if cascade {
 			path = pathCascadeCommon
 		}
@@ -480,7 +483,7 @@ func (m *QualificationManager) assessSubject(
 	}
 	if len(findings) != 1 || findings[0].Code != check.Code {
 		m.log.InfoContext(ctx, "qualification subject usage",
-			append(attrs, slog.String("verdict", "none"), slog.Bool("fallback", true))...)
+			append(attrs, slog.String("verdict", qualificationNoVerdict), slog.Bool("fallback", true))...)
 		m.markSubjectPath(check, entities.QualificationSubjectFirst)
 		return m.recheckSubject(ctx, facts, index, key, common, request.Evidence)
 	}
@@ -556,7 +559,7 @@ func (m *QualificationManager) verifySubject(
 		slog.Any("cost_estimate", usage.CostEstimate), slog.Bool("cost_estimated", usage.CostEstimate != nil))
 	check := &facts.Conditions[index]
 	if err != nil || len(findings) != 1 || findings[0].Code != check.Code {
-		verdict := "none"
+		verdict := qualificationNoVerdict
 		if err != nil {
 			verdict = "error"
 		}
