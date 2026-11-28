@@ -21,8 +21,10 @@ import (
 	"git.limits.run/ksg/ai_forge/backend/pkg/health"
 	"git.limits.run/ksg/ai_forge/backend/pkg/metricserver"
 	appRuntime "git.limits.run/ksg/ai_forge/backend/pkg/runtime"
+	"git.limits.run/ksg/ai_forge/backend/pkg/s3"
 	transport "git.limits.run/ksg/ai_forge/backend/server"
 	storage "git.limits.run/ksg/ai_forge/backend/storage/cockroach"
+	s3Storage "git.limits.run/ksg/ai_forge/backend/storage/s3"
 
 	"git.limits.run/ksg/ai_forge/backend/cmd/ai-forge/app/agent"
 )
@@ -55,6 +57,13 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("loading tender read settings: %w", err)
 	}
+	var objects transport.TenderObjectReader
+	if config.S3 != nil {
+		objects, err = tenderObjectReader(config.S3)
+		if err != nil {
+			return err
+		}
+	}
 	database, err := cockroach.New(ctx, config.Cockroach, log)
 	if err != nil {
 		return fmt.Errorf("initializing transactional storage: %w", err)
@@ -73,7 +82,7 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 	}
 	log.InfoContext(ctx, "legacy tender analysis state reconciled")
 	reader := manager.NewTenderReadManager(store, settings)
-	service := transport.NewTenderServer(reader, nil)
+	service := transport.NewTenderServer(reader, objects, nil)
 	grpcServer := grpc.NewServer(
 		grpc.MaxRecvMsgSize(config.API.MaxReceiveBytes),
 		grpc.MaxSendMsgSize(config.API.MaxSendBytes),
@@ -124,6 +133,17 @@ func run(ctx context.Context, config *agent.Config, log *slog.Logger) error {
 		return fmt.Errorf("running tender API: %w", err)
 	}
 	return nil
+}
+
+func tenderObjectReader(config *s3.Config) (transport.TenderObjectReader, error) {
+	if config.AccessKeyIDFile == "" || config.SecretAccessKeyFile == "" {
+		return nil, errors.New("tender file storage requires S3 reader credential files")
+	}
+	client, err := s3.New(config)
+	if err != nil {
+		return nil, fmt.Errorf("configuring tender file storage: %w", err)
+	}
+	return s3Storage.NewProcurementReader(client), nil
 }
 
 type legacyTenderAnalysisReconciler interface {

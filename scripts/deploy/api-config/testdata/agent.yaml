@@ -16,6 +16,9 @@ cockroach:
   connMaxIdleTime: 4m
 
 s3:
+  endpoint: s3.example.invalid
+  bucket: ai-forge
+  useSsl: true
   accessKeyId: raw-s3-key-must-not-leak
   secretAccessKey: raw-s3-secret-must-not-leak
 

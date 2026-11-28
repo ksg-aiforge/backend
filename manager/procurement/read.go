@@ -37,6 +37,7 @@ type TenderReadStore interface {
 		entities.ProcurementFixtureSettings,
 		time.Time,
 	) (entities.ProcurementReadProcedure, bool, error)
+	ReadTenderFiles(context.Context, entities.ProcurementKey, string, string) ([]entities.TenderReadFile, error)
 	ReadTenderListPage(context.Context, entities.TenderListPageRequest) (entities.TenderListPage, error)
 	ReadTenderExportKeys(context.Context, entities.TenderListPageRequest) ([]entities.TenderListPageKey, error)
 	ReadTenderListPageProcedures(
@@ -185,8 +186,12 @@ type TenderCatalogMatch struct {
 }
 
 type TenderFile struct {
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	ID           string                      `json:"id,omitempty"`
+	Name         string                      `json:"name"`
+	URL          string                      `json:"url"`
+	OriginalHash string                      `json:"-"`
+	HasOriginal  bool                        `json:"-"`
+	PreviewState entities.TenderPreviewState `json:"previewState,omitempty"`
 }
 
 type TenderProposalRow struct {
@@ -414,9 +419,19 @@ func (m *TenderReadManager) Get(
 	var procedure entities.ProcurementReadProcedure
 	var found bool
 	var rows []entities.MatchState
+	var files []entities.TenderReadFile
+	var summary TenderSummary
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
 		procedure, found, err = m.store.ReadTenderProcedure(txCtx, key, m.settings, now)
 		if err != nil || !found {
+			return err
+		}
+		summary, found = tenderSummaryForLot(procedure, m.settings.QualificationVersion, lot, now)
+		if !found {
+			return nil
+		}
+		files, err = m.store.ReadTenderFiles(txCtx, key, lot, "")
+		if err != nil {
 			return err
 		}
 		version, scope := "", ""
@@ -455,10 +470,6 @@ func (m *TenderReadManager) Get(
 		return TenderDetail{}, false, nil
 	}
 
-	summary, ok := tenderSummaryForLot(procedure, m.settings.QualificationVersion, lot, now)
-	if !ok {
-		return TenderDetail{}, false, nil
-	}
 	match := MatchingResult{State: "not_started", Items: []MatchedItem{}}
 	if summary.Status != "processing" && len(rows) > 0 {
 		admission := admissionForLot(procedure.Admissions, lot)
@@ -478,7 +489,7 @@ func (m *TenderReadManager) Get(
 	return TenderDetail{
 		TenderSummary:   summary,
 		Items:           items,
-		Files:           tenderFiles(procedure.Card, lot),
+		Files:           tenderFiles(procedure.Card, lot, files),
 		Proposal:        proposal,
 		Comments:        []TenderFeedEntry{},
 		DecisionHistory: []TenderDecision{},
@@ -1103,15 +1114,6 @@ func tenderItems(card entities.ProcurementCard, lot string, result MatchingResul
 		items = append(items, view)
 	}
 	return items
-}
-
-func tenderFiles(card entities.ProcurementCard, lot string) []TenderFile {
-	fixture := fixtureFiles(card, lot)
-	files := make([]TenderFile, 0, len(fixture))
-	for _, file := range fixture {
-		files = append(files, TenderFile(file))
-	}
-	return files
 }
 
 func tenderProposal(id string, payment TenderPayment, result MatchingResult) (TenderProposal, error) {

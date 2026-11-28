@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"git.limits.run/ksg/ai_forge/backend/entities"
 	procurementv1 "git.limits.run/ksg/ai_forge/backend/gen/procurement/v1"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
 	"git.limits.run/ksg/ai_forge/backend/storage"
@@ -36,6 +37,17 @@ type tenderReader struct {
 	err        error
 	userName   string
 	exportRows []manager.TenderExportRow
+	files      map[string]entities.TenderReadFile
+}
+
+func (r *tenderReader) GetFile(
+	_ context.Context,
+	_ time.Time,
+	id, fileID string,
+) (entities.TenderReadFile, bool, error) {
+
+	file, ok := r.files[id+"/"+fileID]
+	return file, ok, r.err
 }
 
 func (r *tenderReader) List(
@@ -137,7 +149,7 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 }
 
 func TestListTendersWireOmitsDeprecatedTotalAndDecodesLegacy(t *testing.T) {
-	response, err := NewTenderServer(&tenderReader{}, nil).ListTenders(
+	response, err := NewTenderServer(&tenderReader{}, nil, nil).ListTenders(
 		t.Context(),
 		&procurementv1.ListTendersRequest{},
 	)
@@ -161,17 +173,21 @@ func TestListTendersWireOmitsDeprecatedTotalAndDecodesLegacy(t *testing.T) {
 }
 
 func TestTenderServerMapsOnlyInvalidPageTokenToInvalidArgument(t *testing.T) {
-	service := NewTenderServer(&tenderReader{err: fmt.Errorf("decoding cursor: %w", storage.ErrInvalidPageToken)}, nil)
+	service := NewTenderServer(
+		&tenderReader{err: fmt.Errorf("decoding cursor: %w", storage.ErrInvalidPageToken)},
+		nil,
+		nil,
+	)
 	_, err := service.ListTenders(t.Context(), &procurementv1.ListTendersRequest{})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 
-	service = NewTenderServer(&tenderReader{err: errors.New("database unavailable")}, nil)
+	service = NewTenderServer(&tenderReader{err: errors.New("database unavailable")}, nil, nil)
 	_, err = service.ListTenders(t.Context(), &procurementv1.ListTendersRequest{})
 	require.Equal(t, codes.Internal, status.Code(err))
 }
 
 func TestTenderServerOmitsEmptyNextPageToken(t *testing.T) {
-	response, err := NewTenderServer(&tenderReader{}, nil).ListTenders(
+	response, err := NewTenderServer(&tenderReader{}, nil, nil).ListTenders(
 		t.Context(),
 		&procurementv1.ListTendersRequest{},
 	)
@@ -210,8 +226,6 @@ func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {
 		{http.MethodGet, "/api/v1/catalog/items"},
 		{http.MethodGet, "/api/v1/catalog/items/SKU-1"},
 		{http.MethodPut, "/api/v1/tenders/id/files/file"},
-		{http.MethodGet, "/api/v1/tenders/id/files/file/preview.pdf"},
-		{http.MethodGet, "/api/v1/tenders/id/files/file/original"},
 		{http.MethodPost, "/api/v1/tenders/id/decision"},
 		{http.MethodGet, "/api/v1/tenders/id/transitions"},
 		{http.MethodPost, "/api/v1/tenders/id/reanalyze"},
@@ -256,7 +270,7 @@ func TestTenderHandlerServesNativeGRPCOverSameH2CListener(t *testing.T) {
 		Proposal: manager.TenderProposal{System: manager.TenderProposalDraft{Rows: []manager.TenderProposalRow{}}},
 		Comments: []manager.TenderFeedEntry{}, DecisionHistory: []manager.TenderDecision{}, Now: now,
 	}}
-	service := NewTenderServer(reader, func() time.Time { return now })
+	service := NewTenderServer(reader, nil, func() time.Time { return now })
 	grpcServer := grpc.NewServer()
 	procurementv1.RegisterTenderAPIServer(grpcServer, service)
 	handler, err := NewHandler(t.Context(), service, grpcServer, nil, "Менеджер")
@@ -295,7 +309,7 @@ func TestTenderHandlerCarriesTenThousandRowsWithinClientTimeout(t *testing.T) {
 	reader := &tenderReader{list: manager.TenderReadResult{
 		Items: items, UpdatedAt: now, Sources: []manager.TenderSourceStatus{}, Now: now,
 	}}
-	service := NewTenderServer(reader, func() time.Time { return now })
+	service := NewTenderServer(reader, nil, func() time.Time { return now })
 	grpcServer := grpc.NewServer(grpc.MaxSendMsgSize(64 << 20))
 	procurementv1.RegisterTenderAPIServer(grpcServer, service)
 	handler, err := NewHandler(t.Context(), service, grpcServer, nil, "Менеджер")
@@ -325,7 +339,7 @@ func TestTenderHandlerCarriesTenThousandRowsWithinClientTimeout(t *testing.T) {
 
 func testTenderHandler(t *testing.T, reader *tenderReader, now time.Time) (*TenderServer, http.Handler) {
 	t.Helper()
-	service := NewTenderServer(reader, func() time.Time { return now })
+	service := NewTenderServer(reader, nil, func() time.Time { return now })
 	grpcServer := grpc.NewServer()
 	procurementv1.RegisterTenderAPIServer(grpcServer, service)
 	handler, err := NewHandler(

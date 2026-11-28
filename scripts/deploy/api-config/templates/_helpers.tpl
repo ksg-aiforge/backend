@@ -26,6 +26,15 @@ cockroach:
   connMaxIdleTime: {{ . | quote }}
 {{- end }}
 
+{{- with .Values.s3 }}
+s3:
+  endpoint: {{ required "s3.endpoint is required" .endpoint | quote }}
+  bucket: {{ required "s3.bucket is required" .bucket | quote }}
+  useSsl: {{ default false .useSsl }}
+  accessKeyIdFile: /var/run/ai-forge/procurement-s3/accessKeyId
+  secretAccessKeyFile: /var/run/ai-forge/procurement-s3/secretAccessKey
+{{- end }}
+
 api:
   address: :8080
   allowedOrigins:

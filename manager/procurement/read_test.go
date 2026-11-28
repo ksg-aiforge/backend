@@ -23,6 +23,16 @@ type tenderReadStore struct {
 	listScope    string
 }
 
+func (*tenderReadStore) ReadTenderFiles(
+	context.Context,
+	entities.ProcurementKey,
+	string,
+	string,
+) ([]entities.TenderReadFile, error) {
+
+	return nil, nil
+}
+
 func (s *tenderReadStore) RunInReadTx(ctx context.Context, fn func(context.Context) error) error {
 	return fn(ctx)
 }
