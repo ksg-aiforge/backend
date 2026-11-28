@@ -180,7 +180,7 @@ func compileStages(configs map[string]StageConfig) (map[string]modelStage, strin
 			return nil, "", err
 		}
 		stageRules := map[string]string{
-			ExtractStage: "converter-markdown-v1/structural-lines-v2/evidence-v7-article-not-compatible-unit-classes",
+			ExtractStage: "converter-markdown-v1/structural-lines-v2/evidence-v8-ambiguous-article-stops-row-unit-classes",
 			QueryStage:   "query-validator-v1",
 			SelectStage:  "quote-and-catalog-validator-v5-tier-bounds-whole-quantity",
 		}

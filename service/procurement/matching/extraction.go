@@ -673,14 +673,20 @@ func acceptExtraction(src []Source, out *Extraction) error {
 		return errors.New("required source not covered")
 	}
 	pruneFacts(src[0].ID, out, rows, index)
-	for _, l := range out.Rows {
+	for i, l := range out.Rows {
 		has := slices.ContainsFunc(out.Facts, func(f Fact) bool {
 			return f.Target == l.Ref && (f.Field == productField || f.Field == skuField || f.Field == otherField)
 		})
 		if !has {
 			return errors.New("row without product facts")
 		}
-		if err := checkArticle(l, out.Facts, index[l.Sources[0]]); err != nil {
+		switch err := checkArticle(l, out.Facts, index[l.Sources[0]]); {
+		case errors.Is(err, errAmbiguousArticle):
+			out.Rows[i].Questions = append(
+				out.Rows[i].Questions,
+				"В тексте позиции несколько артикулов, выбор не подтверждён",
+			)
+		case err != nil:
 			return err
 		}
 	}
@@ -1002,10 +1008,8 @@ func checkArticle(l Line, facts []Fact, first Source) error {
 	if card && len(named) == 0 {
 		// The name has no article: the product article may stand anywhere in the text, but an
 		// article that is only mentioned as compatible or replaced is not the product.
-		for _, v := range skus {
-			if mentionedAsCompatible(first.Text, v) {
-				return errors.New("article differs from the source article")
-			}
+		if distinctArticles(first.Text) > 1 {
+			return errAmbiguousArticle
 		}
 		return nil
 	}
@@ -1062,26 +1066,14 @@ func articleTokens(text string) []string {
 	return out
 }
 
-var compatibleMarker = regexp.MustCompile(
-	`(?i)(совместим|взамен|вместо|заменя|замена|compatible|replaces)[^,;.()]{0,40}$`,
-)
+// errAmbiguousArticle marks a position whose text names several different articles while
+// its name names none: which one is the product is not confirmed, so only that row stops.
+var errAmbiguousArticle = errors.New("several articles in the position text")
 
-// mentionedAsCompatible reports that every occurrence of the article in the text follows a
-// compatibility or replacement marker, so it names another product rather than this one.
-func mentionedAsCompatible(text, article string) bool {
-	found, plain := false, false
-	lower, needle := strings.ToLower(text), strings.ToLower(strings.TrimSpace(article))
-	for from := 0; ; {
-		i := strings.Index(lower[from:], needle)
-		if i < 0 {
-			break
-		}
-		at := from + i
-		found = true
-		if !compatibleMarker.MatchString(text[:at]) {
-			plain = true
-		}
-		from = at + len(needle)
+func distinctArticles(text string) int {
+	seen := map[string]bool{}
+	for _, token := range articleTokens(text) {
+		seen[squash(token)] = true
 	}
-	return found && !plain
+	return len(seen)
 }

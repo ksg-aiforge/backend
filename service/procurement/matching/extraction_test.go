@@ -663,42 +663,6 @@ func TestProductVersionIsNotAnArticle(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestArticleInTheDescriptionMustBeTheFirstOneWhenTheNameHasNone(t *testing.T) {
-	const name, description = "Kaspersky Endpoint Security Стандартный", "артикул KL4863RAWFR, совместим с KS-301"
-	const raw = name + " " + description
-	var in entities.QualificationInput
-	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(
-		name,
-	) + `,"description":` + strconv.Quote(
-		description,
-	) +
-		`,"quantity":"5","unit":"шт"}]}]},"cardVersion":"v1"}`
-	require.NoError(t, json.Unmarshal([]byte(card), &in))
-	answer := func(sku string) string {
-		return `{"rows":[{"anchor":"c1-1","number":"","raw":"` + raw + `","row_ref":"c1-1#1","source_ids":["c1-1"]}],"facts":[` +
-			`{"target":"c1-1#1","field":"sku","value":"` + sku + `","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"` + sku + `"}]}` +
-			`],"unresolved":[],"non_product_sources":[]}`
-	}
-	set, err := ExtractLines(
-		context.Background(),
-		entities.MatchClaim{},
-		in,
-		nil,
-		&scriptedModel{answers: []string{answer("KL4863RAWFR")}},
-	)
-	require.NoError(t, err)
-	require.Equal(t, "KL4863RAWFR", set.Lines[0].Value(skuField))
-	_, err = ExtractLines(
-		context.Background(),
-		entities.MatchClaim{},
-		in,
-		nil,
-		&scriptedModel{answers: []string{answer("KS-301")}},
-	)
-	var se *StageError
-	require.ErrorAs(t, err, &se, "the compatibility article of the description is not the product article")
-}
-
 func TestSplitRowsAgreeWithTheCardUnitInAnySpelling(t *testing.T) {
 	const text = "Лицензия Kaspersky KL4050RAQFR партии 20 шт, 30 шт"
 	var in entities.QualificationInput
@@ -736,9 +700,49 @@ func TestSplitRowsAgreeWithTheCardUnitInAnySpelling(t *testing.T) {
 	}
 }
 
-func TestTechnicalTokenBeforeTheArticleIsNotTheProductArticle(t *testing.T) {
-	const name, description = "Kaspersky Endpoint Security Стандартный", "Поддержка AES-256, артикул KL4863RAWFR"
-	const raw = name + " " + description
+func TestSpelledOutUnitsKeepTheirClass(t *testing.T) {
+	require.Equal(t, normalUnit("шт"), normalUnit("усл. ед."))
+	require.Equal(t, normalUnit("Штука"), normalUnit("Условная единица"))
+	require.NotEqual(t, normalUnit("шт"), normalUnit("узлов"))
+}
+
+// An article stands only in the description: several different ones make the choice
+// unconfirmed, so the row stops with a question; it never fails the whole purchase.
+func TestSeveralArticlesInTheTextOfAPositionStopOnlyThatRow(t *testing.T) {
+	const name = "Kaspersky Endpoint Security Стандартный"
+	for _, description := range []string{
+		"артикул KL4863RAWFR, совместим с KS-301",
+		"совместим с KS-100, KS-301; артикул KL4863RAWFR",
+		"Поддержка AES-256, артикул KL4863RAWFR",
+		"аналог KS-301, артикул KL4863RAWFR",
+	} {
+		raw := name + " " + description
+		var in entities.QualificationInput
+		card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(
+			name,
+		) + `,"description":` + strconv.Quote(
+			description,
+		) +
+			`,"quantity":"5","unit":"шт"}]}]},"cardVersion":"v1"}`
+		require.NoError(t, json.Unmarshal([]byte(card), &in))
+		answer := `{"rows":[{"anchor":"c1-1","number":"","raw":"` + raw + `","row_ref":"c1-1#1","source_ids":["c1-1"]}],"facts":[` +
+			`{"target":"c1-1#1","field":"sku","value":"KL4863RAWFR","qualifier":"exact","action":"stated","evidence":[{"id":"c1-1","quote":"KL4863RAWFR"}]}` +
+			`],"unresolved":[],"non_product_sources":[]}`
+		set, err := ExtractLines(
+			context.Background(),
+			entities.MatchClaim{},
+			in,
+			nil,
+			&scriptedModel{answers: []string{answer}},
+		)
+		require.NoError(t, err, description)
+		require.NotEmpty(t, set.Lines[0].Questions, description)
+	}
+}
+
+func TestOneArticleInTheDescriptionIsAccepted(t *testing.T) {
+	const name, description = "Kaspersky Endpoint Security Стандартный", "артикул KL4863RAWFR"
+	raw := name + " " + description
 	var in entities.QualificationInput
 	card := `{"card":{"lots":[{"id":"L1","items":[{"id":"i1","name":` + strconv.Quote(
 		name,
@@ -757,12 +761,7 @@ func TestTechnicalTokenBeforeTheArticleIsNotTheProductArticle(t *testing.T) {
 		nil,
 		&scriptedModel{answers: []string{answer}},
 	)
-	require.NoError(t, err, "a specification token such as AES-256 must not make the real article a mismatch")
+	require.NoError(t, err)
+	require.Empty(t, set.Lines[0].Questions)
 	require.Equal(t, "KL4863RAWFR", set.Lines[0].Value(skuField))
-}
-
-func TestSpelledOutUnitsKeepTheirClass(t *testing.T) {
-	require.Equal(t, normalUnit("шт"), normalUnit("усл. ед."))
-	require.Equal(t, normalUnit("Штука"), normalUnit("Условная единица"))
-	require.NotEqual(t, normalUnit("шт"), normalUnit("узлов"))
 }
