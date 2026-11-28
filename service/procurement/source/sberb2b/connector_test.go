@@ -125,3 +125,75 @@ func TestSberSupportsCurrentAndLegacyAttachmentFields(t *testing.T) {
 		{ID: "legacy", Name: "Legacy.pdf", URL: server.URL + "/public/legacy"},
 	}, card.Record.Files)
 }
+
+func TestSberKeepsCategories(t *testing.T) {
+	handler := http.NewServeMux()
+	handler.HandleFunc("GET /needs/27444124", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<need-for-public-page :need="{&quot;number&quot;:27444124,
+			&quot;name&quot;:&quot;Test lamps&quot;,&quot;without_start_price&quot;:true,
+			&quot;categories&quot;:[{&quot;name&quot;:&quot;Фонарь ручной&quot;,&quot;id&quot;:&quot;fe261bf9-3ef6-472d-9097-b8729f76e832&quot;},
+			{&quot;name&quot;:&quot;Батарейки&quot;,&quot;id&quot;:&quot;aa&quot;}],
+			&quot;need_condition&quot;:{&quot;total_price&quot;:0}}"></need-for-public-page>`))
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key: entities.ProcurementKey{Source: ID, ExternalID: "27444124"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "Фонарь ручной; Батарейки", card.Record.Properties["categories"])
+}
+
+func TestSberOmitsEmptyCategories(t *testing.T) {
+	handler := http.NewServeMux()
+	handler.HandleFunc("GET /needs/1", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<need-for-public-page :need="{&quot;number&quot;:1,&quot;name&quot;:&quot;T&quot;,
+			&quot;categories&quot;:[],&quot;need_condition&quot;:{}}"></need-for-public-page>`))
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+		Key: entities.ProcurementKey{Source: ID, ExternalID: "1"},
+	})
+	require.NoError(t, err)
+	require.NotContains(t, card.Record.Properties, "categories")
+}
+
+func TestSberToleratesUnusualCategories(t *testing.T) {
+	cases := map[string]string{
+		`[{&quot;name&quot;:&quot;A;B&quot;},{&quot;name&quot;:&quot;C&quot;}]`:                                  "A\\;B; C",
+		`[{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot; B &quot;}]`: "A; B",
+		`[&quot;A&quot;,{&quot;name&quot;:&quot;B&quot;},7,null,{&quot;name&quot;:5}]`:                           "A; B",
+		`{&quot;name&quot;:&quot;A&quot;}`:                                                                       "",
+		`&quot;A&quot;`:                                                                                          "",
+		`null`:                                                                                                   "",
+	}
+	for categories, want := range cases {
+		handler := http.NewServeMux()
+		handler.HandleFunc("GET /needs/9", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`<need-for-public-page :need="{&quot;number&quot;:9,&quot;name&quot;:&quot;T&quot;,` +
+				`&quot;categories&quot;:` + categories + `,&quot;need_condition&quot;:{}}"></need-for-public-page>`))
+		})
+		server := httptest.NewServer(handler)
+		endpoint, err := url.Parse(server.URL)
+		require.NoError(t, err)
+
+		card, err := New(server.Client(), endpoint).Card(t.Context(), source.CardQuery{
+			Key: entities.ProcurementKey{Source: ID, ExternalID: "9"},
+		})
+		server.Close()
+		require.NoError(t, err, categories)
+		require.Equal(t, "T", card.Record.Title)
+		if want == "" {
+			require.NotContains(t, card.Record.Properties, "categories", categories)
+		} else {
+			require.Equal(t, want, card.Record.Properties["categories"], categories)
+		}
+	}
+}

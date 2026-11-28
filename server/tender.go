@@ -22,6 +22,7 @@ import (
 type TenderReader interface {
 	ExportRows(context.Context, time.Time, manager.TenderReadQuery) ([]manager.TenderExportRow, error)
 	List(context.Context, time.Time, manager.TenderReadQuery) (manager.TenderReadResult, error)
+	Count(context.Context, time.Time, manager.TenderReadQuery) (int32, error)
 	Get(context.Context, time.Time, string) (manager.TenderDetail, bool, error)
 	GetFile(context.Context, time.Time, string, string) (entities.TenderReadFile, bool, error)
 	ListComments(context.Context, time.Time, string) ([]manager.TenderFeedEntry, bool, error)
@@ -41,6 +42,22 @@ func NewTenderServer(reader TenderReader, objects TenderObjectReader, now func()
 		now = time.Now
 	}
 	return &TenderServer{reader: reader, objects: objects, now: now}
+}
+
+func (s *TenderServer) CountTenders(
+	ctx context.Context,
+	request *procurementv1.CountTendersRequest,
+) (*procurementv1.CountTendersResponse, error) {
+
+	query, err := tenderCountQuery(request)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	total, err := s.reader.Count(ctx, s.now().UTC(), query)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "counting tenders")
+	}
+	return &procurementv1.CountTendersResponse{Total: total}, nil
 }
 
 func (s *TenderServer) Ping(
@@ -180,6 +197,23 @@ func tenderReadQuery(request *procurementv1.ListTendersRequest) (manager.TenderR
 		}
 		query.Sort = manager.TenderSort{Key: key, Direction: direction}
 	}
+	return query, nil
+}
+
+func tenderCountQuery(request *procurementv1.CountTendersRequest) (manager.TenderReadQuery, error) {
+	if request == nil {
+		request = &procurementv1.CountTendersRequest{}
+	}
+	query, err := tenderReadQuery(&procurementv1.ListTendersRequest{
+		Q: request.GetQ(), Source: request.GetSource(), Status: request.GetStatus(), Score: request.GetScore(),
+		Vendor: request.GetVendor(), DeadlineFrom: request.GetDeadlineFrom(), DeadlineTo: request.GetDeadlineTo(),
+		NmcMin: request.NmcMin, NmcMax: request.NmcMax, IncludeArchived: request.GetIncludeArchived(),
+	})
+	if err != nil {
+		return manager.TenderReadQuery{}, err
+	}
+	query.Page, query.PageSize, query.PageToken = 0, 0, ""
+	query.Sort = manager.TenderSort{}
 	return query, nil
 }
 

@@ -88,13 +88,6 @@ case "$1 $2" in
       exit 1
     fi
     ;;
-  'get --raw')
-    [[ ${HEALTH_READY:-true} != false ]] || exit 1
-    if [[ ${HEALTH_READY:-true} == retry ]]; then
-      [[ $(grep -c '^get --raw ' "$API_RELEASE_TEST_FIXTURE/kubectl.calls") == 2 ]] || exit 1
-    fi
-    printf '%s\n' "${HEALTH_BODY:-ok}"
-    ;;
   'get ingress')
     jq -n \
       --arg host "${LIVE_HOST:-api.softline.ksg.rocks}" \
@@ -109,10 +102,21 @@ case "$1 $2" in
     ;;
 esac
 MOCK
+cat >"$fixture/bin/wget" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == "-qO- http://ai-forge-api.ai-forge.svc.cluster.local:8081/health/ready" ]]
+printf '%s\n' "$*" >>"$API_RELEASE_TEST_FIXTURE/wget.calls"
+[[ ${HEALTH_READY:-true} != false ]] || exit 1
+if [[ ${HEALTH_READY:-true} == retry ]]; then
+  [[ $(wc -l <"$API_RELEASE_TEST_FIXTURE/wget.calls") == 2 ]] || exit 1
+fi
+printf '%s\n' "${HEALTH_BODY:-ok}"
+MOCK
 cat >"$fixture/bin/timeout" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$1 $2" == "10 kubectl" ]]
+[[ "$1 $2" == "10 wget" ]]
 printf '%s\n' "$*" >>"$API_RELEASE_TEST_FIXTURE/timeout.calls"
 shift
 exec "$@"
@@ -121,11 +125,11 @@ cat >"$fixture/bin/sleep" <<'MOCK'
 #!/usr/bin/env bash
 [[ $1 == 10 ]]
 MOCK
-chmod +x "$fixture/bin/git" "$fixture/bin/helm" "$fixture/bin/kubectl" "$fixture/bin/sleep" "$fixture/bin/timeout"
+chmod +x "$fixture/bin/git" "$fixture/bin/helm" "$fixture/bin/kubectl" "$fixture/bin/sleep" "$fixture/bin/timeout" "$fixture/bin/wget"
 
 run() { (cd -- "$fixture" && bash "$script"); }
 no_helm_call() { [[ ! -s "$fixture/helm.calls" ]]; }
-reset_calls() { : >"$fixture/helm.calls"; : >"$fixture/kubectl.calls"; }
+reset_calls() { : >"$fixture/helm.calls"; : >"$fixture/kubectl.calls"; : >"$fixture/wget.calls"; }
 
 reset_calls
 run
@@ -136,7 +140,7 @@ if grep -Fq -- "--set-string image.tag=$DOCKER_TAG@" "$fixture/helm.calls"; then
 grep -Fq -- "--set-string volumes[0].configMap.name=$API_CONFIG_NAME" "$fixture/helm.calls"
 grep -Fq -- "--set-string volumes[2].configMap.name=$PLATFORM_CONFIG_NAME" "$fixture/helm.calls"
 grep -Fqx 'rollout status deployment/ai-forge-api --timeout=5m' "$fixture/kubectl.calls"
-grep -Fqx '10 kubectl --namespace ai-forge get --raw /api/v1/namespaces/ai-forge/services/ai-forge-api:health/proxy/health/ready' "$fixture/timeout.calls"
+grep -Fqx '10 wget -qO- http://ai-forge-api.ai-forge.svc.cluster.local:8081/health/ready' "$fixture/timeout.calls"
 
 reset_calls
 if PLATFORM_CONFIG_NAME= run; then exit 1; fi
@@ -167,7 +171,7 @@ if HEALTH_BODY=unexpected run; then exit 1; fi
 
 reset_calls
 HEALTH_READY=retry run
-[[ $(grep -c '^get --raw ' "$fixture/kubectl.calls") == 2 ]]
+[[ $(wc -l <"$fixture/wget.calls") == 2 ]]
 
 python3 - "$root/.gitlab-ci.yml" <<'PYTHON'
 import sys

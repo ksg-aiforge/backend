@@ -140,6 +140,24 @@ func (s *Storage) ReadTenderListPage(
 	return result, nil
 }
 
+func (s *Storage) CountTenderList(
+	ctx context.Context,
+	request entities.TenderListPageRequest,
+) (int64, error) {
+
+	query, args := tenderListCountSQL(request)
+	var total int64
+	if err := s.connection(ctx).GetContext(ctx, &total, sqlx.Rebind(sqlx.DOLLAR, query), args...); err != nil {
+		return 0, fmt.Errorf("counting tender list: %w", err)
+	}
+	return total, nil
+}
+
+func tenderListCountSQL(request entities.TenderListPageRequest) (string, []any) {
+	filters, args := tenderListProjectionFiltersSQL(request)
+	return "SELECT count(*) FROM procurement_list_unit WHERE list_visible" + filters, args
+}
+
 func tenderListPageSQL(request entities.TenderListPageRequest) (string, []any) {
 	return buildTenderListPageSQL(request, nil)
 }

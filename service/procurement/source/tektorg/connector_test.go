@@ -96,3 +96,35 @@ func TestAmbiguousZeroPrice(t *testing.T) {
 	require.Nil(t, card.Price)
 	require.Nil(t, card.Lots[0].Price)
 }
+
+func TestLotUnitsBecomeItems(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/market-units.xml")
+	require.NoError(t, err)
+	decoded, err := decodeResponse(fixture)
+	require.NoError(t, err)
+
+	card, err := decoded.Procedures[0].record()
+	require.NoError(t, err)
+	require.Len(t, card.Lots, 1)
+	items := card.Lots[0].Items
+	require.Len(t, items, 2)
+	require.Equal(t, "Рукав пожарный напорный 77мм 1,6 МПа с головками ГР-80 (скатка 20м)", items[0].Name)
+	require.Equal(t, "22.19.30.137", items[0].OKPD2)
+	require.Equal(t, "шт", items[0].Unit)
+	require.Equal(t, "964067-1", items[0].ID)
+	require.Equal(t, "964067-2", items[1].ID)
+	require.NotNil(t, items[0].Quantity)
+	require.Equal(t, "18", *items[0].Quantity)
+	require.Equal(t, "50", *items[1].Quantity)
+}
+
+func TestUnitNameByOKEI(t *testing.T) {
+	require.Equal(t, "кг", unitName("166"))
+	require.Equal(t, "м²", unitName("055"))
+	require.Equal(t, "усл. ед.", unitName(" 876 "))
+	require.Equal(t, "пог. м", unitName("018"))
+	require.Equal(t, "ед.", unitName("642"))
+	require.Equal(t, "тыс. шт", unitName("798"))
+	require.Equal(t, "ОКЕИ 999", unitName("999"))
+	require.Empty(t, unitName(""))
+}
