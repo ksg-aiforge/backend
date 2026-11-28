@@ -391,7 +391,9 @@ func TestInvalidCursorIsRejected(t *testing.T) {
 	require.Empty(t, registry.requests)
 }
 
-func TestDayTailKeepsNewestFirstOrder(t *testing.T) {
+// The manager switches its newest-first early stop off for good at the first row newer than the previous
+// one (publicationOrder.reached), so the connector must not return repeats or rows out of order.
+func TestDaySlicingNeverReturnsRowsNewerThanPreviousOnes(t *testing.T) {
 	connector, _ := newRegistry(t, map[string]int{"27.11.2026..27.11.2026": 1170})
 	query := source.ListQuery{
 		Mode: entities.ProcurementPollIncremental,
@@ -404,9 +406,7 @@ func TestDayTailKeepsNewestFirstOrder(t *testing.T) {
 		page, err := connector.List(t.Context(), query)
 		require.NoError(t, err)
 		for _, row := range page.Observations {
-			if seen[row.Number] {
-				continue
-			}
+			require.False(t, seen[row.Number], "row %s was returned twice", row.Number)
 			seen[row.Number] = true
 			require.NotNil(t, row.PublishedAt)
 			if previous != nil {

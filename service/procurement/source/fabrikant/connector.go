@@ -137,6 +137,9 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 	}
 	// The registry shows at most registryMaxRows rows per window, so a larger window is read day by day.
 	if first, ok := c.firstDay(query); ok && position.page == 1 && c.total(ctx, root, position.page) > registryMaxRows {
+		// The day-by-day read starts with the newest day again, so this page is not handed out twice;
+		// the raw page is still stored.
+		result.Observations = nil
 		result.NextCursor = cursor{day: first, dir: dirDesc, page: 1}.String()
 		return result, nil
 	}
@@ -155,9 +158,10 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 // with more than registryMaxRows rows, the previous day, or the end of the window.
 //
 // The tail (the oldest rows of the day) is read through the ascending order, from its last page down to the
-// first, with the rows of each page reversed. The whole poll therefore stays newest-first, which keeps the
-// manager's stop at the publication cutoff correct: it can never fire before the rows newer than the cutoff
-// have been read.
+// first, with the rows of each page reversed, and the rows the descending pages already returned are dropped.
+// The poll therefore stays newest-first without repeats. The manager turns its newest-first early stop off
+// for good at the first row newer than the previous one, which would make the oldest day of the window be
+// read to the end; a repeat or an out-of-order row is exactly such a row.
 func (c *Connector) dayPage(
 	ctx context.Context, query source.ListQuery, position cursor, root *html.Node, result source.ListPage, empty bool,
 ) (source.ListPage, error) {
@@ -172,7 +176,7 @@ func (c *Connector) dayPage(
 		finished = last || position.page >= registryMaxPages
 		if position.dir == dirAsc {
 			finished = position.page <= 1
-			slices.Reverse(result.Observations)
+			result.Observations = ascendingTail(result.Observations, position.page, total)
 		}
 	}
 	switch {
@@ -196,6 +200,17 @@ func (c *Connector) dayPage(
 	}
 
 	return result, nil
+}
+
+// ascendingTail drops the rows of an ascending page that the first registryMaxRows descending rows already
+// returned and puts the rest in newest-first order. A growing total only moves old rows further away from the
+// newest end, so every dropped row has been returned before.
+func ascendingTail(rows []entities.ProcurementSummary, page, total int) []entities.ProcurementSummary {
+	keep := min(max(total-registryMaxRows-(page-1)*registryPageSize, 0), len(rows))
+	rows = slices.Clone(rows[:keep])
+	slices.Reverse(rows)
+
+	return rows
 }
 
 // ascendingPages is the number of ascending pages that hold the rows the descending pages cannot reach.
