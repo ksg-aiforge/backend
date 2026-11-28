@@ -100,7 +100,7 @@ func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings Ne
 	if err != nil {
 		return nil, err
 	}
-	version := qualificationVersion(settings, model, effort)
+	version := commonVersion(settings, model, effort)
 
 	return &NeuralProxy{
 		client:      client,
@@ -114,17 +114,61 @@ func NewNeuralProxy(client proxyv1.NeuralProxyAPIClient, key string, settings Ne
 	}, nil
 }
 
-// PipelineVersion lets a result reader verify admission without opening a model connection.
-func PipelineVersion(s NeuralSettings) (string, error) {
-	effort, err := reasoningEffort(s.Reasoning)
+// CascadeSettings is everything that decides what a stored qualification result means: the common
+// path and the two short subject stages. Subject nil means the cascade is off; Second without Subject
+// is refused. Prices and call timeouts are not part of the version.
+type CascadeSettings struct {
+	Common  NeuralSettings
+	Subject *SubjectSettings
+	Second  *SubjectSettings
+}
+
+const (
+	// pipelineTag changes with the rules of the whole pipeline; rules-v8 was the common path alone.
+	pipelineTag = "rules-v9"
+	// cascadeLogic marks the logic that joins the stages (how a verdict of a stage is used, the
+	// lot limit); change it when that logic changes and stored results must be recomputed.
+	cascadeLogic = "cascade-v1"
+	// CascadeMaxLots is the largest number of lots a procurement may have to go through the short
+	// stages: a bigger one keeps the common path for the lease budget.
+	CascadeMaxLots = 4
+
+	stageOff = "off"
+	// commonIdentityTag is the legacy tag of the common path identity. It keeps the NeuralProxy
+	// session, and so its prompt cache, unchanged: the common path itself did not change in rules-v9.
+	commonIdentityTag = "rules-v8"
+)
+
+// PipelineVersion lets the agent and every result reader agree on the version of a stored result
+// without opening a model connection: the common path, the first and the second stage.
+func PipelineVersion(s CascadeSettings) (string, error) {
+	effort, err := reasoningEffort(s.Common.Reasoning)
 	if err != nil {
 		return "", err
 	}
-	return qualificationVersion(s, strings.TrimSpace(s.Model), effort), nil
+	first, second := stageOff, stageOff
+	if s.Second != nil && s.Subject == nil {
+		return "", errors.New("the second subject stage needs the first one")
+	}
+	if s.Subject != nil {
+		if first, err = SubjectVersion(*s.Subject); err != nil {
+			return "", err
+		}
+	}
+	if s.Second != nil {
+		if second, err = SecondStageVersion(*s.Second); err != nil {
+			return "", err
+		}
+	}
+	common := commonVersion(s.Common, strings.TrimSpace(s.Common.Model), effort)
+	return fingerprintNeuralSettings(fmt.Sprintf("%s\x00%s\x00%d\x00common=%s\x00first=%s\x00second=%s",
+		pipelineTag, cascadeLogic, CascadeMaxLots, common, first, second)), nil
 }
-func qualificationVersion(settings NeuralSettings, model string, effort proxyv1.ReasoningEffort) string {
-	identity := fmt.Sprintf("rules-v8\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
-		documentSourceVersion, settings.Provider, model, effort, settings.MaxTokens, prompt, findingsSchema)
+
+func commonVersion(settings NeuralSettings, model string, effort proxyv1.ReasoningEffort) string {
+	identity := fmt.Sprintf("%s\x00neural-proxy-v1\x00%s\x00%s\x00%q\x00%d\x00%d\x00%s\x00%s",
+		commonIdentityTag, documentSourceVersion, settings.Provider, model, effort,
+		settings.MaxTokens, prompt, findingsSchema)
 	return fingerprintNeuralSettings(identity)
 }
 

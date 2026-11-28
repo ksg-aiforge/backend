@@ -41,8 +41,8 @@ func TestReadFixturesAcceptanceData(t *testing.T) {
 	_, err = store.saveCardVersion(ctx, key, card, version, payload)
 	require.NoError(t, err)
 
-	qualificationVersion, err := qualification.PipelineVersion(qualification.NeuralSettings{
-		Provider: "openrouter", Model: "fixture-model", Reasoning: "off",
+	qualificationVersion, err := qualification.PipelineVersion(qualification.CascadeSettings{
+		Common: qualification.NeuralSettings{Provider: "openrouter", Model: "fixture-model", Reasoning: "off"},
 	})
 	require.NoError(t, err)
 	stages := map[string]matching.StageConfig{}

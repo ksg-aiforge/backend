@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"regexp"
 	"slices"
 	"strings"
@@ -95,31 +94,60 @@ func NewSubjectClassifier(
 	client proxyv1.NeuralProxyAPIClient, key string, settings SubjectSettings,
 ) (*SubjectClassifier, error) {
 
-	// The short call is built and measured for open-source gpt-oss models through OpenRouter only.
-	return newSubjectClassifier(client, key, settings, subjectPrompt, "subject-first-v1",
-		"subject classifier needs an openai/gpt-oss-* model through openrouter",
-		func(model string) bool { return strings.HasPrefix(model, subjectModelPrefix) })
+	return newSubjectClassifier(client, key, settings, firstStageSpec())
 }
 
-// newSubjectClassifier is shared by both stages: only the prompt, the identity tag and the allowed
-// model families differ, so the sessions and versions of the stages never mix.
-func newSubjectClassifier(
-	client proxyv1.NeuralProxyAPIClient, key string, settings SubjectSettings, prompt, tag, modelError string,
-	allowed func(model string) bool,
-) (*SubjectClassifier, error) {
+// subjectSpec is what differs between the stages: the prompt, the identity tag and the allowed model
+// families, so the sessions and versions of the stages never mix.
+type subjectSpec struct {
+	prompt     string
+	tag        string
+	modelError string
+	allowed    func(model string) bool
+}
 
+// The short call is built and measured for open-source gpt-oss models through OpenRouter only.
+func firstStageSpec() subjectSpec {
+	return subjectSpec{
+		prompt: subjectPrompt, tag: "subject-first-v1",
+		modelError: "subject classifier needs an openai/gpt-oss-* model through openrouter",
+		allowed:    func(model string) bool { return strings.HasPrefix(model, subjectModelPrefix) },
+	}
+}
+
+// SubjectVersion is the version of the first stage for a reader: it needs no key and no connection,
+// and is the same value as SubjectClassifier.Info().Version for the same settings.
+func SubjectVersion(settings SubjectSettings) (string, error) {
+	checked, err := checkSubjectSettings(settings, firstStageSpec())
+	return checked.version, err
+}
+
+// subjectIdentity is the text a stage version is hashed from.
+func subjectIdentity(tag, model string, effort proxyv1.ReasoningEffort, maxTokens int32, prompt string) string {
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%q\x00%d\x00%s\x00%s",
+		tag, ProviderOpenRouter, model, effort, maxTokens, prompt, subjectSchema)
+}
+
+type checkedSubject struct {
+	model   string
+	effort  proxyv1.ReasoningEffort
+	system  string
+	timeout time.Duration
+	version string
+}
+
+// checkSubjectSettings validates the settings of a stage (without its key) and computes its version.
+func checkSubjectSettings(settings SubjectSettings, spec subjectSpec) (checkedSubject, error) {
+	var checked checkedSubject
 	model := strings.TrimSpace(settings.Model)
 	if model == "" || settings.MaxTokens <= 0 {
-		return nil, errors.New("subject classifier requires a model and a positive maxTokens")
+		return checked, errors.New("subject classifier requires a model and a positive maxTokens")
 	}
-	if settings.Provider != ProviderOpenRouter || !allowed(model) {
-		return nil, errors.New(modelError)
-	}
-	if strings.TrimSpace(key) == "" {
-		return nil, errors.New("subject classifier provider key is empty")
+	if settings.Provider != ProviderOpenRouter || !spec.allowed(model) {
+		return checked, errors.New(spec.modelError)
 	}
 	if settings.CallTimeout < 0 {
-		return nil, errors.New("subject classifier call timeout cannot be negative")
+		return checked, errors.New("subject classifier call timeout cannot be negative")
 	}
 	timeout := settings.CallTimeout
 	if timeout == 0 {
@@ -127,23 +155,35 @@ func newSubjectClassifier(
 	}
 	effort, err := reasoningEffort(settings.Reasoning)
 	if err != nil {
+		return checked, err
+	}
+	system := strings.TrimSpace(spec.prompt)
+	if system == "" {
+		return checked, errors.New("subject classifier prompt is empty")
+	}
+	if settings.PriceInputPer1M < 0 || settings.PriceOutputPer1M < 0 {
+		return checked, errors.New("subject classifier prices cannot be negative")
+	}
+	version := fingerprintNeuralSettings(subjectIdentity(spec.tag, model, effort, settings.MaxTokens, system))
+	return checkedSubject{model: model, effort: effort, system: system, timeout: timeout, version: version}, nil
+}
+
+func newSubjectClassifier(
+	client proxyv1.NeuralProxyAPIClient, key string, settings SubjectSettings, spec subjectSpec,
+) (*SubjectClassifier, error) {
+
+	checked, err := checkSubjectSettings(settings, spec)
+	if err != nil {
 		return nil, err
 	}
-	system := strings.TrimSpace(prompt)
-	if system == "" {
-		return nil, errors.New("subject classifier prompt is empty")
+	if strings.TrimSpace(key) == "" {
+		return nil, errors.New("subject classifier provider key is empty")
 	}
-	identity := fmt.Sprintf("%s\x00%s\x00%s\x00%q\x00%d\x00%s\x00%s",
-		tag, ProviderOpenRouter, model, effort, settings.MaxTokens, system, subjectSchema)
-	if settings.PriceInputPer1M < 0 || settings.PriceOutputPer1M < 0 {
-		return nil, errors.New("subject classifier prices cannot be negative")
-	}
-	version := fingerprintNeuralSettings(identity)
 	return &SubjectClassifier{
-		client: client, key: key, model: model, reasoning: effort, maxTokens: settings.MaxTokens,
-		callTimeout: timeout, system: system, effortName: settings.Reasoning, version: version,
+		client: client, key: key, model: checked.model, reasoning: checked.effort, maxTokens: settings.MaxTokens,
+		callTimeout: checked.timeout, system: checked.system, effortName: settings.Reasoning, version: checked.version,
 		priceIn: settings.PriceInputPer1M, priceOut: settings.PriceOutputPer1M,
-		session: fingerprintNeuralSettings("ai-forge-procurement-subject\x00" + version),
+		session: fingerprintNeuralSettings("ai-forge-procurement-subject\x00" + checked.version),
 	}, nil
 }
 
@@ -152,24 +192,6 @@ func (c *SubjectClassifier) Info() SubjectInfo {
 	return SubjectInfo{
 		Model: c.model, Reasoning: c.effortName, MaxTokens: c.maxTokens, Version: c.version, CallTimeout: c.callTimeout,
 	}
-}
-
-// CanaryGroup is the 0..99 group of a procurement; it is in the canary when group < percent.
-func CanaryGroup(key entities.ProcurementKey) int {
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(key.Source + ":" + key.ExternalID))
-	return int(hash.Sum32() % 100)
-}
-
-// InCanary reports whether a procurement belongs to the subject-first sample.
-func InCanary(key entities.ProcurementKey, percent int) bool {
-	if percent <= 0 {
-		return false
-	}
-	if percent >= 100 {
-		return true
-	}
-	return CanaryGroup(key) < percent
 }
 
 type subjectAnswer struct {

@@ -42,14 +42,27 @@ func NewSubjectVerifier(
 	client proxyv1.NeuralProxyAPIClient, key string, settings SubjectSettings,
 ) (*SubjectVerifier, error) {
 
-	system := subjectPrompt + "\n\n" + subjectSecondAddendum
-	inner, err := newSubjectClassifier(client, key, settings, system, "subject-second-v1",
-		"subject verifier needs a verified open-source model ("+strings.Join(openSubjectModels(), ", ")+
-			") through openrouter", OpenSubjectModel)
+	inner, err := newSubjectClassifier(client, key, settings, secondStageSpec())
 	if err != nil {
 		return nil, err
 	}
 	return &SubjectVerifier{inner: inner}, nil
+}
+
+func secondStageSpec() subjectSpec {
+	return subjectSpec{
+		prompt: subjectPrompt + "\n\n" + subjectSecondAddendum, tag: "subject-second-v1",
+		modelError: "subject verifier needs a verified open-source model (" + strings.Join(openSubjectModels(), ", ") +
+			") through openrouter",
+		allowed: OpenSubjectModel,
+	}
+}
+
+// SecondStageVersion is the version of the second stage for a reader: no key, no connection, the same
+// value as SubjectVerifier.Info().Version for the same settings.
+func SecondStageVersion(settings SubjectSettings) (string, error) {
+	checked, err := checkSubjectSettings(settings, secondStageSpec())
+	return checked.version, err
 }
 
 // Verify has the contract of SubjectClassifier.Classify. The first-stage verdict is
