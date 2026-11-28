@@ -21,6 +21,7 @@ type tenderStateReconciler interface {
 	RebuildTenderListProjection(context.Context, entities.ProcurementKey) error
 	RebuildTenderState(context.Context, entities.ProcurementKey, entities.ProcurementFixtureSettings) error
 	CompleteTenderListProjection(context.Context, entities.ProcurementFixtureSettings) error
+	RefreshTenderProducts(context.Context, string) error
 }
 
 func NewTenderStateReconcileCommand() *cobra.Command {
@@ -87,6 +88,9 @@ func reconcileTenderStates(
 		return 0, fmt.Errorf("preparing tender list projection: %w", err)
 	}
 	if !needed {
+		if err = store.RefreshTenderProducts(ctx, settings.Index); err != nil {
+			return 0, fmt.Errorf("refreshing tender product projection: %w", err)
+		}
 		return 0, nil
 	}
 	cursor := entities.ProcurementKey{}

@@ -17,6 +17,7 @@ type tenderStateReconcilerStub struct {
 	completed  bool
 	full       []entities.ProcurementKey
 	forceBatch bool
+	refreshes  []string
 }
 
 func (s *tenderStateReconcilerStub) PrepareTenderListProjection(
@@ -31,6 +32,11 @@ func (s *tenderStateReconcilerStub) PrepareTenderListProjection(
 	return s.needed, nil
 }
 
+func (s *tenderStateReconcilerStub) RefreshTenderProducts(_ context.Context, index string) error {
+	s.refreshes = append(s.refreshes, index)
+	return nil
+}
+
 func TestReconcileTenderStatesUsesFullLegacyRebuildWhenRequested(t *testing.T) {
 	store := &tenderStateReconcilerStub{needed: true, keys: []entities.ProcurementKey{
 		{Source: "legacy", ExternalID: "1"},
@@ -43,6 +49,7 @@ func TestReconcileTenderStatesUsesFullLegacyRebuildWhenRequested(t *testing.T) {
 	require.True(t, store.forceBatch)
 	require.Equal(t, store.keys, store.full)
 	require.Empty(t, store.rebuilt)
+	require.Empty(t, store.refreshes)
 	require.True(t, store.completed)
 }
 
@@ -110,14 +117,16 @@ func TestReconcileTenderStatesRebuildsEveryVisibleKeyOnce(t *testing.T) {
 	require.True(t, store.completed)
 }
 
-func TestReconcileTenderStatesSkipsPreparedProjection(t *testing.T) {
+func TestReconcileTenderStatesRefreshesProductsForPreparedProjection(t *testing.T) {
 	store := &tenderStateReconcilerStub{}
 	count, err := reconcileTenderStates(t.Context(), store, entities.ProcurementFixtureSettings{
 		QualificationVersion: "qualification-v1",
+		Index:                "catalog",
 	}, 100, false, false)
 	require.NoError(t, err)
 	require.Zero(t, count)
 	require.True(t, store.prepared)
 	require.False(t, store.completed)
 	require.Empty(t, store.rebuilt)
+	require.Equal(t, []string{"catalog"}, store.refreshes)
 }

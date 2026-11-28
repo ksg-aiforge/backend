@@ -7,12 +7,18 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jmoiron/sqlx"
+
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/matching"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
+	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
-const catalogPositionMatched = "matched"
+const (
+	catalogPositionMatched = "matched"
+	tenderProductPageSize  = 100
+)
 
 func tenderProductState(lots [][]entities.MatchState) entities.TenderProductState {
 	if len(lots) == 0 {
@@ -170,20 +176,85 @@ func (s *Storage) readTenderProductPositions(
 	return lots, nil
 }
 
-func (s *Storage) refreshTenderProductsForScope(ctx context.Context, settings tenderListProjectionSettings) error {
-	if settings.MatchingScope == "" {
+// RefreshTenderProducts adopts existing matches after list settings and catalog generation are published.
+func (s *Storage) RefreshTenderProducts(ctx context.Context, index string) error {
+	if _, inTx := ctx.Value(txKey{}).(*sqlx.Tx); inTx {
+		return errors.New("refreshing tender products requires independent transactions")
+	}
+	if index == "" {
 		return nil
 	}
-	var keys []qualificationKey
-	if err := s.connection(ctx).SelectContext(ctx, &keys, `
-		SELECT DISTINCT source,external_id FROM procurement_match WHERE scope=$1
-	`, settings.MatchingScope); err != nil {
-		return fmt.Errorf("reading tender product keys for matching scope: %w", err)
+	settings, scope, err := s.ReadTenderListSettings(ctx)
+	if errors.Is(err, storage.ErrTenderListNotPrepared) {
+		return nil
 	}
-	for _, key := range keys {
-		if err := s.refreshTenderProductState(ctx, settings, key.domain()); err != nil {
-			return err
+	if err != nil {
+		return err
+	}
+	if settings.Index != index || scope == "" {
+		return nil
+	}
+	var cursor qualificationKey
+	for {
+		keys, listErr := s.listStaleTenderProductKeys(ctx, scope, cursor)
+		if listErr != nil {
+			return listErr
 		}
+		for _, key := range keys {
+			current, refreshErr := s.refreshStaleTenderProducts(ctx, index, scope, key.domain())
+			if refreshErr != nil {
+				return fmt.Errorf("refreshing tender products %s/%s: %w", key.Source, key.ExternalID, refreshErr)
+			}
+			if !current {
+				return nil
+			}
+		}
+		if len(keys) < tenderProductPageSize {
+			return nil
+		}
+		cursor = keys[len(keys)-1]
 	}
-	return nil
+}
+
+func (s *Storage) listStaleTenderProductKeys(
+	ctx context.Context, scope string, after qualificationKey,
+) ([]qualificationKey, error) {
+
+	var keys []qualificationKey
+	err := s.connection(ctx).SelectContext(ctx, &keys, `
+		SELECT DISTINCT m.source,m.external_id FROM procurement_match m
+		WHERE m.scope=$1 AND (m.source,m.external_id)>($2,$3)
+		  AND EXISTS (
+			SELECT 1 FROM procurement_list_unit u WHERE (u.source,u.external_id)=(m.source,m.external_id)
+			  AND u.list_product_scope<>$1
+		  )
+		ORDER BY m.source,m.external_id LIMIT $4
+	`, scope, after.Source, after.ExternalID, tenderProductPageSize)
+	if err != nil {
+		return nil, fmt.Errorf("reading stale tender product keys: %w", err)
+	}
+	return keys, nil
+}
+
+func (s *Storage) refreshStaleTenderProducts(
+	ctx context.Context, index, scope string, key entities.ProcurementKey,
+) (bool, error) {
+
+	var current bool
+	err := s.RunInTx(ctx, func(ctx context.Context) error {
+		var settings tenderListProjectionSettings
+		err := s.connection(ctx).GetContext(ctx, &settings, `
+			SELECT fingerprint,qualification_version,index_name,matching_pipeline,matching_scope,prepared
+			FROM procurement_list_projection WHERE singleton AND prepared AND index_name=$1 AND matching_scope=$2
+		`, index, scope)
+		current = !errors.Is(err, sql.ErrNoRows)
+		if !current {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("reading tender product refresh settings: %w", err)
+		}
+		return s.refreshTenderProductState(ctx, settings, key)
+	})
+	return current, err
 }

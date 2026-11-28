@@ -318,10 +318,7 @@ func (s *Storage) refreshTenderListProjectionForSettings(
 		// Only lots in either scope can gain or lose match data.
 		matchingScopes = []string{current.MatchingScope, desired.MatchingScope}
 	}
-	if err := s.refreshTenderListProjectionRows(ctx, desired, nil, matchingScopes); err != nil {
-		return err
-	}
-	return s.refreshTenderProductsForScope(ctx, desired)
+	return s.refreshTenderListProjectionRows(ctx, desired, nil, matchingScopes)
 }
 
 func (s *Storage) CompleteTenderListProjection(
@@ -615,7 +612,7 @@ func tenderListUnits(
 	return result
 }
 
-func (s *Storage) saveTenderListUnits(
+func (s *Storage) writeTenderListUnits(
 	ctx context.Context,
 	key entities.ProcurementKey,
 	card entities.ProcurementCard,
@@ -653,10 +650,7 @@ func (s *Storage) saveTenderListUnits(
 			return fmt.Errorf("saving tender list unit %q: %w", unit.Lot, err)
 		}
 	}
-	if err := s.rebuildTenderListAdmissionState(ctx, key); err != nil {
-		return err
-	}
-	return s.refreshTenderListProjection(ctx, key)
+	return s.rebuildTenderListAdmissionState(ctx, key)
 }
 
 func (s *Storage) rebuildTenderListAdmissionState(ctx context.Context, key entities.ProcurementKey) error {
@@ -699,11 +693,14 @@ func (s *Storage) rebuildTenderListAdmissionState(ctx context.Context, key entit
 	return nil
 }
 
-func (s *Storage) saveTenderListSummaryUnit(
-	ctx context.Context,
-	summary entities.ProcurementSummary,
-) error {
+func (s *Storage) saveTenderListSummaryUnit(ctx context.Context, summary entities.ProcurementSummary) error {
+	if err := s.writeTenderListSummaryUnit(ctx, summary); err != nil {
+		return err
+	}
+	return s.refreshTenderListProjection(ctx, summary.Key)
+}
 
+func (s *Storage) writeTenderListSummaryUnit(ctx context.Context, summary entities.ProcurementSummary) error {
 	card := entities.ProcurementCard{ProcurementSummary: summary}
 	units := tenderListUnits(card, nil)
 	if len(units) == 0 {
@@ -712,10 +709,7 @@ func (s *Storage) saveTenderListSummaryUnit(
 			WHERE (u.source,u.external_id)=(p.source,p.external_id)
 			  AND (p.source,p.external_id)=($1,$2) AND coalesce(p.card_hash,'')=''
 		`, summary.Key.Source, summary.Key.ExternalID)
-		if err != nil {
-			return err
-		}
-		return s.refreshTenderListProjection(ctx, summary.Key)
+		return err
 	}
 	unit := units[0]
 	_, err := s.connection(ctx).ExecContext(ctx, `
@@ -739,7 +733,7 @@ func (s *Storage) saveTenderListSummaryUnit(
 	if err != nil {
 		return fmt.Errorf("saving tender list summary unit: %w", err)
 	}
-	return s.refreshTenderListProjection(ctx, summary.Key)
+	return nil
 }
 
 func tenderListCardCustomer(card entities.ProcurementCard) string {

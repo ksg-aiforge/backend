@@ -100,6 +100,19 @@ func (s *Storage) saveTenderListSnapshot(
 	documents []entities.QualificationDocument,
 ) error {
 
+	if err := s.writeTenderListSnapshot(ctx, key, card, documents); err != nil {
+		return err
+	}
+	return s.refreshTenderListProjection(ctx, key)
+}
+
+func (s *Storage) writeTenderListSnapshot(
+	ctx context.Context,
+	key entities.ProcurementKey,
+	card entities.ProcurementCard,
+	documents []entities.QualificationDocument,
+) error {
+
 	data, err := json.Marshal(newTenderListSnapshotWithDocuments(card, documents))
 	if err != nil {
 		return fmt.Errorf("encoding exact tender list snapshot: %w", err)
@@ -113,8 +126,5 @@ func (s *Storage) saveTenderListSnapshot(
 	if err != nil {
 		return fmt.Errorf("saving tender list snapshot: %w", err)
 	}
-	if err = s.saveTenderListUnits(ctx, key, card, documents); err != nil {
-		return err
-	}
-	return nil
+	return s.writeTenderListUnits(ctx, key, card, documents)
 }

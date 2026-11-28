@@ -245,6 +245,13 @@ func (s *Storage) setTenderAnalysisPending(
 	pending bool,
 ) error {
 
+	if err := s.writeTenderAnalysisPending(ctx, key, pending); err != nil {
+		return err
+	}
+	return s.refreshTenderListProjection(ctx, key)
+}
+
+func (s *Storage) writeTenderAnalysisPending(ctx context.Context, key entities.ProcurementKey, pending bool) error {
 	_, err := s.connection(ctx).ExecContext(ctx, `
 		UPDATE procurement SET analysis_pending = $3
 		WHERE (source, external_id) = ($1, $2) AND analysis_pending IS DISTINCT FROM $3
@@ -252,7 +259,7 @@ func (s *Storage) setTenderAnalysisPending(
 	if err != nil {
 		return fmt.Errorf("setting tender analysis state: %w", err)
 	}
-	return s.refreshTenderListProjection(ctx, key)
+	return nil
 }
 
 func (s *Storage) ProcurementReconciliationDue(ctx context.Context, source string, cutoff time.Time) (bool, error) {
