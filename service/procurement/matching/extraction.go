@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
@@ -24,6 +27,8 @@ type Source struct {
 	Role     string `json:"role"`
 	Text     string `json:"text"`
 	Required bool   `json:"-"`
+	// Name is the name of the card position; it is never sent to the model.
+	Name string `json:"-"`
 }
 type Evidence struct {
 	ID    string `json:"id"`
@@ -38,15 +43,16 @@ type Fact struct {
 	Evidence  []Evidence `json:"evidence"`
 }
 type Line struct {
-	Ref       string   `json:"row_ref"`
-	Anchor    string   `json:"anchor"`
-	Number    string   `json:"number"`
-	Raw       string   `json:"raw"`
-	Sources   []string `json:"source_ids"`
-	Facts     []Fact   `json:"facts,omitempty"`
-	History   []Fact   `json:"history,omitempty"`
-	Questions []string `json:"questions,omitempty"`
-	Lot       string   `json:"lot_id,omitempty"`
+	Ref        string   `json:"row_ref"`
+	Anchor     string   `json:"anchor"`
+	Number     string   `json:"number"`
+	Raw        string   `json:"raw"`
+	SourceText string   `json:"sourceText,omitempty"`
+	Sources    []string `json:"source_ids"`
+	Facts      []Fact   `json:"facts,omitempty"`
+	History    []Fact   `json:"history,omitempty"`
+	Questions  []string `json:"questions,omitempty"`
+	Lot        string   `json:"lot_id,omitempty"`
 }
 
 func (l Line) Value(key string) string {
@@ -121,7 +127,7 @@ func verifyRow(line Line, index map[string]Source, ordinal map[string]int) error
 func verifyFact(f Fact, rows map[string]Line, index map[string]Source) error {
 	line, linked := rows[f.Target]
 	num, named := strings.CutPrefix(f.Target, "number:")
-	if !linked && f.Target != "lot" && (!named || num == "") {
+	if !linked && f.Target != lotTarget && (!named || num == "") {
 		return errors.New("invalid fact target")
 	}
 	if len(f.Evidence) == 0 || strings.TrimSpace(f.Value) == "" {
@@ -242,6 +248,8 @@ func ExtractLines(
 	}
 	mergeRows(&result, refs)
 	applyFacts(&result, facts, refs)
+	seedCardQuantities(&result, in)
+	flagHiddenTerms(&result)
 	result.checkLineCount()
 	return result, nil
 }
@@ -278,29 +286,28 @@ func (s *RequirementSet) incomplete(id, reason string) {
 	s.Issues = append(s.Issues, Issue{id, reason})
 }
 
-func extractBatch(
-	ctx context.Context,
-	claim entities.MatchClaim,
-	batch []Source,
-	model Model,
-	set *RequirementSet,
-	facts *[]Fact,
-	refs map[string]string,
-) error {
-
-	if len(batch) == 0 {
-		return nil
-	}
+// askModel asks again while the answer is unusable or cut off.
+func askModel(ctx context.Context, claim entities.MatchClaim, batch []Source, model Model) (Extraction, error) {
 	var out Extraction
-	err := model.Run(ctx, claim, ExtractStage, extractInput{claim.Lot, batch[0].ID, batch}, func(b []byte) error {
-		if err := json.Unmarshal(b, &out); err != nil {
-			return err
+	var err error
+	for range extractAttempts {
+		err = model.Run(ctx, claim, ExtractStage, extractInput{claim.Lot, batch[0].ID, batch}, func(b []byte) error {
+			out = Extraction{}
+			if e := json.Unmarshal(b, &out); e != nil {
+				return e
+			}
+			return acceptExtraction(batch, &out)
+		})
+		var stage *StageError
+		if !errors.As(err, &stage) || !retryableAnswer(stage.Code) {
+			break
 		}
-		return validateExtraction(batch, out)
-	})
-	if err != nil {
-		return err
 	}
+	return out, err
+}
+
+// recordBatch puts the rows of an accepted answer into the set and notes every uncovered source.
+func recordBatch(set *RequirementSet, refs map[string]string, batch []Source, out Extraction) {
 	sources := map[string]Source{}
 	for _, s := range batch {
 		sources[s.ID] = s
@@ -322,7 +329,30 @@ func extractBatch(
 		if s.Role == dataRole && !covered[s.ID] {
 			set.incomplete(s.ID, "Строка источника пропущена при извлечении")
 		}
+		if s.Address == "card/properties" && !covered[s.ID] {
+			set.incomplete(s.ID, "Условия закупки из карточки не разобраны")
+		}
 	}
+}
+
+func extractBatch(
+	ctx context.Context,
+	claim entities.MatchClaim,
+	batch []Source,
+	model Model,
+	set *RequirementSet,
+	facts *[]Fact,
+	refs map[string]string,
+) error {
+
+	if len(batch) == 0 {
+		return nil
+	}
+	out, err := askModel(ctx, claim, batch, model)
+	if err != nil {
+		return err
+	}
+	recordBatch(set, refs, batch, out)
 	*facts = append(*facts, out.Facts...)
 	for _, i := range out.Unresolved {
 		set.incomplete(i.Source, i.Reason)
@@ -361,6 +391,7 @@ func cardSources(in entities.QualificationInput, scope string) [][]Source {
 				Role:     dataRole,
 				Text:     strings.TrimSpace(strings.Join(parts, " ")),
 				Required: true,
+				Name:     item.Name,
 			}
 			groups = append(groups, []Source{s})
 		}
@@ -414,7 +445,9 @@ func mergeRows(set *RequirementSet, refs map[string]string) {
 			other := set.Lines[i]
 			refs[other.Ref] = first.Ref
 			first.Sources = append(first.Sources, other.Sources...)
+			first.SourceText = first.requestText() + "\n" + other.requestText()
 			first.Raw += "\n" + other.Raw
+			first.Questions = append(first.Questions, other.Questions...)
 			drop[i] = true
 		}
 	}
@@ -469,17 +502,15 @@ func applyFacts(set *RequirementSet, facts []Fact, refs map[string]string) {
 		}
 	}
 	for _, f := range ordered {
-		if f.Target == "lot" {
+		if f.Target == lotTarget {
 			set.LotFacts = append(set.LotFacts, f)
+			for i := range set.Lines {
+				applyFact(&set.Lines[i], f)
+			}
 			continue
 		}
 		ix := factTargets(f.Target, refs, byNumber, byRef)
 		applyToTargets(set, f, ix)
-	}
-	for i := range set.Lines {
-		for _, f := range set.LotFacts {
-			applyFact(&set.Lines[i], f)
-		}
 	}
 }
 func applyToTargets(set *RequirementSet, f Fact, ix []int) {
@@ -499,7 +530,7 @@ func applyFact(l *Line, f Fact) {
 	if f.Action == "conflict" {
 		l.Questions = append(l.Questions, "Противоречие: "+f.Field)
 	}
-	if f.Field != otherField {
+	if f.Field != otherField && f.Field != customerTermField {
 		for i, old := range l.Facts {
 			if old.Field != f.Field || (old.Qualifier == minimumValue && f.Qualifier == maximumValue) ||
 				(old.Qualifier == maximumValue && f.Qualifier == minimumValue) {
@@ -511,7 +542,7 @@ func applyFact(l *Line, f Fact) {
 				l.Facts[i] = f
 				return
 			}
-			if compact(old.Value) != compact(f.Value) || old.Qualifier != f.Qualifier {
+			if !equivalentFactValue(old, f) || old.Qualifier != f.Qualifier {
 				l.Questions = append(l.Questions, "Противоречие: "+f.Field)
 			} else {
 				l.Facts[i].Evidence = append(l.Facts[i].Evidence, f.Evidence...)
@@ -520,6 +551,20 @@ func applyFact(l *Line, f Fact) {
 		}
 	}
 	l.Facts = append(l.Facts, f)
+}
+
+func equivalentFactValue(a, b Fact) bool {
+	if compact(a.Value) == compact(b.Value) {
+		return true
+	}
+	switch a.Field {
+	case orderQuantityField:
+		return sameNumber(a.Value, b.Value)
+	case orderUnitField:
+		return recognizedUnit(a.Value) && recognizedUnit(b.Value) && normalUnit(a.Value) == normalUnit(b.Value)
+	default:
+		return false
+	}
 }
 
 var lotNumber = regexp.MustCompile(`(?i)лот(?:а|у|ом|е)?\s*№?\s*([0-9]+)`)
@@ -615,4 +660,372 @@ func documentSources(id string, doc entities.QualificationDocument, body string)
 		result = append(result, batch)
 	}
 	return result
+}
+
+// extractAttempts bounds repeated asks for one batch whose answer is unusable
+// (the call journal caps the same request at three tries as well).
+const extractAttempts = 3
+
+// acceptExtraction validates rows strictly, but a single unprovable fact no longer
+// discards the whole answer: the fact is removed and the loss stays visible on its
+// row (Questions) or as an unresolved source. A product row that kept no
+// product, SKU or other requirement fact is an unusable answer and is retried.
+func acceptExtraction(src []Source, out *Extraction) error {
+	index := map[string]Source{}
+	for _, s := range src {
+		index[s.ID] = s
+	}
+	rows := map[string]Line{}
+	ordinal := map[string]int{}
+	for _, l := range out.Rows {
+		if err := verifyRow(l, index, ordinal); err != nil {
+			return err
+		}
+		rows[l.Ref] = l
+	}
+	normalizeTargets(out, rows)
+	if uncovered(src, *out) {
+		return errors.New("required source not covered")
+	}
+	pruneFacts(src[0].ID, out, rows, index)
+	for _, l := range out.Rows {
+		has := slices.ContainsFunc(out.Facts, func(f Fact) bool {
+			return f.Target == l.Ref && (f.Field == productField || f.Field == skuField || f.Field == otherField)
+		})
+		if !has {
+			return errors.New("row without product facts")
+		}
+	}
+	if err := keepSourceRows(out, index); err != nil {
+		return err
+	}
+
+	return validateExtraction(src, *out)
+}
+
+// uncovered reports a required data source that the answer neither turned into a row
+// nor explained (unresolved or non-product); such an answer is asked again.
+func uncovered(src []Source, out Extraction) bool {
+	covered := map[string]bool{}
+	for _, l := range out.Rows {
+		for _, id := range l.Sources {
+			covered[id] = true
+		}
+	}
+	for _, i := range out.Unresolved {
+		covered[i.Source] = true
+	}
+	for _, id := range out.NonProduct {
+		covered[id] = true
+	}
+	return slices.ContainsFunc(src, func(s Source) bool { return s.Required && s.Role == dataRole && !covered[s.ID] })
+}
+
+// pruneFacts drops facts that fail verification and keeps the loss visible.
+func pruneFacts(firstSource string, out *Extraction, rows map[string]Line, index map[string]Source) {
+	kept := out.Facts[:0:0]
+	for _, f := range out.Facts {
+		err := verifyFact(f, rows, index)
+		if err != nil && f.Field == customerTermField {
+			// A customer term is carried to the offer verbatim: when the model's wording
+			// is not in the text, keep the cited quote itself.
+			repaired := f
+			repaired.Value = joinQuotes(f.Evidence)
+			if verifyFact(repaired, rows, index) == nil {
+				f, err = repaired, nil
+			}
+		}
+		if err == nil {
+			kept = append(kept, f)
+			continue
+		}
+		note := "Факт " + f.Field + " отброшен: " + err.Error()
+		if i := slices.IndexFunc(out.Rows, func(l Line) bool { return l.Ref == f.Target }); i >= 0 {
+			out.Rows[i].Questions = append(out.Rows[i].Questions, note)
+		} else {
+			out.Unresolved = append(out.Unresolved, Issue{Source: firstSource, Reason: note})
+		}
+	}
+	out.Facts = kept
+}
+
+// seedCardQuantities fills the order quantity and unit from the structured card item
+// when the model dropped them, and stops the line when the model's number disagrees
+// with the card. The structured value is data from the platform, not a guess.
+func seedCardQuantities(set *RequirementSet, in entities.QualificationInput) {
+	items := map[string]entities.ProcurementItem{}
+	for i, lot := range in.Card.Lots {
+		for j, item := range lot.Items {
+			items[fmt.Sprintf("c%d-%d", i+1, j+1)] = item
+		}
+	}
+	rowsOf := map[string][]int{}
+	for k, line := range set.Lines {
+		if len(line.Sources) > 0 {
+			rowsOf[line.Sources[0]] = append(rowsOf[line.Sources[0]], k)
+		}
+	}
+	for source, ix := range rowsOf {
+		if item, ok := items[source]; ok && len(ix) > 1 {
+			confirmSplitQuantity(set, ix, item)
+		}
+	}
+	for k := range set.Lines {
+		line := &set.Lines[k]
+		if len(line.Sources) == 0 || len(rowsOf[line.Sources[0]]) != 1 {
+			continue
+		}
+		if item, ok := items[line.Sources[0]]; ok {
+			seedOneRow(line, item)
+		}
+	}
+}
+
+// seedOneRow applies the structured card quantity and unit to the only row of a position.
+func seedOneRow(line *Line, item entities.ProcurementItem) {
+	hasCardQuantity := item.Quantity != nil && strings.TrimSpace(*item.Quantity) != ""
+	if !hasCardQuantity && line.Value(orderQuantityField) == "" {
+		return
+	}
+	fact := func(field, value, quote string) Fact {
+		return Fact{
+			Target: line.Ref, Field: field, Value: value, Qualifier: exactValue, Action: statedFact,
+			Evidence: []Evidence{{ID: line.Sources[0], Quote: quote}},
+		}
+	}
+	unit := strings.TrimSpace(item.Unit)
+	haveUnit := line.Value(orderUnitField)
+	if hasCardQuantity && unit == "" && !recognizedUnit(haveUnit) {
+		line.Questions = append(line.Questions, "Единица заказа не указана в карточке или строке заявки")
+	}
+	if unit != "" && (!recognizedUnit(unit) ||
+		(haveUnit != "" && (!recognizedUnit(haveUnit) || normalUnit(haveUnit) != normalUnit(unit)))) {
+
+		line.Questions = append(line.Questions, "Единица заказа не подтверждена карточкой: "+unit)
+	}
+	if !hasCardQuantity {
+		return
+	}
+	qty := strings.TrimSpace(*item.Quantity)
+	switch have := line.Value(orderQuantityField); {
+	case have == "":
+		value := canonicalQuantity(qty)
+		if value == "" {
+			value = qty
+		}
+		line.Facts = append(line.Facts, fact(orderQuantityField, value, qty))
+	case !sameNumber(have, qty):
+		line.Questions = append(
+			line.Questions,
+			"Количество в карточке ("+qty+") расходится с извлечённым ("+have+")",
+		)
+	}
+	if haveUnit == "" && recognizedUnit(unit) {
+		line.Facts = append(line.Facts, fact(orderUnitField, unit, unit))
+	}
+}
+
+var quantityToken = regexp.MustCompile(`[0-9]+(?:[.,][0-9]+)?`)
+
+// canonicalQuantity reads one number out of "1 850,00 шт" and returns "1850";
+// ranges, several numbers and no number give "".
+func canonicalQuantity(s string) string {
+	for {
+		grouped := groupedThousands.ReplaceAllString(s, "$1$2")
+		if grouped == s {
+			break
+		}
+		s = grouped
+	}
+	tokens := quantityToken.FindAllString(s, 3)
+	if len(tokens) != 1 {
+		return ""
+	}
+	v, ok := amount(tokens[0])
+	if !ok {
+		return ""
+	}
+	if v.IsInt() {
+		return v.Num().String()
+	}
+	return strings.TrimRight(strings.TrimRight(v.FloatString(4), "0"), ".")
+}
+func sameNumber(a, b string) bool {
+	x, y := canonicalQuantity(a), canonicalQuantity(b)
+	return x != "" && x == y
+}
+
+// retryableAnswer marks answers worth asking again: unusable or cut-off model output.
+func retryableAnswer(code string) bool {
+	return code == modelInvalidCode || code == modelIncompleteCode
+}
+
+var (
+	markupTag    = regexp.MustCompile(`<[^>]*>`)
+	targetPrefix = regexp.MustCompile(`(?i)^row_ref\s*[:=]?\s*`)
+)
+
+// normalizeTargets strips markup and a "row_ref:" prefix that the model sometimes wraps
+// around a row reference, but only when the cleaned value names an existing row.
+func normalizeTargets(out *Extraction, rows map[string]Line) {
+	for i, f := range out.Facts {
+		if _, ok := rows[f.Target]; ok {
+			continue
+		}
+		clean := strings.TrimSpace(
+			targetPrefix.ReplaceAllString(strings.TrimSpace(markupTag.ReplaceAllString(f.Target, "")), ""),
+		)
+		if _, ok := rows[clean]; ok {
+			out.Facts[i].Target = clean
+		}
+	}
+}
+
+func recognizedUnit(unit string) bool {
+	u := normalUnit(unit)
+	return u == countUnit || u == deviceMetric || u == userMetric || u == serverMetric
+}
+
+func joinQuotes(evidence []Evidence) string {
+	quotes := make([]string, 0, len(evidence))
+	for _, e := range evidence {
+		quotes = append(quotes, strings.TrimSpace(e.Quote))
+	}
+	return strings.Join(quotes, " ")
+}
+
+var durationMarker = regexp.MustCompile(`(?i)(год|лет|мес|year|month)`)
+
+var (
+	quantityMarker = regexp.MustCompile(`(?i)[0-9]\s*(шт|штук|лиценз|устройств|узл|пользоват|user|licen|device|pcs)`)
+	kindMarker     = regexp.MustCompile(
+		`(?i)(дистрибутив|носител|подписк|поддержк|продлен|новая лиценз|renewal|subscription|support|upgrade)`,
+	)
+)
+
+// flagHiddenTerms stops a line whose term, quantity or kind of delivery survives only as a
+// customer term: such a condition is not compared with the catalog, and these three must be.
+func flagHiddenTerms(set *RequirementSet) {
+	checks := []struct {
+		field, note string
+		marker      *regexp.Regexp
+	}{
+		{termField, "Срок указан только среди условий заказчика", durationMarker},
+		{orderQuantityField, "Количество указано только среди условий заказчика", quantityMarker},
+		{licenseTypeField, "Вид поставки указан только среди условий заказчика", kindMarker},
+	}
+	for k := range set.Lines {
+		line := &set.Lines[k]
+		for _, c := range checks {
+			if line.Value(c.field) == "" && slices.ContainsFunc(customerTerms(*line), c.marker.MatchString) {
+				line.Questions = append(line.Questions, c.note)
+			}
+		}
+	}
+}
+
+func normalUnit(u string) string {
+	u = strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), ".")
+	switch {
+	case catalogPackWording.MatchString(u):
+		return u
+	case slices.Contains(countUnits(), u):
+		return countUnit
+	case metric(u) != "":
+		return metric(u) // узлов, устройств: the licensing metric
+	}
+	return u
+}
+
+// splitUnitsAgree reports that every row states the same unit and, when the card position has
+// a recognised unit, that it is that unit; a missing unit never agrees, because a number of
+// nodes must not be read as a number of packs.
+func splitUnitsAgree(set *RequirementSet, rows []int, item entities.ProcurementItem) bool {
+	want := normalUnit(item.Unit)
+	if !recognizedUnit(item.Unit) {
+		return false
+	}
+	for _, k := range rows {
+		if u := set.Lines[k].Value(orderUnitField); !recognizedUnit(u) || normalUnit(u) != want {
+			return false
+		}
+	}
+	return true
+}
+
+// splitSumMatches reports that the rows' own quantities add up to the card quantity.
+func splitSumMatches(set *RequirementSet, rows []int, quantity string) bool {
+	want := canonicalQuantity(quantity)
+	total := new(big.Rat)
+	for _, k := range rows {
+		v, ok := amount(canonicalQuantity(set.Lines[k].Value(orderQuantityField)))
+		if !ok {
+			return false
+		}
+		total.Add(total, v)
+	}
+	return want != "" && sameNumber(total.FloatString(4), want)
+}
+
+// confirmSplitQuantity handles one card position that the model split into several rows:
+// the card quantity belongs to the whole position, so it is never copied into each row;
+// the rows' own quantities must add up to it and share the unit of the position, otherwise
+// every row is stopped. On agreement each row keeps its cited spelling.
+func confirmSplitQuantity(set *RequirementSet, rows []int, item entities.ProcurementItem) {
+	if item.Quantity == nil || strings.TrimSpace(*item.Quantity) == "" {
+		return
+	}
+	if splitUnitsAgree(set, rows, item) && splitSumMatches(set, rows, *item.Quantity) {
+		return
+	}
+	for _, k := range rows {
+		set.Lines[k].Questions = append(
+			set.Lines[k].Questions,
+			"Количество позиции карточки ("+strings.TrimSpace(
+				*item.Quantity,
+			)+") разбито на несколько строк, распределение или единицы не подтверждены",
+		)
+	}
+}
+
+func squash(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), ""))
+}
+
+var (
+	articleCandidate = regexp.MustCompile(`[\p{L}\p{N}][\p{L}\p{N}._/-]*[\p{L}\p{N}]`)
+	productVersion   = regexp.MustCompile(`^[A-Za-z]+-[0-9]+(?:\.[0-9]+)+[A-Za-z0-9]*$`)
+)
+
+// hasArticleToken reports an article-like token (see articleTokens).
+func hasArticleToken(text string) bool { return len(articleTokens(text)) > 0 }
+
+// articleTokens returns the article-like tokens of a text (KS-500, CPEBP-NGTX, KL4050RAQFR): at
+// least five characters, two capitals, and a digit or a hyphen. A row whose text
+// names such an article must keep it as a sku fact; losing it would let any product with
+// the same name become an exact candidate. A product version (ESXi-8.0, vSphere-7.0U3) is not one.
+func articleTokens(text string) []string {
+	var out []string
+	for _, token := range articleCandidate.FindAllString(text, -1) {
+		if productVersion.MatchString(token) {
+			continue
+		}
+		latinCapitals, digit, lower, hyphen := 0, false, false, strings.Contains(token, "-")
+		for _, r := range token {
+			switch {
+			case unicode.IsUpper(r) && r < unicode.MaxASCII:
+				latinCapitals++
+			case unicode.IsDigit(r):
+				digit = true
+			case unicode.IsLower(r):
+				lower = true
+			}
+		}
+		// Latin capitals plus a digit (KS-500, KL4050RAQFR), or an all-capitals hyphenated
+		// code (CPEBP-NGTX). Words such as All-in-One, IP-адрес or 223-ФЗ are not articles.
+		if utf8.RuneCountInString(token) >= 5 && latinCapitals >= 2 && (digit || (hyphen && !lower)) {
+			out = append(out, token)
+		}
+	}
+	return out
 }

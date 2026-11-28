@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ type MatchedItem struct {
 	CatalogMatch *CatalogMatch      `json:"catalogMatch,omitempty"`
 }
 type DraftLine struct {
+	productID int64
 	SourceRow string      `json:"sourceRow"`
 	Number    string      `json:"number"`
 	Name      string      `json:"name"`
@@ -34,6 +36,9 @@ type DraftLine struct {
 	Qty       int64       `json:"qty"`
 	Price     json.Number `json:"priceRub"`
 	Sum       json.Number `json:"sumRub"`
+	// ManualCheck marks a line whose customer terms the catalog could not prove.
+	ManualCheck bool   `json:"manualCheck,omitempty"`
+	Note        string `json:"note,omitempty"`
 }
 type QuoteDraft struct {
 	Lines            []DraftLine `json:"lines"`
@@ -152,13 +157,16 @@ func draftFrom(items []MatchedItem, at time.Time) (*QuoteDraft, *big.Rat, error)
 			draft.Lines = append(
 				draft.Lines,
 				DraftLine{
-					item.Line.Ref,
-					item.Line.Number,
-					c.Name,
-					c.SKU,
-					c.Quantity,
-					json.Number(*c.Price),
-					json.Number(c.Sum),
+					productID:   c.ProductID,
+					SourceRow:   item.Line.Ref,
+					Number:      item.Line.Number,
+					Name:        c.Name,
+					SKU:         c.SKU,
+					Qty:         c.Quantity,
+					Price:       json.Number(*c.Price),
+					Sum:         json.Number(c.Sum),
+					ManualCheck: item.Match.ManualCheck,
+					Note:        item.Match.Note,
 				},
 			)
 		}
@@ -171,6 +179,25 @@ func draftFrom(items []MatchedItem, at time.Time) (*QuoteDraft, *big.Rat, error)
 	draft.Total = json.Number(total.FloatString(2))
 	return draft, total, nil
 }
+
+// readItems reads the matched items of the item rows; ready is false while any item needs a look.
+func readItems(rows []entities.MatchState, partial bool, at time.Time) ([]MatchedItem, bool, time.Time, error) {
+	items, ready := []MatchedItem{}, true
+	for _, row := range rows[1:] {
+		item, err := readMatchedItem(row)
+		if err != nil {
+			return nil, false, at, err
+		}
+		items = append(items, item)
+		if !row.Done || row.Reason != "" || (!partial && item.Match.State != matchedRow) {
+			ready = false
+		}
+		if row.RecordedAt.After(at) {
+			at = row.RecordedAt
+		}
+	}
+	return items, ready, at, nil
+}
 func assembleMatch(rows []entities.MatchState, ceiling *string) (MatchingResult, error) {
 	result := MatchingResult{State: "needs_data", Items: []MatchedItem{}}
 	root := rows[0]
@@ -181,26 +208,15 @@ func assembleMatch(rows []entities.MatchState, ceiling *string) (MatchingResult,
 	if err := json.Unmarshal(root.Output, &result.Requirements); err != nil {
 		return result, err
 	}
-	ready := true
 	if !result.Requirements.Complete {
 		result.NeedsReview = true
 		result.Reasons = append(result.Reasons, "Состав и условия закупки подтверждены не полностью")
 	}
-	partial := partialAllowed(result.Requirements)
-	at := root.RecordedAt
-	for _, row := range rows[1:] {
-		item, err := readMatchedItem(row)
-		if err != nil {
-			return result, err
-		}
-		result.Items = append(result.Items, item)
-		if !row.Done || row.Reason != "" || (!partial && item.Match.State != matchedRow) {
-			ready = false
-		}
-		if row.RecordedAt.After(at) {
-			at = row.RecordedAt
-		}
+	items, ready, at, err := readItems(rows, partialAllowed(result.Requirements), root.RecordedAt)
+	if err != nil {
+		return result, err
 	}
+	result.Items = items
 	if !ready {
 		result.Reasons = append(result.Reasons, "Состав предложения требует проверки")
 		return result, nil
@@ -223,6 +239,9 @@ func assembleMatch(rows []entities.MatchState, ceiling *string) (MatchingResult,
 		}
 	}
 	draft.RequiresApproval = true
+	if slices.ContainsFunc(draft.Lines, func(l DraftLine) bool { return l.ManualCheck }) {
+		result.Reasons = append(result.Reasons, "Есть условия заказчика, не проверенные по каталогу")
+	}
 	result.QuoteDraft = draft
 	result.State = "draft"
 	result.Reasons = append(result.Reasons, "Требуется подтверждение поставки и срока действия цены")

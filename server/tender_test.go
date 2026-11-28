@@ -503,3 +503,63 @@ func decodeJSONBytes(t *testing.T, data []byte) map[string]any {
 	require.NoError(t, json.Unmarshal(data, &value), string(data))
 	return value
 }
+
+func TestProposalDraftProtoCarriesTheManualCheckNote(t *testing.T) {
+	note := "требуется ручная проверка"
+	view := proposalDraftProto(manager.TenderProposalDraft{Rows: []manager.TenderProposalRow{
+		{ID: "r1", SKU: "A", Name: "Checked", Qty: 1, PriceRub: 10, VATRate: 22},
+		{
+			ID:              "r2",
+			SKU:             "B",
+			Name:            "Needs a look",
+			Qty:             1,
+			PriceRub:        10,
+			VATRate:         22,
+			ManualCheck:     true,
+			ManualCheckNote: &note,
+		},
+	}})
+	require.False(t, view.GetRows()[0].GetManualCheck())
+	require.Nil(t, view.GetRows()[0].ManualCheckNote)
+	require.True(t, view.GetRows()[1].GetManualCheck())
+	require.Equal(t, note, view.GetRows()[1].GetManualCheckNote())
+}
+
+func TestTenderResponseShowsTheManualCheckNoteToTheFrontend(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	summary := transportSummary(now)
+	note := "Условия заказчика не проверены по каталогу, требуется ручная проверка: Рег.номер ПО: 205"
+	reader := &tenderReader{
+		detail: manager.TenderDetail{
+			TenderSummary: summary, Items: []manager.TenderItem{}, Files: []manager.TenderFile{},
+			Proposal: manager.TenderProposal{System: manager.TenderProposalDraft{Rows: []manager.TenderProposalRow{
+				{ID: "r1", SKU: "A", Name: "Checked", Qty: 1, PriceRub: 10, VATRate: 22},
+				{
+					ID:              "r2",
+					SKU:             "B",
+					Name:            "Needs a look",
+					Qty:             1,
+					PriceRub:        10,
+					VATRate:         22,
+					ManualCheck:     true,
+					ManualCheckNote: &note,
+				},
+			}}},
+			Comments: []manager.TenderFeedEntry{}, DecisionHistory: []manager.TenderDecision{}, Now: now,
+		},
+		found: true,
+	}
+	_, handler := testTenderHandler(t, reader, now)
+	httpServer := httptest.NewServer(handler)
+	t.Cleanup(httpServer.Close)
+
+	response, err := http.Get(httpServer.URL + "/api/v1/tenders/id-1")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	rows := decodeJSON(t, response.Body)["proposal"].(map[string]any)["system"].(map[string]any)["rows"].([]any)
+	require.Len(t, rows, 2)
+	require.NotEqual(t, true, rows[0].(map[string]any)["manualCheck"], "a checked row carries no marker")
+	require.NotContains(t, rows[0], "manualCheckNote")
+	require.Equal(t, true, rows[1].(map[string]any)["manualCheck"])
+	require.Equal(t, note, rows[1].(map[string]any)["manualCheckNote"])
+}

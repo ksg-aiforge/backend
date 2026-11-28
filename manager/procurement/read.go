@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -213,6 +214,10 @@ type TenderProposalRow struct {
 	Qty      float64 `json:"qty"`
 	PriceRub float64 `json:"priceRub"`
 	VATRate  int     `json:"vatRate"`
+	// ManualCheck and its note tell a manager that customer conditions of the row were not
+	// proven by the catalog; the note is present only when ManualCheck is true.
+	ManualCheck     bool    `json:"manualCheck,omitempty"`
+	ManualCheckNote *string `json:"manualCheckNote,omitempty"`
 }
 
 type TenderProposalDraft struct {
@@ -1181,24 +1186,81 @@ func tenderItems(card entities.ProcurementCard, lot string, result MatchingResul
 	return items
 }
 
+const defaultManualCheckNote = "Условия заказчика не проверены по каталогу, требуется ручная проверка"
+
+func proposalRow(rowID string, line DraftLine) (TenderProposalRow, error) {
+	price, err := line.Price.Float64()
+	if err != nil {
+		return TenderProposalRow{}, fmt.Errorf("parsing proposal price: %w", err)
+	}
+
+	row := TenderProposalRow{
+		ID: rowID, SKU: line.SKU, Name: line.Name, Qty: float64(line.Qty), PriceRub: price, VATRate: 22,
+	}
+	if line.ManualCheck {
+		note := line.Note
+		if note == "" {
+			note = defaultManualCheckNote
+		}
+		row.ManualCheck, row.ManualCheckNote = true, &note
+	}
+	return row, nil
+}
+
+func proposalRowIDs(tenderID string, lines []DraftLine) []string {
+	ids := make([]string, len(lines))
+	reserved := make(map[string]struct{}, len(lines))
+	for i, line := range lines {
+		base := line.SourceRow
+		if base == "" {
+			base = fmt.Sprintf("%s-%d", tenderID, i)
+		}
+		if _, used := reserved[base]; !used {
+			ids[i] = base
+			reserved[base] = struct{}{}
+		}
+	}
+	for i, line := range lines {
+		if ids[i] == "" {
+			ids[i] = componentProposalID(tenderID, i, line, reserved)
+			reserved[ids[i]] = struct{}{}
+		}
+	}
+	return ids
+}
+
+func componentProposalID(tenderID string, index int, line DraftLine, reserved map[string]struct{}) string {
+	source := line.SourceRow
+	if source == "" {
+		source = fmt.Sprintf("%s-%d", tenderID, index)
+	}
+	key := "sku:" + url.PathEscape(strings.ToLower(strings.TrimSpace(line.SKU)))
+	if line.productID != 0 {
+		key = fmt.Sprintf("product:%d", line.productID)
+	}
+	base := source + ":component:" + key
+	id := base
+	for suffix := 2; ; suffix++ {
+		if _, used := reserved[id]; !used {
+			return id
+		}
+		id = fmt.Sprintf("%s:%d", base, suffix)
+	}
+}
+
 func tenderProposal(id string, payment TenderPayment, result MatchingResult) (TenderProposal, error) {
 	draft := TenderProposalDraft{Rows: []TenderProposalRow{}, Payment: nil, DeliveryDate: nil, ValidUntil: nil}
 	if payment.Kind == "prepay" || payment.Kind == "postpay" {
 		draft.Payment = &payment.Kind
 	}
 	if result.QuoteDraft != nil {
+		ids := proposalRowIDs(id, result.QuoteDraft.Lines)
 		for i, line := range result.QuoteDraft.Lines {
-			price, err := line.Price.Float64()
+			row, err := proposalRow(ids[i], line)
 			if err != nil {
-				return TenderProposal{}, fmt.Errorf("parsing proposal price: %w", err)
+				return TenderProposal{}, err
 			}
-			rowID := line.SourceRow
-			if rowID == "" {
-				rowID = fmt.Sprintf("%s-%d", id, i)
-			}
-			draft.Rows = append(draft.Rows, TenderProposalRow{
-				ID: rowID, SKU: line.SKU, Name: line.Name, Qty: float64(line.Qty), PriceRub: price, VATRate: 22,
-			})
+			draft.Rows = append(draft.Rows, row)
 		}
 	}
 	return TenderProposal{System: draft, Saved: nil}, nil
