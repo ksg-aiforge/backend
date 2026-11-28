@@ -341,13 +341,24 @@ func (s *Storage) SaveProcurementAttachment(
 			return fmt.Errorf("reading current procurement attachment: %w", err)
 		}
 		_, err = db.ExecContext(ctx, `
+			WITH metadata AS (
+				SELECT jsonb_strip_nulls(jsonb_build_object(
+					'downloadName', nullif($5::JSONB->>'downloadName', ''),
+					'mediaType', nullif($5::JSONB->>'mediaType', '')
+				)) AS value
+			), outdated_pdf AS (
+				DELETE FROM procurement_work w USING procurement_file_version v, metadata m
+				WHERE (w.source, w.external_id, w.file_key, w.pdf_source_hash) = ($1, $2, $3, $4)
+				AND w.stage = 'attachment_pdf'
+				AND (v.source, v.external_id, v.file_key, v.hash) = ($1, $2, $3, $4)
+				AND (v.object || m.value) IS DISTINCT FROM v.object
+				RETURNING w.file_key
+			)
 			INSERT INTO procurement_file_version (source, external_id, file_key, hash, object)
 			VALUES ($1, $2, $3, $4, $5::JSONB)
 			ON CONFLICT (source, external_id, file_key, hash) DO UPDATE SET
 				last_seen = now(),
-				object = CASE WHEN excluded.object ? 'downloadName'
-					THEN procurement_file_version.object || jsonb_build_object('downloadName', excluded.object->'downloadName')
-					ELSE procurement_file_version.object END
+				object = procurement_file_version.object || (SELECT value FROM metadata)
 		`, key.Source, key.ExternalID, claim.FileKey, file.Object.SHA256, string(data))
 		if err != nil {
 			return fmt.Errorf("saving procurement attachment version: %w", err)

@@ -214,3 +214,29 @@ func TestAttachmentPDFRetriesAfterFileMetadataChangeWithSameBytes(t *testing.T) 
 	require.Equal(t, 1, retry.Attempt)
 	require.Equal(t, file.Name, retry.File.Name)
 }
+
+func TestAttachmentPDFRetriesAfterDownloadMetadataChangeWithSameBytes(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	key, fileKey := preparePDFTestFile(t, db)
+	refreshed := savePDFTestOriginal(t, db, key, fileKey, "a")
+	first := claimPDFTestFile(t, db, key)
+	require.NoError(t, db.FailProcurementWork(ctx, first, entities.ProcurementWorkFailure{
+		Reason: "invalid_file_name",
+	}))
+
+	refreshed.DownloadName = "Updated terms.docx"
+	refreshed.MediaType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, true))
+	downloads, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{key.Source}, "")
+	require.NoError(t, err)
+	require.Len(t, downloads, 1)
+	require.NoError(
+		t,
+		db.SaveProcurementAttachment(ctx, downloads[0], entities.ProcurementAttachment{Object: &refreshed}),
+	)
+
+	retry := claimPDFTestFile(t, db, key)
+	require.Equal(t, 1, retry.Attempt)
+	require.Equal(t, refreshed, retry.AttachmentPDF.Original)
+}
