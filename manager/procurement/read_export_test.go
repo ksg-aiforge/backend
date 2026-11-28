@@ -60,14 +60,13 @@ func (s *tenderExportTestStore) RunInReadTx(ctx context.Context, fn func(context
 	return fn(ctx)
 }
 
-func (s *tenderExportTestStore) ReadTenderExportKeys(
+func (s *tenderExportTestStore) ReadTenderExportPage(
 	ctx context.Context,
 	request entities.TenderListPageRequest,
-) ([]entities.TenderListPageKey, error) {
+) (entities.TenderListPage, error) {
 
 	s.reads++
-	page, err := s.ReadTenderListPage(ctx, request)
-	return page.Keys, err
+	return s.ReadTenderListPage(ctx, request)
 }
 
 func (s *tenderExportTestStore) ReadTenderListPageProcedures(

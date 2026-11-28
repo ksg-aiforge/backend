@@ -94,7 +94,8 @@ func (s *Storage) updateTenderListMatchingScope(ctx context.Context, index, gene
 	`, tenderListUnknownPayment, fingerprint); err != nil {
 		return fmt.Errorf("invalidating tender list matching projection: %w", err)
 	}
-	return nil
+	settings.MatchingScope = scope
+	return s.refreshTenderProductsForScope(ctx, settings)
 }
 func (s *Storage) IndexGeneration(ctx context.Context, name string) (string, error) {
 	var v string

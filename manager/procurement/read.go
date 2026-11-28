@@ -52,7 +52,7 @@ type TenderReadStore interface {
 	ReadTenderFiles(context.Context, entities.ProcurementKey, string, string) ([]entities.TenderReadFile, error)
 	ReadTenderListPage(context.Context, entities.TenderListPageRequest) (entities.TenderListPage, error)
 	CountTenderList(context.Context, entities.TenderListPageRequest) (int64, error)
-	ReadTenderExportKeys(context.Context, entities.TenderListPageRequest) ([]entities.TenderListPageKey, error)
+	ReadTenderExportPage(context.Context, entities.TenderListPageRequest) (entities.TenderListPage, error)
 	ReadTenderListPageProcedures(
 		context.Context,
 		entities.ProcurementFixtureSettings,
@@ -72,20 +72,21 @@ type TenderSort struct {
 
 // TenderReadQuery is the validated list query owned by the manager layer.
 type TenderReadQuery struct {
-	Text            string
-	Sources         []string
-	Statuses        []string
-	Scores          []string
-	Vendors         []string
-	DeadlineFrom    *string
-	DeadlineTo      *string
-	NMCMin          *float64
-	NMCMax          *float64
-	IncludeArchived bool
-	Sort            TenderSort
-	Page            int
-	PageSize        int
-	PageToken       string
+	Text                  string
+	Sources               []string
+	Statuses              []string
+	Scores                []string
+	Vendors               []string
+	DeadlineFrom          *string
+	DeadlineTo            *string
+	NMCMin                *float64
+	NMCMax                *float64
+	IncludeArchived       bool
+	HideUnmatchedProducts bool
+	Sort                  TenderSort
+	Page                  int
+	PageSize              int
+	PageToken             string
 }
 
 type TenderReadResult struct {
@@ -152,37 +153,38 @@ type TenderPayment struct {
 }
 
 type TenderSummary struct {
-	ID                   string                 `json:"id"`
-	Listings             []TenderListing        `json:"listings"`
-	Title                string                 `json:"title"`
-	Customer             TenderCustomer         `json:"customer"`
-	NMC                  TenderNMC              `json:"nmc"`
-	PublishedAt          time.Time              `json:"publishedAt"`
-	DeadlineAt           time.Time              `json:"deadlineAt"`
-	DeadlineTZVerified   bool                   `json:"deadlineTzVerified"`
-	MayExtend            bool                   `json:"mayExtend"`
-	Status               string                 `json:"status"`
-	Archived             bool                   `json:"archived"`
-	Decision             *TenderDecision        `json:"decision"`
-	Admission            TenderAdmission        `json:"admission"`
-	Score                *int                   `json:"score"`
-	ScoreConditions      []TenderScoreCondition `json:"scoreConditions"`
-	ScoreExplanation     string                 `json:"scoreExplanation"`
-	Payment              TenderPayment          `json:"payment"`
-	LotNumber            *string                `json:"lotNumber"`
-	OfferValidityDays    *int                   `json:"offerValidityDays"`
-	RequiredDeliveryDays *int                   `json:"requiredDeliveryDays"`
-	QuotePrep            string                 `json:"quotePrep"`
-	Recommendation       string                 `json:"recommendation"`
-	Risks                []string               `json:"risks"`
-	Vendors              []string               `json:"vendors"`
-	PaymentTerms         *string                `json:"paymentTerms"`
-	ContractFormat       string                 `json:"contractFormat"`
-	HasTechSpec          *bool                  `json:"hasTechSpec"`
-	SMBOnly              *bool                  `json:"smbOnly"`
-	SimplifiedSubmission *bool                  `json:"simplifiedSubmission"`
-	CommentsCount        int                    `json:"commentsCount"`
-	OfferRub             *float64               `json:"offerRub"`
+	ID                   string                      `json:"id"`
+	Listings             []TenderListing             `json:"listings"`
+	Title                string                      `json:"title"`
+	Customer             TenderCustomer              `json:"customer"`
+	NMC                  TenderNMC                   `json:"nmc"`
+	PublishedAt          time.Time                   `json:"publishedAt"`
+	DeadlineAt           time.Time                   `json:"deadlineAt"`
+	DeadlineTZVerified   bool                        `json:"deadlineTzVerified"`
+	MayExtend            bool                        `json:"mayExtend"`
+	Status               string                      `json:"status"`
+	Archived             bool                        `json:"archived"`
+	Decision             *TenderDecision             `json:"decision"`
+	Admission            TenderAdmission             `json:"admission"`
+	Score                *int                        `json:"score"`
+	ScoreConditions      []TenderScoreCondition      `json:"scoreConditions"`
+	ScoreExplanation     string                      `json:"scoreExplanation"`
+	Payment              TenderPayment               `json:"payment"`
+	LotNumber            *string                     `json:"lotNumber"`
+	OfferValidityDays    *int                        `json:"offerValidityDays"`
+	RequiredDeliveryDays *int                        `json:"requiredDeliveryDays"`
+	QuotePrep            string                      `json:"quotePrep"`
+	Recommendation       string                      `json:"recommendation"`
+	Risks                []string                    `json:"risks"`
+	Vendors              []string                    `json:"vendors"`
+	PaymentTerms         *string                     `json:"paymentTerms"`
+	ContractFormat       string                      `json:"contractFormat"`
+	HasTechSpec          *bool                       `json:"hasTechSpec"`
+	SMBOnly              *bool                       `json:"smbOnly"`
+	SimplifiedSubmission *bool                       `json:"simplifiedSubmission"`
+	CommentsCount        int                         `json:"commentsCount"`
+	OfferRub             *float64                    `json:"offerRub"`
+	ProductState         entities.TenderProductState `json:"productState,omitempty"`
 }
 
 type TenderItem struct {
@@ -325,6 +327,10 @@ func (m *TenderReadManager) List(
 	}
 	for i, key := range page.Keys {
 		items[i].CommentsCount = commentCounts[key]
+		items[i].ProductState = page.ProductStates[key.ProcurementKey]
+		if items[i].ProductState == "" {
+			items[i].ProductState = entities.TenderProductsNotCalculated
+		}
 	}
 	updatedAt := page.UpdatedAt
 	sources := make([]TenderSourceStatus, 0, len(states))
@@ -389,8 +395,9 @@ func (m *TenderReadManager) tenderListRequest(
 		Text: query.Text, Sources: query.Sources, Statuses: query.Statuses, Scores: query.Scores,
 		Vendors: query.Vendors, DeadlineFrom: from, DeadlineTo: to, NMCMin: query.NMCMin,
 		NMCMax: query.NMCMax, IncludeArchived: query.IncludeArchived,
-		Sort: entities.TenderListSort{Key: query.Sort.Key, Direction: query.Sort.Direction},
-		Page: query.Page, PageSize: query.PageSize, PageToken: query.PageToken, Now: now,
+		HideUnmatchedProducts: query.HideUnmatchedProducts,
+		Sort:                  entities.TenderListSort{Key: query.Sort.Key, Direction: query.Sort.Direction},
+		Page:                  query.Page, PageSize: query.PageSize, PageToken: query.PageToken, Now: now,
 		QualificationVersion: m.settings.QualificationVersion,
 	}, nil
 }

@@ -873,10 +873,10 @@ func tenderMatchProjection(
 		if err := json.Unmarshal(row.Output, &result); err != nil {
 			return projection, facts, err
 		}
-		if !partial && result.State != "matched" {
+		if !partial && result.State != catalogPositionMatched {
 			ready = false
 		}
-		if result.State != "matched" {
+		if result.State != catalogPositionMatched {
 			continue
 		}
 		if result.Quote == nil {

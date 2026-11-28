@@ -310,15 +310,18 @@ func (s *Storage) refreshTenderListProjectionForSettings(
 	force bool,
 ) error {
 
-	if force || current.QualificationVersion != desired.QualificationVersion {
-		return s.refreshTenderListProjectionRows(ctx, desired, nil, nil)
+	var matchingScopes []string
+	if !force && current.QualificationVersion == desired.QualificationVersion {
+		if current.MatchingScope == desired.MatchingScope {
+			return nil
+		}
+		// Only lots in either scope can gain or lose match data.
+		matchingScopes = []string{current.MatchingScope, desired.MatchingScope}
 	}
-	if current.MatchingScope == desired.MatchingScope {
-		return nil
+	if err := s.refreshTenderListProjectionRows(ctx, desired, nil, matchingScopes); err != nil {
+		return err
 	}
-
-	// Match writers update the projection with each root change. Only lots in either scope can gain or lose match data.
-	return s.refreshTenderListProjectionRows(ctx, desired, nil, []string{current.MatchingScope, desired.MatchingScope})
+	return s.refreshTenderProductsForScope(ctx, desired)
 }
 
 func (s *Storage) CompleteTenderListProjection(
@@ -441,7 +444,10 @@ func (s *Storage) refreshTenderListProjection(ctx context.Context, key entities.
 	if err != nil {
 		return fmt.Errorf("reading tender list projection settings: %w", err)
 	}
-	return s.refreshTenderListProjectionRows(ctx, settings, &key, nil)
+	if err = s.refreshTenderListProjectionRows(ctx, settings, &key, nil); err != nil {
+		return err
+	}
+	return s.refreshTenderProductState(ctx, settings, key)
 }
 
 func (s *Storage) refreshTenderListProjectionRows(

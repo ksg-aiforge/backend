@@ -28,7 +28,7 @@ podSecurityContext:
 
 podAnnotations:
   ai-forge/status-writer: events-v1
-  ai-forge/list-unit-writer: "000015"
+  ai-forge/list-unit-writer: "000018"
 
 volumes:
   - name: config

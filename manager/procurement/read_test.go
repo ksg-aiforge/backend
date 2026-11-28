@@ -144,13 +144,12 @@ func (s *tenderReadStore) ReadTenderListSettings(
 	return entities.ProcurementFixtureSettings{QualificationVersion: version}, "", nil
 }
 
-func (s *tenderReadStore) ReadTenderExportKeys(
+func (s *tenderReadStore) ReadTenderExportPage(
 	ctx context.Context,
 	request entities.TenderListPageRequest,
-) ([]entities.TenderListPageKey, error) {
+) (entities.TenderListPage, error) {
 
-	page, err := s.ReadTenderListPage(ctx, request)
-	return page.Keys, err
+	return s.ReadTenderListPage(ctx, request)
 }
 
 func TestTenderReadManagerUsesPublishedQualificationVersionForHydration(t *testing.T) {

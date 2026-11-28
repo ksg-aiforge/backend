@@ -563,3 +563,16 @@ func TestTenderResponseShowsTheManualCheckNoteToTheFrontend(t *testing.T) {
 	require.Equal(t, true, rows[1].(map[string]any)["manualCheck"])
 	require.Equal(t, note, rows[1].(map[string]any)["manualCheckNote"])
 }
+
+func TestTenderProductStatusUsesSameListAndCountFilter(t *testing.T) {
+	list, err := tenderReadQuery(&procurementv1.ListTendersRequest{HideUnmatchedProducts: true})
+	require.NoError(t, err)
+	count, err := tenderCountQuery(&procurementv1.CountTendersRequest{HideUnmatchedProducts: true})
+	require.NoError(t, err)
+	require.True(t, list.HideUnmatchedProducts)
+	require.True(t, count.HideUnmatchedProducts)
+
+	item := tenderProto(manager.TenderSummary{ProductState: entities.TenderProductsReview})
+	require.Equal(t, "review", item.GetProductState())
+	require.Nil(t, tenderProto(manager.TenderSummary{}).ProductState)
+}

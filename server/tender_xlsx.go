@@ -15,6 +15,7 @@ import (
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
 
+	"git.limits.run/ksg/ai_forge/backend/entities"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
 	"git.limits.run/ksg/ai_forge/backend/service/procurement/listing"
 )
@@ -35,12 +36,12 @@ var tenderExportStatusLabels = map[string]string{
 	"submitted": "Подана", "won": "Выиграна", "lost": "Проиграна", "declined": "Отклонена",
 }
 
-func tenderWorkbook(ctx context.Context, rows []manager.TenderExportRow) ([]byte, error) {
-	return tenderWorkbookWithSheetLimit(ctx, rows, excelize.TotalRows-1)
+func tenderWorkbook(ctx context.Context, rows []manager.TenderExportRow, includeProducts bool) ([]byte, error) {
+	return tenderWorkbookWithSheetLimit(ctx, rows, excelize.TotalRows-1, includeProducts)
 }
 
 func tenderWorkbookWithSheetLimit(
-	ctx context.Context, rows []manager.TenderExportRow, rowsPerSheet int,
+	ctx context.Context, rows []manager.TenderExportRow, rowsPerSheet int, includeProducts bool,
 ) ([]byte, error) {
 
 	book := excelize.NewFile()
@@ -55,7 +56,7 @@ func tenderWorkbookWithSheetLimit(
 	if err != nil {
 		return nil, fmt.Errorf("styling tender export header: %w", err)
 	}
-	if err = writeTenderExportSheets(ctx, book, rows, rowsPerSheet, style); err != nil {
+	if err = writeTenderExportSheets(ctx, book, rows, rowsPerSheet, style, includeProducts); err != nil {
 		return nil, err
 	}
 	buffer, err := book.WriteToBuffer()
@@ -69,12 +70,16 @@ func tenderWorkbookWithSheetLimit(
 }
 
 func writeTenderExportSheets(
-	ctx context.Context, book *excelize.File, rows []manager.TenderExportRow, rowsPerSheet, style int,
+	ctx context.Context,
+	book *excelize.File,
+	rows []manager.TenderExportRow,
+	rowsPerSheet, style int,
+	includeProducts bool,
 ) error {
 
 	printer := message.NewPrinter(language.Russian)
 	if len(rows) == 0 {
-		return writeTenderExportSheet(ctx, book, tenderExportSheet, style, nil, printer)
+		return writeTenderExportSheet(ctx, book, tenderExportSheet, style, nil, printer, includeProducts)
 	}
 	// Excel reserves one row per sheet for the headers.
 	for sheetIndex, start := 0, 0; start < len(rows); sheetIndex, start = sheetIndex+1, start+rowsPerSheet {
@@ -86,7 +91,7 @@ func writeTenderExportSheets(
 			}
 		}
 		batch := rows[start:min(len(rows), start+rowsPerSheet)]
-		if err := writeTenderExportSheet(ctx, book, sheet, style, batch, printer); err != nil {
+		if err := writeTenderExportSheet(ctx, book, sheet, style, batch, printer, includeProducts); err != nil {
 			return err
 		}
 	}
@@ -100,6 +105,7 @@ func writeTenderExportSheet(
 	style int,
 	rows []manager.TenderExportRow,
 	printer *message.Printer,
+	includeProducts bool,
 ) error {
 
 	if err := ctx.Err(); err != nil {
@@ -112,12 +118,19 @@ func writeTenderExportSheet(
 	if err = stream.SetPanes(&excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2"}); err != nil {
 		return fmt.Errorf("freezing tender export header: %w", err)
 	}
-	for i, width := range [...]float64{18, 48, 18, 30, 18, 18, 18, 18, 18} {
+	widths := []float64{18, 48, 18, 30, 18, 18, 18, 18, 18}
+	if includeProducts {
+		widths = append(widths, 18)
+	}
+	for i, width := range widths {
 		if err = stream.SetColWidth(i+1, i+1, width); err != nil {
 			return fmt.Errorf("setting tender export column width: %w", err)
 		}
 	}
 	header := []any{"Балл", "Номер и название", "Вендор", "Заказчик", "Площадка", "Срок подачи", "НМЦ", "ЦКП", "Статус"}
+	if includeProducts {
+		header = append(header, "Товары")
+	}
 	if err = stream.SetRow("A1", header, excelize.RowOpts{StyleID: style}); err != nil {
 		return fmt.Errorf("writing tender export header: %w", err)
 	}
@@ -125,7 +138,11 @@ func writeTenderExportSheet(
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if err = stream.SetRow("A"+strconv.Itoa(i+2), tenderExportCells(row, printer)); err != nil {
+		cells := tenderExportCells(row, printer)
+		if includeProducts {
+			cells = append(cells, tenderExportProductLabel(row.ProductState))
+		}
+		if err = stream.SetRow("A"+strconv.Itoa(i+2), cells); err != nil {
 			return fmt.Errorf("writing tender export row: %w", err)
 		}
 	}
@@ -133,6 +150,19 @@ func writeTenderExportSheet(
 		return fmt.Errorf("flushing tender export sheet: %w", err)
 	}
 	return nil
+}
+
+func tenderExportProductLabel(state entities.TenderProductState) string {
+	switch state {
+	case entities.TenderProductsFound:
+		return "Найдены"
+	case entities.TenderProductsNotFound:
+		return "Не найдены"
+	case entities.TenderProductsReview:
+		return "Проверка"
+	case entities.TenderProductsNotCalculated:
+	}
+	return "Не рассчитан"
 }
 
 func tenderExportCells(row manager.TenderExportRow, printer *message.Printer) []any {

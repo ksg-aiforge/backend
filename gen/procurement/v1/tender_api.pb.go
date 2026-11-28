@@ -122,8 +122,10 @@ type ListTendersRequest struct {
 	Page            int32                  `protobuf:"varint,12,opt,name=page,proto3" json:"page,omitempty"`
 	PageSize        int32                  `protobuf:"varint,13,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	PageToken       *string                `protobuf:"bytes,14,opt,name=page_token,json=pageToken,proto3,oneof" json:"page_token,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Hide only tenders whose current catalog matching found no products.
+	HideUnmatchedProducts bool `protobuf:"varint,15,opt,name=hide_unmatched_products,json=hideUnmatchedProducts,proto3" json:"hide_unmatched_products,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *ListTendersRequest) Reset() {
@@ -254,6 +256,13 @@ func (x *ListTendersRequest) GetPageToken() string {
 	return ""
 }
 
+func (x *ListTendersRequest) GetHideUnmatchedProducts() bool {
+	if x != nil {
+		return x.HideUnmatchedProducts
+	}
+	return false
+}
+
 // CountTendersRequest carries only filters shared with the tender list.
 type CountTendersRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
@@ -267,8 +276,10 @@ type CountTendersRequest struct {
 	NmcMin          *float64               `protobuf:"fixed64,8,opt,name=nmc_min,json=nmcMin,proto3,oneof" json:"nmc_min,omitempty"`
 	NmcMax          *float64               `protobuf:"fixed64,9,opt,name=nmc_max,json=nmcMax,proto3,oneof" json:"nmc_max,omitempty"`
 	IncludeArchived bool                   `protobuf:"varint,10,opt,name=include_archived,json=includeArchived,proto3" json:"include_archived,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Applies the same filter as ListTendersRequest.
+	HideUnmatchedProducts bool `protobuf:"varint,11,opt,name=hide_unmatched_products,json=hideUnmatchedProducts,proto3" json:"hide_unmatched_products,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *CountTendersRequest) Reset() {
@@ -367,6 +378,13 @@ func (x *CountTendersRequest) GetNmcMax() float64 {
 func (x *CountTendersRequest) GetIncludeArchived() bool {
 	if x != nil {
 		return x.IncludeArchived
+	}
+	return false
+}
+
+func (x *CountTendersRequest) GetHideUnmatchedProducts() bool {
+	if x != nil {
+		return x.HideUnmatchedProducts
 	}
 	return false
 }
@@ -761,7 +779,7 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\x1fprocurement/v1/tender_api.proto\x12\x0eprocurement.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1bprocurement/v1/tender.proto\"\r\n" +
 	"\vPingRequest\"<\n" +
 	"\fPingResponse\x12,\n" +
-	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\"\xbd\x03\n" +
+	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\"\xf5\x03\n" +
 	"\x12ListTendersRequest\x12\f\n" +
 	"\x01q\x18\x01 \x01(\tR\x01q\x12\x16\n" +
 	"\x06source\x18\x02 \x03(\tR\x06source\x12\x16\n" +
@@ -779,12 +797,13 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\x04page\x18\f \x01(\x05R\x04page\x12\x1b\n" +
 	"\tpage_size\x18\r \x01(\x05R\bpageSize\x12\"\n" +
 	"\n" +
-	"page_token\x18\x0e \x01(\tH\x02R\tpageToken\x88\x01\x01B\n" +
+	"page_token\x18\x0e \x01(\tH\x02R\tpageToken\x88\x01\x01\x126\n" +
+	"\x17hide_unmatched_products\x18\x0f \x01(\bR\x15hideUnmatchedProductsB\n" +
 	"\n" +
 	"\b_nmc_minB\n" +
 	"\n" +
 	"\b_nmc_maxB\r\n" +
-	"\v_page_token\"\xc6\x02\n" +
+	"\v_page_token\"\xfe\x02\n" +
 	"\x13CountTendersRequest\x12\f\n" +
 	"\x01q\x18\x01 \x01(\tR\x01q\x12\x16\n" +
 	"\x06source\x18\x02 \x03(\tR\x06source\x12\x16\n" +
@@ -797,7 +816,8 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\anmc_min\x18\b \x01(\x01H\x00R\x06nmcMin\x88\x01\x01\x12\x1c\n" +
 	"\anmc_max\x18\t \x01(\x01H\x01R\x06nmcMax\x88\x01\x01\x12)\n" +
 	"\x10include_archived\x18\n" +
-	" \x01(\bR\x0fincludeArchivedB\n" +
+	" \x01(\bR\x0fincludeArchived\x126\n" +
+	"\x17hide_unmatched_products\x18\v \x01(\bR\x15hideUnmatchedProductsB\n" +
 	"\n" +
 	"\b_nmc_minB\n" +
 	"\n" +

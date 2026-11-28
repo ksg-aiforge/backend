@@ -182,7 +182,8 @@ func tenderReadQuery(request *procurementv1.ListTendersRequest) (manager.TenderR
 		Text: strings.TrimSpace(request.GetQ()), Sources: request.GetSource(), Statuses: request.GetStatus(),
 		Scores: request.GetScore(), Vendors: request.GetVendor(), NMCMin: request.NmcMin, NMCMax: request.NmcMax,
 		IncludeArchived: request.GetIncludeArchived(), Page: page, PageSize: pageSize,
-		PageToken: request.GetPageToken(),
+		HideUnmatchedProducts: request.GetHideUnmatchedProducts(),
+		PageToken:             request.GetPageToken(),
 	}
 	if request.GetDeadlineFrom() != "" {
 		query.DeadlineFrom = &request.DeadlineFrom
@@ -208,6 +209,7 @@ func tenderCountQuery(request *procurementv1.CountTendersRequest) (manager.Tende
 		Q: request.GetQ(), Source: request.GetSource(), Status: request.GetStatus(), Score: request.GetScore(),
 		Vendor: request.GetVendor(), DeadlineFrom: request.GetDeadlineFrom(), DeadlineTo: request.GetDeadlineTo(),
 		NmcMin: request.NmcMin, NmcMax: request.NmcMax, IncludeArchived: request.GetIncludeArchived(),
+		HideUnmatchedProducts: request.GetHideUnmatchedProducts(),
 	})
 	if err != nil {
 		return manager.TenderReadQuery{}, err
@@ -314,6 +316,11 @@ func tenderProto(item manager.TenderSummary) *procurementv1.Tender {
 	if item.Decision != nil {
 		decision = decisionProto(*item.Decision)
 	}
+	var productState *string
+	if item.ProductState != "" {
+		value := string(item.ProductState)
+		productState = &value
+	}
 	return &procurementv1.Tender{
 		Id:       item.ID,
 		Listings: listings,
@@ -358,6 +365,7 @@ func tenderProto(item manager.TenderSummary) *procurementv1.Tender {
 		SimplifiedSubmission: item.SimplifiedSubmission,
 		CommentsCount:        boundedInt32(item.CommentsCount),
 		OfferRub:             item.OfferRub,
+		ProductState:         productState,
 	}
 }
 
