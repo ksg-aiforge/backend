@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/xuri/excelize/v2"
 
+	"git.limits.run/ksg/ai_forge/backend/entities"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
 )
 
@@ -154,7 +155,7 @@ func TestTenderWorkbookRollsOverAndPreservesEmptyValues(t *testing.T) {
 		{Number: "02", Title: "Б", Customer: "-2", Deadline: now, Source: "rts", Status: "processing"},
 		{Number: "03", Title: "В", Customer: "@buyer", Deadline: now, Source: "mosreg", Status: "excluded"},
 	}
-	data, err := tenderWorkbookWithSheetLimit(t.Context(), rows, 2)
+	data, err := tenderWorkbookWithSheetLimit(t.Context(), rows, 2, false)
 	require.NoError(t, err)
 	book := openTenderWorkbook(t, data)
 	require.Equal(t, []string{"Заявки", "Заявки 2"}, book.GetSheetList())
@@ -203,7 +204,7 @@ func TestTenderWorkbookRoundsRublesLikeTheList(t *testing.T) {
 		{NMC: manager.TenderNMC{AmountRub: &half}},
 		{NMC: manager.TenderNMC{AmountRub: &carry}},
 	}
-	data, err := tenderWorkbook(t.Context(), rows)
+	data, err := tenderWorkbook(t.Context(), rows, false)
 	require.NoError(t, err)
 	book := openTenderWorkbook(t, data)
 	for i, expected := range []string{"1 ₽", "1,01 ₽", "2 ₽"} {
@@ -211,4 +212,27 @@ func TestTenderWorkbookRoundsRublesLikeTheList(t *testing.T) {
 		require.NoError(t, cellErr)
 		require.Equal(t, expected, actual)
 	}
+}
+
+func TestTenderExportIncludesProductsOnRequest(t *testing.T) {
+	reader := &tenderReader{exportRows: []manager.TenderExportRow{{
+		Status:       "new",
+		ProductState: entities.TenderProductsNotFound,
+	}}}
+	_, handler := testTenderHandler(t, reader, time.Now())
+	query := url.Values{
+		"columns":               {tenderExportColumns + ",products"},
+		"hideUnmatchedProducts": {"true"},
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, exportTestPath+"?"+query.Encode(), nil))
+	require.Equal(t, http.StatusOK, response.Code)
+	require.True(t, reader.query.HideUnmatchedProducts)
+	book := openTenderWorkbook(t, response.Body.Bytes())
+	header, err := book.GetCellValue("Заявки", "J1")
+	require.NoError(t, err)
+	require.Equal(t, "Товары", header)
+	state, err := book.GetCellValue("Заявки", "J2")
+	require.NoError(t, err)
+	require.Equal(t, "Не найдены", state)
 }

@@ -343,17 +343,17 @@ func (s *Storage) RebuildTenderState(
 			return err
 		}
 		if input.CardVersion != "" {
-			if err = s.saveTenderListSnapshot(ctx, input.Key, input.Card, input.Documents); err != nil {
+			if err = s.writeTenderListSnapshot(ctx, input.Key, input.Card, input.Documents); err != nil {
 				return err
 			}
-		} else if err = s.saveTenderListSummaryUnit(ctx, input.Card.ProcurementSummary); err != nil {
+		} else if err = s.writeTenderListSummaryUnit(ctx, input.Card.ProcurementSummary); err != nil {
 			return err
 		}
 		current, err := s.qualificationResultCurrent(ctx, input)
 		if err != nil {
 			return err
 		}
-		if err = s.setTenderAnalysisPending(ctx, input.Key, !current); err != nil {
+		if err = s.writeTenderAnalysisPending(ctx, input.Key, !current); err != nil {
 			return err
 		}
 		return s.rebuildTenderListMatchingState(ctx, input.Key, settings)

@@ -5,22 +5,25 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"git.limits.run/ksg/ai_forge/backend/entities"
 )
 
 const tenderExportBatchSize = 500
 
 // TenderExportRow contains only the fields rendered in the workbook.
 type TenderExportRow struct {
-	Score    *int
-	Number   string
-	Title    string
-	Vendors  []string
-	Customer string
-	Source   string
-	Deadline time.Time
-	NMC      TenderNMC
-	OfferRub *float64
-	Status   string
+	Score        *int
+	Number       string
+	Title        string
+	Vendors      []string
+	Customer     string
+	Source       string
+	Deadline     time.Time
+	NMC          TenderNMC
+	OfferRub     *float64
+	Status       string
+	ProductState entities.TenderProductState
 }
 
 func (m *TenderReadManager) ExportRows(
@@ -39,12 +42,12 @@ func (m *TenderReadManager) ExportRows(
 			return fmt.Errorf("reading tender list settings: %w", settingsErr)
 		}
 		request.QualificationVersion, request.MatchingScope = listSettings.QualificationVersion, matchingScope
-		keys, keyErr := m.store.ReadTenderExportKeys(txCtx, request)
+		page, keyErr := m.store.ReadTenderExportPage(txCtx, request)
 		if keyErr != nil {
 			return keyErr
 		}
-		attempt := make([]TenderExportRow, 0, len(keys))
-		for batch := range slices.Chunk(keys, tenderExportBatchSize) {
+		attempt := make([]TenderExportRow, 0, len(page.Keys))
+		for batch := range slices.Chunk(page.Keys, tenderExportBatchSize) {
 			procedures, err := m.readTenderListProcedures(txCtx, now, batch, listSettings)
 			if err != nil {
 				return err
@@ -55,7 +58,8 @@ func (m *TenderReadManager) ExportRows(
 			if err != nil {
 				return err
 			}
-			for _, item := range items {
+			for i, item := range items {
+				item.ProductState = page.ProductStates[batch[i].ProcurementKey]
 				attempt = append(attempt, tenderExportRow(item))
 			}
 		}
@@ -71,15 +75,16 @@ func (m *TenderReadManager) ExportRows(
 func tenderExportRow(item TenderSummary) TenderExportRow {
 	listing := item.Listings[0]
 	return TenderExportRow{
-		Score:    item.Score,
-		Number:   listing.Number,
-		Title:    item.Title,
-		Vendors:  item.Vendors,
-		Customer: item.Customer.Name,
-		Source:   listing.Source,
-		Deadline: item.DeadlineAt,
-		NMC:      item.NMC,
-		OfferRub: item.OfferRub,
-		Status:   item.Status,
+		Score:        item.Score,
+		Number:       listing.Number,
+		Title:        item.Title,
+		Vendors:      item.Vendors,
+		Customer:     item.Customer.Name,
+		Source:       listing.Source,
+		Deadline:     item.DeadlineAt,
+		NMC:          item.NMC,
+		OfferRub:     item.OfferRub,
+		Status:       item.Status,
+		ProductState: item.ProductState,
 	}
 }

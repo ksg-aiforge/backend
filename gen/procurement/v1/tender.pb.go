@@ -491,8 +491,10 @@ type Tender struct {
 	SimplifiedSubmission *bool                  `protobuf:"varint,29,opt,name=simplified_submission,json=simplifiedSubmission,proto3,oneof" json:"simplified_submission,omitempty"`
 	CommentsCount        int32                  `protobuf:"varint,30,opt,name=comments_count,json=commentsCount,proto3" json:"comments_count,omitempty"`
 	OfferRub             *float64               `protobuf:"fixed64,31,opt,name=offer_rub,json=offerRub,proto3,oneof" json:"offer_rub,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Current catalog coverage: found, not_found, review, or not_calculated.
+	ProductState  *string `protobuf:"bytes,32,opt,name=product_state,json=productState,proto3,oneof" json:"product_state,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Tender) Reset() {
@@ -740,6 +742,13 @@ func (x *Tender) GetOfferRub() float64 {
 		return *x.OfferRub
 	}
 	return 0
+}
+
+func (x *Tender) GetProductState() string {
+	if x != nil && x.ProductState != nil {
+		return *x.ProductState
+	}
+	return ""
 }
 
 // A manager decision or its immutable history item.
@@ -1541,7 +1550,7 @@ const file_procurement_v1_tender_proto_rawDesc = "" +
 	"\x04days\x18\x02 \x01(\x05H\x00R\x04days\x88\x01\x01\x12\x19\n" +
 	"\x05basis\x18\x03 \x01(\tH\x01R\x05basis\x88\x01\x01B\a\n" +
 	"\x05_daysB\b\n" +
-	"\x06_basis\"\xc5\v\n" +
+	"\x06_basis\"\x81\f\n" +
 	"\x06Tender\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x123\n" +
 	"\blistings\x18\x02 \x03(\v2\x17.procurement.v1.ListingR\blistings\x12\x14\n" +
@@ -1578,7 +1587,8 @@ const file_procurement_v1_tender_proto_rawDesc = "" +
 	"\bsmb_only\x18\x1c \x01(\bH\x06R\asmbOnly\x88\x01\x01\x128\n" +
 	"\x15simplified_submission\x18\x1d \x01(\bH\aR\x14simplifiedSubmission\x88\x01\x01\x12%\n" +
 	"\x0ecomments_count\x18\x1e \x01(\x05R\rcommentsCount\x12 \n" +
-	"\toffer_rub\x18\x1f \x01(\x01H\bR\bofferRub\x88\x01\x01B\b\n" +
+	"\toffer_rub\x18\x1f \x01(\x01H\bR\bofferRub\x88\x01\x01\x12(\n" +
+	"\rproduct_state\x18  \x01(\tH\tR\fproductState\x88\x01\x01B\b\n" +
 	"\x06_scoreB\r\n" +
 	"\v_lot_numberB\x16\n" +
 	"\x14_offer_validity_daysB\x19\n" +
@@ -1588,7 +1598,8 @@ const file_procurement_v1_tender_proto_rawDesc = "" +
 	"\t_smb_onlyB\x18\n" +
 	"\x16_simplified_submissionB\f\n" +
 	"\n" +
-	"_offer_rub\"t\n" +
+	"_offer_rubB\x10\n" +
+	"\x0e_product_state\"t\n" +
 	"\bDecision\x12\x14\n" +
 	"\x05value\x18\x01 \x01(\tR\x05value\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12*\n" +
