@@ -113,6 +113,26 @@ func TestTenderListSQLAcceptance(t *testing.T) {
 	}
 }
 
+func TestTenderListSQLCountMatchesUnpaginatedFilteredResult(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	manager := NewTenderReadManager(storecockroach.New(slog.Default(), db), tenderListSQLSettings())
+	for _, test := range append(tenderListSQLQueries(), struct {
+		name  string
+		query TenderReadQuery
+	}{name: "zero", query: TenderReadQuery{Text: "definitely-missing"}}) {
+		t.Run(test.name, func(t *testing.T) {
+			query := test.query
+			query.Page, query.PageSize, query.PageToken = 1, 10_000, ""
+			list, err := manager.List(t.Context(), tenderListSQLFixedNow(), query)
+			require.NoError(t, err)
+			total, err := manager.Count(t.Context(), tenderListSQLFixedNow(), test.query)
+			require.NoError(t, err)
+			require.Equal(t, int32(len(list.Items)), total)
+		})
+	}
+}
+
 func TestTenderListSQLCursorWalkMatchesOneShot(t *testing.T) {
 	db := tenderListSQLDatabase(t)
 	seedTenderListSQLFixtures(t, db)

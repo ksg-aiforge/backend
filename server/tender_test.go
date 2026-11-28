@@ -40,6 +40,16 @@ type tenderReader struct {
 	feed       []manager.TenderFeedEntry
 	exportRows []manager.TenderExportRow
 	files      map[string]entities.TenderReadFile
+	count      int32
+}
+
+func (r *tenderReader) Count(
+	_ context.Context,
+	_ time.Time,
+	query manager.TenderReadQuery,
+) (int32, error) {
+	r.query = query
+	return r.count, r.err
 }
 
 func (r *tenderReader) GetFile(
@@ -233,6 +243,36 @@ func TestListTendersWireOmitsDeprecatedTotalAndDecodesLegacy(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(legacyWire, legacy))
 	require.Equal(t, int32(37), legacy.GetTotal()) //nolint:staticcheck // Verify deprecated wire compatibility.
 }
+
+func TestCountTendersUsesListFiltersAndReturnsZeroExplicitly(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	reader := &tenderReader{}
+	service, handler := testTenderHandler(t, reader, now)
+	response, err := service.CountTenders(t.Context(), &procurementv1.CountTendersRequest{
+		Q: "  лицензия ", Source: []string{"tektorg"}, Status: []string{"new"},
+		Score: []string{"3"}, Vendor: []string{"kaspersky"}, DeadlineFrom: "2026-11-28",
+		DeadlineTo: "2026-11-30", NmcMin: serverFloat64Ptr(10), NmcMax: serverFloat64Ptr(20), IncludeArchived: true,
+	})
+	require.NoError(t, err)
+	require.Zero(t, response.GetTotal())
+	require.Equal(t, manager.TenderReadQuery{
+		Text: "лицензия", Sources: []string{"tektorg"}, Statuses: []string{"new"},
+		Scores: []string{"3"}, Vendors: []string{"kaspersky"}, DeadlineFrom: serverStringPtr("2026-11-28"),
+		DeadlineTo: serverStringPtr("2026-11-30"), NMCMin: serverFloat64Ptr(10), NMCMax: serverFloat64Ptr(20),
+		IncludeArchived: true,
+	}, reader.query)
+
+	httpResult := httptest.NewRecorder()
+	handler.ServeHTTP(httpResult, httptest.NewRequest(
+		http.MethodGet, "/api/v1/tenders/count?source=tektorg", nil,
+	))
+	require.Equal(t, http.StatusOK, httpResult.Code, httpResult.Body.String())
+	require.JSONEq(t, `{"total":0}`, httpResult.Body.String())
+}
+
+func serverStringPtr(value string) *string { return &value }
+
+func serverFloat64Ptr(value float64) *float64 { return &value }
 
 func TestTenderServerMapsOnlyInvalidPageTokenToInvalidArgument(t *testing.T) {
 	service := NewTenderServer(

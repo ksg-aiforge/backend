@@ -145,3 +145,23 @@ func TestTenderListDefaultPageUsesPreparedRangeWithoutCountOrDomainJoins(t *test
 	require.Contains(t, normalized, "limit ?")
 	require.Equal(t, 51, args[len(args)-1])
 }
+
+func TestTenderListCountUsesOnlySharedProjectionFilters(t *testing.T) {
+	t.Parallel()
+
+	from := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	request := entities.TenderListPageRequest{
+		Text: "license", Sources: []string{"tektorg"}, Statuses: []string{"new"}, Scores: []string{"3"},
+		Vendors: []string{"kaspersky"}, DeadlineFrom: &from, NMCMin: floatPointer(10),
+		Sort: entities.TenderListSort{Key: "title", Direction: "desc"}, Page: 9, PageSize: 1, PageToken: "ignored",
+	}
+	filters, filterArgs := tenderListProjectionFiltersSQL(request)
+	query, args := tenderListCountSQL(request)
+	require.Equal(t, "SELECT count(*) FROM procurement_list_unit WHERE list_visible"+filters, query)
+	require.Equal(t, filterArgs, args)
+	require.NotContains(t, strings.ToLower(query), " order by ")
+	require.NotContains(t, strings.ToLower(query), " limit ")
+	require.NotContains(t, strings.ToLower(query), " join ")
+}
+
+func floatPointer(value float64) *float64 { return &value }
