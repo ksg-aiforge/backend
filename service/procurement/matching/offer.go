@@ -42,6 +42,34 @@ type LineMatch struct {
 	Query      entities.CatalogQuery `json:"query"`
 	Candidates []int64               `json:"candidates"`
 	Decisions  []Assessment          `json:"decisions,omitempty"`
+	// CustomerTerms are request conditions that were not verified against the catalog.
+	CustomerTerms []string `json:"customerTerms,omitempty"`
+	// ManualCheck is set on an offered line that carries unverified customer terms;
+	// Note is the text for the offer next to such a line.
+	ManualCheck bool   `json:"manualCheck,omitempty"`
+	Note        string `json:"note,omitempty"`
+}
+
+// markManualCheck flags an offered line whose customer terms the catalog cannot prove.
+func markManualCheck(m *LineMatch) {
+	if m.State != matchedState || len(m.CustomerTerms) == 0 {
+		return
+	}
+	m.ManualCheck = true
+	m.Note = "Условия заказчика не проверены по каталогу, требуется ручная проверка: " + strings.Join(
+		m.CustomerTerms,
+		"; ",
+	)
+}
+
+func customerTerms(l Line) []string {
+	var out []string
+	for _, f := range l.Facts {
+		if f.Field == customerTermField && !slices.Contains(out, f.Value) {
+			out = append(out, f.Value)
+		}
+	}
+	return out
 }
 
 func amount(s string) (*big.Rat, bool) {
@@ -49,18 +77,42 @@ func amount(s string) (*big.Rat, bool) {
 	return r, ok && r.Sign() >= 0
 }
 
-var integer = regexp.MustCompile(`[0-9]+`)
-
+// oneInt reads exactly one whole number: thousands groups ("1 850") and a zero fraction
+// ("1850,00") are accepted, ranges, fractions and several numbers are not.
 func oneInt(s string) int64 {
-	ns := integer.FindAllString(s, 2)
-	if len(ns) != 1 || strings.Contains(s, "-") || strings.Contains(s, "−") {
+	if strings.Contains(s, "-") || strings.Contains(s, "−") {
 		return 0
 	}
-	n, err := strconv.ParseInt(ns[0], 10, 64)
-	if err != nil || n < 1 || n > 1_000_000_000 {
+	v, ok := amount(canonicalQuantity(s))
+	if !ok || !v.IsInt() {
 		return 0
 	}
-	return n
+	n := v.Num()
+	if !n.IsInt64() || n.Int64() < 1 || n.Int64() > 1_000_000_000 {
+		return 0
+	}
+	return n.Int64()
+}
+
+var groupedThousands = regexp.MustCompile(`([0-9])[ \x{00a0}\x{202f}]([0-9]{3})\b`)
+var rangeLimits = regexp.MustCompile(`([0-9]+)\s*(?:-|–|—|до)\s*([0-9]+)`)
+
+// intRange reads a closed tier such as "50-99" or "от 50 до 99".
+func intRange(s string) (int64, int64, bool) {
+	for {
+		grouped := groupedThousands.ReplaceAllString(s, "$1$2")
+		if grouped == s {
+			break
+		}
+		s = grouped
+	}
+	m := rangeLimits.FindStringSubmatch(s)
+	if m == nil {
+		return 0, 0, false
+	}
+	lo, e1 := strconv.ParseInt(m[1], 10, 64)
+	hi, e2 := strconv.ParseInt(m[2], 10, 64)
+	return lo, hi, e1 == nil && e2 == nil && lo >= 1 && hi >= lo && hi <= 1_000_000_000
 }
 func metric(s string) string {
 	s = strings.ToLower(s)
@@ -70,14 +122,68 @@ func metric(s string) string {
 		strings.Contains(s, "рабочую стан"),
 		strings.Contains(s, "компьютер"),
 		strings.Contains(s, "пк"),
-		strings.Contains(s, "device"):
-		return "device"
+		strings.Contains(s, "device"),
+		strings.Contains(s, "узл"),
+		strings.Contains(s, "node"):
+		return deviceMetric
 	case strings.Contains(s, "пользоват"), strings.Contains(s, "user"):
-		return "user"
+		return userMetric
 	case strings.Contains(s, "сервер"), strings.Contains(s, "server"):
-		return "server"
+		return serverMetric
 	}
 	return ""
+}
+
+// capacityRange returns the tier of a card sold per unit inside a closed range
+// ("К-во узлов: от 50 до 99"). The unit count is the order, not a pack size.
+func capacityRange(p entities.CatalogProduct, want string, tier [2]int64) (int64, int64) {
+	for _, kv := range p.Params {
+		label := strings.ToLower(kv.Name)
+		if want != "" && metric(label+" "+kv.Value) != want {
+			continue
+		}
+		if strings.Contains(label, "кол") || strings.Contains(label, "к-во") || strings.Contains(label, "capacity") ||
+			strings.Contains(label, "число") {
+
+			// Without a stated unit only an identical tier is trusted.
+			if lo, hi, ok := intRange(kv.Value); ok && (want != "" || (lo == tier[0] && hi == tier[1])) {
+				return lo, hi
+			}
+		}
+	}
+	return 0, 0
+}
+
+// cardTiers returns every closed unit range of a card, whatever the stated metric.
+func cardTiers(p entities.CatalogProduct) [][2]int64 {
+	var out [][2]int64
+	for _, kv := range p.Params {
+		if countedCatalogParameter(kv.Name) {
+			// Any counted range is treated as a tier: an extra refusal (cores) is safe, a missed
+			// upper bound (licences, addresses) would be a false offer.
+			if lo, hi, ok := intRange(kv.Value); ok {
+				out = append(out, [2]int64{lo, hi})
+			}
+		}
+	}
+	return out
+}
+
+func countedCatalogParameter(name string) bool {
+	label := strings.ToLower(name)
+	return strings.Contains(label, "кол") || strings.Contains(label, "к-во") ||
+		strings.Contains(label, "capacity") || strings.Contains(label, "число")
+}
+
+// withinTiers reports that the count lies inside every counted range of the card and the
+// minimum order equals the lower bound of each (a per-unit price). A card without ranges passes.
+func withinTiers(p entities.CatalogProduct, count int64) bool {
+	for _, tier := range cardTiers(p) {
+		if int64(p.MinQuantity) != tier[0] || count < tier[0] || count > tier[1] {
+			return false
+		}
+	}
+	return true
 }
 func capacity(p entities.CatalogProduct, want string) int64 {
 	// A named capacity must use the same licensing metric as the requirement.
@@ -117,8 +223,8 @@ type licenseDemand struct {
 func demandFor(l Line) (licenseDemand, bool) {
 	d := licenseDemand{metric: metric(l.Value("metric"))}
 	for _, f := range l.Facts {
-		if f.Field != coverageField {
-			continue
+		if f.Field != coverageField || (durationMarker.MatchString(f.Value) && metric(f.Value) == "") {
+			continue // a period (warranty, term) is not a licensing capacity
 		}
 		m := metric(f.Value)
 		if m != "" && d.metric != "" && m != d.metric {
@@ -126,6 +232,10 @@ func demandFor(l Line) (licenseDemand, bool) {
 		}
 		if m != "" {
 			d.metric = m
+		}
+		if lo, hi, ok := intRange(f.Value); ok {
+			d.minimum, d.maximum = lo, hi
+			continue
 		}
 		n := oneInt(f.Value)
 		if n == 0 {
@@ -143,20 +253,28 @@ func demandFor(l Line) (licenseDemand, bool) {
 	}
 	return d.withOrder(l)
 }
+
+func countUnits() []string {
+	return []string{
+		"шт", "штука", "штук", "ед", "единица", "условная единица", "усл. ед",
+		"лицензия", "лицензии", "лицензий", "licenses", "pcs",
+	}
+}
+
 func (d licenseDemand) withOrder(l Line) (licenseDemand, bool) {
 	if order := l.Value(orderQuantityField); order != "" {
 		n := oneInt(order)
 		if n == 0 {
 			return d, false
 		}
-		u := strings.ToLower(strings.TrimSpace(l.Value("order_unit")))
-		switch {
-		case metric(u) != "":
-			if (d.metric != "" && d.metric != metric(u)) || (d.minimum != 0 && d.minimum != n) {
+		u := normalUnit(l.Value(orderUnitField))
+		switch u {
+		case deviceMetric, userMetric, serverMetric:
+			var ok bool
+			if d, ok = d.orderedIn(u, n); !ok {
 				return d, false
 			}
-			d.metric, d.minimum, d.exact = metric(u), n, true
-		case u == "" || slices.Contains([]string{"шт", "шт.", "штука", "штук", "ед", "ед.", "единица", "условная единица", "усл. ед.", "лицензия", "лицензии", "лицензий", "licenses", "pcs"}, u):
+		case "", countUnit:
 			d.ordered = n
 		default:
 			return d, false
@@ -165,21 +283,93 @@ func (d licenseDemand) withOrder(l Line) (licenseDemand, bool) {
 	return d, d.minimum > 0 || d.ordered > 0
 }
 
+// orderedIn applies an order stated in a licensing metric ("50 узлов") to the demand.
+func (d licenseDemand) orderedIn(m string, n int64) (licenseDemand, bool) {
+	if d.metric != "" && d.metric != m {
+		return d, false
+	}
+	if d.maximum > 0 { // a requested range: the order must lie inside it, and then it is the stated count
+		if n < d.minimum || n > d.maximum {
+			return d, false
+		}
+		d.metric, d.minimum, d.maximum, d.exact = m, n, 0, true
+		return d, true
+	}
+	if d.minimum != 0 && d.minimum != n {
+		return d, false
+	}
+	d.metric, d.minimum, d.exact = m, n, true
+	return d, true
+}
+
+// quantify gives the number of units to buy and the rights they cover; ok is false when no
+// exact offer can be made. Every counted range of the card must hold for the unit count,
+// whichever way the count was found.
 func (d licenseDemand) quantify(
 	l Line,
 	base entities.CatalogProduct,
 	extensions []entities.CatalogProduct,
 ) (int64, int64, bool) {
 
+	count, covered, ok := d.units(l, base, extensions)
+	return count, covered, ok && withinTiers(base, count)
+}
+
+func (d licenseDemand) units(
+	l Line,
+	base entities.CatalogProduct,
+	extensions []entities.CatalogProduct,
+) (int64, int64, bool) {
+
 	count := max(d.ordered, 1)
+	if len(cardTiers(base)) > 0 && d.minimum == 0 && d.maximum == 0 {
+		// A card with counted ranges sells per unit (checked by withinTiers); otherwise the
+		// price basis is unknown and no offer is made.
+		return count, 0, len(extensions) == 0
+	}
 	if d.minimum == 0 && d.maximum == 0 {
 		return count, 0, len(extensions) == 0
 	}
+	if n, ok, found := d.perUnitTier(base, extensions); found {
+		return n, n, ok
+	}
+	return d.byCapacity(l, base, extensions)
+}
+
+// perUnitTier prices a card that sells per unit inside a closed range; found is false when the
+// card has no range for the requested metric.
+func (d licenseDemand) perUnitTier(
+	base entities.CatalogProduct,
+	extensions []entities.CatalogProduct,
+) (int64, bool, bool) {
+
+	lo, hi := capacityRange(base, d.metric, [2]int64{d.minimum, d.maximum})
+	if hi == 0 || len(extensions) != 0 || int64(base.MinQuantity) != lo {
+		return 0, false, false
+	}
+	switch {
+	case d.maximum > 0:
+		n := d.ordered // a tier gives only bounds; never guess the count from them
+		return n, n >= lo && n <= hi && n >= d.minimum && n <= d.maximum, true
+	case d.exact && d.minimum > 0:
+		n := d.minimum // an explicitly stated number of units
+		return n, (d.ordered == 0 || d.ordered == n) && n >= lo && n <= hi, true
+	}
+	return 0, false, false
+}
+
+// byCapacity buys whole packs (or a base licence with one add-on) until the demand is covered.
+func (d licenseDemand) byCapacity(
+	l Line,
+	base entities.CatalogProduct,
+	extensions []entities.CatalogProduct,
+) (int64, int64, bool) {
+
 	packSize := capacity(base, d.metric)
 	if packSize == 0 {
 		return 0, 0, false
 	}
-	covered := packSize
+	count, covered := max(d.ordered, 1), packSize
 	switch len(extensions) {
 	case 0:
 		if d.ordered == 0 {
@@ -235,7 +425,7 @@ func component(p entities.CatalogProduct, count int64) (Component, *big.Rat) {
 }
 func quoteOption(l Line, items []entities.CatalogProduct) (Quote, bool) {
 	d, ok := demandFor(l)
-	if !ok || len(items) == 0 {
+	if !ok || len(items) == 0 || len(l.Questions) > 0 {
 		return Quote{}, false
 	}
 	count, covered, ok := d.quantify(l, items[0], items[1:])
@@ -243,10 +433,13 @@ func quoteOption(l Line, items []entities.CatalogProduct) (Quote, bool) {
 		return Quote{}, false
 	}
 	q := Quote{Coverage: covered, Excess: covered - d.minimum, VATKnown: true}
+	if d.maximum > 0 { // a per-unit tier is bought exactly as ordered
+		q.Excess = 0
+	}
 	total := new(big.Rat)
 	priced := true
 	for _, p := range items {
-		if p.RemovedAt != nil || count < int64(p.MinQuantity) {
+		if p.RemovedAt != nil || count < int64(p.MinQuantity) || !withinTiers(p, count) {
 			return Quote{}, false
 		}
 		if p.HasVAT == nil || (*p.HasVAT && (p.VATPercent == nil || *p.VATPercent < 0 || *p.VATPercent > 100)) {
@@ -317,6 +510,8 @@ type Requirement struct {
 	ID string `json:"id"`
 }
 
+const rawConsistency = "raw_consistency"
+
 func requirements(l Line) []Requirement {
 	var out []Requirement
 	for _, f := range l.Facts {
@@ -326,10 +521,11 @@ func requirements(l Line) []Requirement {
 			stackingField,
 			bundleField,
 			orderQuantityField,
-			"order_unit",
+			orderUnitField,
 			"delivery",
 			"payment",
-			"quote_validity":
+			"quote_validity",
+			customerTermField:
 			continue
 		}
 		out = append(out, Requirement{ID: fmt.Sprintf("r%d", len(out)+1), Fact: f})
@@ -380,7 +576,7 @@ func namedProductMismatch(l Line, p entities.CatalogProduct) bool {
 	return needle != "" && !strings.Contains(normalize(p.Name), needle)
 }
 func makeOption(l Line, items []entities.CatalogProduct) (Option, bool) {
-	o := Option{Mode: "exact", Items: items}
+	o := Option{Mode: exactValue, Items: items}
 	for _, p := range items {
 		o.Cards = append(o.Cards, catalogCard(p))
 	}
@@ -400,6 +596,9 @@ func makeOption(l Line, items []entities.CatalogProduct) (Option, bool) {
 	if len(o.Requirements) == 0 {
 		return o, false
 	}
+	// The raw line is always checked against the card: Extract may have kept no
+	// fact for the kind of right, term or quantity that the line itself states.
+	o.Requirements = append(o.Requirements, rawConsistency)
 	if len(items) == 2 {
 		o.Requirements = append(o.Requirements, "bundle_compatibility", "added_rights")
 	}

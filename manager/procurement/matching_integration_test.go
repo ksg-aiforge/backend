@@ -123,6 +123,11 @@ func (f *matchingFixture) Chat(
 							Verdict:  "yes",
 							Evidence: []matching.Evidence{{ID: "p522496.sku", Quote: fixtureSKU}},
 						},
+						{
+							ID:       "raw_consistency",
+							Verdict:  "yes",
+							Evidence: []matching.Evidence{{ID: "p522496.sku", Quote: fixtureSKU}},
+						},
 					},
 				},
 			},

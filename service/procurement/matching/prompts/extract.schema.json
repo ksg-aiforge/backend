@@ -63,7 +63,8 @@
               "delivery",
               "payment",
               "quote_validity",
-              "other"
+              "other",
+              "customer_term"
             ]
           },
           "value": {

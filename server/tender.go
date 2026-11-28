@@ -419,7 +419,7 @@ func proposalDraftProto(draft manager.TenderProposalDraft) *procurementv1.Propos
 	for _, row := range draft.Rows {
 		rows = append(rows, &procurementv1.ProposalRow{
 			Id: row.ID, Sku: row.SKU, Name: row.Name, Qty: row.Qty, PriceRub: row.PriceRub,
-			VatRate: boundedInt32(row.VATRate),
+			VatRate: boundedInt32(row.VATRate), ManualCheck: row.ManualCheck, ManualCheckNote: row.ManualCheckNote,
 		})
 	}
 	return &procurementv1.ProposalDraft{
