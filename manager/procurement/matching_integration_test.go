@@ -265,12 +265,28 @@ func TestMatchingFromAdmissionToPartialDraft(t *testing.T) {
 		matching.Selector{Index: f, Model: n, Catalog: f, Pages: f},
 		MatchingVersions{id, id, n.Version},
 	)
-	for range 10 {
-		require.NoError(t, m.Schedule(ctx))
-		if m.after == (entities.ProcurementKey{}) {
-			break
-		}
-	}
+	// Place a complete page of older qualifications before the current admitted tender.
+	run(`
+		INSERT INTO procurement(source,external_id,number,summary,status)
+		SELECT $1,'00-'||n::STRING,n::STRING,'{}','open' FROM generate_series(1,50) AS g(n)
+	`, key.Source)
+	run(`
+		INSERT INTO procurement_qualification(source,external_id,input_version,pipeline_version,admission)
+		SELECT source,external_id,'old-input','old-qualification','[]'
+		FROM procurement WHERE source=$1 AND external_id LIKE '00-%'
+	`, key.Source)
+	run(`
+		INSERT INTO procurement_match(source,external_id,lot,version,scope)
+		VALUES($1,'00-1','','old-match','old-scope')
+	`, key.Source)
+	require.NoError(t, m.Schedule(ctx))
+	var queued, stale bool
+	require.NoError(t, db.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM procurement_match WHERE source=$1 AND external_id='42' AND lot='1'),
+		       EXISTS(SELECT 1 FROM procurement_match WHERE source=$1 AND external_id='00-1')
+	`, key.Source).Scan(&queued, &stale))
+	require.True(t, queued, "a current admission must be scheduled in the first tick")
+	require.False(t, stale, "the scheduler must also prune old matches")
 	for range 5 {
 		run(`UPDATE procurement_match_work SET retry_at=now() WHERE source=$1`, key.Source)
 		_, e := m.ProcessNext(ctx, "matching")

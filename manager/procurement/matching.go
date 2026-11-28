@@ -20,6 +20,7 @@ type MatchingStore interface {
 	RunInTx(context.Context, func(context.Context) error) error
 	RunInReadTx(context.Context, func(context.Context) error) error
 	MatchingCandidates(context.Context, entities.ProcurementKey, int) ([]entities.ProcurementKey, error)
+	ReadyMatchingCandidates(context.Context, string, entities.ProcurementKey, int) ([]entities.ProcurementKey, error)
 	IndexGeneration(context.Context, string) (string, error)
 	ScheduleMatch(context.Context, entities.MatchKey) error
 	PruneMatches(context.Context, entities.ProcurementKey, []string) error
@@ -37,6 +38,7 @@ type MatchingManager struct {
 	selector                             matching.Selector
 	index, qualificationVersion, version string
 	after                                entities.ProcurementKey
+	readyAfter                           entities.ProcurementKey
 }
 type MatchingVersions struct{ Index, Qualification, Pipeline string }
 
@@ -152,20 +154,41 @@ func (m *MatchingManager) Schedule(ctx context.Context) error {
 	if err != nil || generation == "" {
 		return err
 	}
-	keys, err := m.store.MatchingCandidates(ctx, m.after, 50)
+	const batchSize = 50
+	// Reserve part of each tick for pruning matches whose qualification or catalog scope changed.
+	const readyLimit = 40
+	ready, err := m.store.ReadyMatchingCandidates(ctx, m.qualificationVersion, m.readyAfter, readyLimit)
 	if err != nil {
 		return err
 	}
+	if scheduleErr := m.scheduleMatchingPage(ctx, ready, &m.readyAfter, readyLimit); scheduleErr != nil {
+		return scheduleErr
+	}
+	sweepLimit := batchSize - len(ready)
+	keys, err := m.store.MatchingCandidates(ctx, m.after, sweepLimit)
+	if err != nil {
+		return err
+	}
+	return m.scheduleMatchingPage(ctx, keys, &m.after, sweepLimit)
+}
+
+func (m *MatchingManager) scheduleMatchingPage(
+	ctx context.Context,
+	keys []entities.ProcurementKey,
+	after *entities.ProcurementKey,
+	limit int,
+) error {
+
 	for _, k := range keys {
-		if err = m.store.RunInTx(ctx, func(ctx context.Context) error {
+		if err := m.store.RunInTx(ctx, func(ctx context.Context) error {
 			admitted, loadErr := m.admissions(ctx, k)
 			if loadErr != nil {
 				return loadErr
 			}
 			keep := make([]string, 0, len(admitted))
 			for lot, input := range admitted {
-				if err = m.store.ScheduleMatch(ctx, input.key); err != nil {
-					return err
+				if scheduleErr := m.store.ScheduleMatch(ctx, input.key); scheduleErr != nil {
+					return scheduleErr
 				}
 				keep = append(keep, lot)
 			}
@@ -173,10 +196,10 @@ func (m *MatchingManager) Schedule(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
-		m.after = k
+		*after = k
 	}
-	if len(keys) < 50 {
-		m.after = entities.ProcurementKey{}
+	if len(keys) < limit {
+		*after = entities.ProcurementKey{}
 	}
 	return nil
 }
