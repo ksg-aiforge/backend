@@ -151,8 +151,9 @@ func capacityRange(p entities.CatalogProduct, want string, tier [2]int64) (int64
 	return 0, 0
 }
 
-// cardTier returns the closed unit range of a card regardless of the stated metric.
-func cardTier(p entities.CatalogProduct) (int64, int64) {
+// cardTiers returns every closed unit range of a card, whatever the stated metric.
+func cardTiers(p entities.CatalogProduct) [][2]int64 {
+	var out [][2]int64
 	for _, kv := range p.Params {
 		label := strings.ToLower(kv.Name)
 		if strings.Contains(label, "кол") || strings.Contains(label, "к-во") || strings.Contains(label, "capacity") ||
@@ -161,11 +162,11 @@ func cardTier(p entities.CatalogProduct) (int64, int64) {
 			// Any counted range is treated as a tier: an extra refusal (cores) is safe, a missed
 			// upper bound (licences, addresses) would be a false offer.
 			if lo, hi, ok := intRange(kv.Value); ok {
-				return lo, hi
+				out = append(out, [2]int64{lo, hi})
 			}
 		}
 	}
-	return 0, 0
+	return out
 }
 func capacity(p entities.CatalogProduct, want string) int64 {
 	// A named capacity must use the same licensing metric as the requirement.
@@ -282,9 +283,16 @@ func (d licenseDemand) quantify(
 ) (int64, int64, bool) {
 
 	count := max(d.ordered, 1)
-	if lo, hi := cardTier(base); hi > 0 && int64(base.MinQuantity) == lo && (d.minimum == 0 && d.maximum == 0) {
-		// A per-unit tier card sells only inside its own bounds, whatever Extract kept.
-		return count, 0, len(extensions) == 0 && count >= lo && count <= hi
+	if tiers := cardTiers(base); len(tiers) > 0 && d.minimum == 0 && d.maximum == 0 {
+		// A card with counted ranges sells only inside every one of them, and only when the
+		// minimum order equals the lower bound (a per-unit price); otherwise the price basis
+		// (per unit or per pack) is unknown and no offer is made.
+		for _, tier := range tiers {
+			if int64(base.MinQuantity) != tier[0] || count < tier[0] || count > tier[1] {
+				return 0, 0, false
+			}
+		}
+		return count, 0, len(extensions) == 0
 	}
 	if d.minimum == 0 && d.maximum == 0 {
 		return count, 0, len(extensions) == 0

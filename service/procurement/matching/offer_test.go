@@ -585,3 +585,30 @@ func TestRefusalQuoteMustBeMoreThanAFragment(t *testing.T) {
 		require.NotEqual(t, "no", c.Verdict, "a two-letter fragment is not a contradiction")
 	}
 }
+
+func TestCountedRangeWithAnyMinimumOrderNeverSkipsTheBounds(t *testing.T) {
+	price := "100"
+	vat := false
+	card := func(minQty int, params ...entities.CatalogParam) []entities.CatalogProduct {
+		return []entities.CatalogProduct{
+			{ProductID: 1, SKU: "T", Name: "Tier", Price: &price, HasVAT: &vat, MinQuantity: minQty, Params: params},
+		}
+	}
+	order := func(n string) Line {
+		return Line{Facts: []Fact{{Field: orderQuantityField, Value: n}, {Field: "order_unit", Value: "шт"}}}
+	}
+	licences := entities.CatalogParam{Name: "Количество лицензий", Value: "от 50 до 99"}
+	for _, minQty := range []int{0, 1} {
+		_, ok := quoteOption(order("5"), card(minQty, licences))
+		require.False(t, ok, "minimum order does not equal the lower bound: the price basis is unknown, so no offer")
+		_, ok = quoteOption(order("150"), card(minQty, licences))
+		require.False(t, ok)
+	}
+	// Every counted range of the card must hold, not only the first one.
+	cores := entities.CatalogParam{Name: "Число ядер", Value: "1-16"}
+	nodes := entities.CatalogParam{Name: "Количество узлов", Value: "от 50 до 99"}
+	_, ok := quoteOption(order("5"), card(1, cores, nodes))
+	require.False(t, ok)
+	_, ok = quoteOption(order("60"), card(50, nodes))
+	require.True(t, ok, "the per-node card whose minimum order equals its lower bound still prices")
+}
