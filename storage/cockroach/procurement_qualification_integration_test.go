@@ -615,3 +615,57 @@ func TestRebuildTenderStateRepairsLegacyCardWithoutChangingQualificationWork(t *
 	require.Equal(t, "legacy-lease", stored.LeaseToken)
 	require.WithinDuration(t, leaseUntil, stored.LeaseUntil, time.Microsecond)
 }
+
+func TestQualificationIsClaimedByDeadlineFirst(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	source := "priority-" + rand.Text()
+	version := "v9-" + rand.Text()
+	now := time.Now().UTC()
+	// Scheduled in alphabetical order, as the cursor does: the urgent one comes last.
+	cases := []struct {
+		id       string
+		deadline *time.Time
+	}{
+		{"a-no-date", nil},
+		{"b-far", timePointer(now.Add(60 * 24 * time.Hour))},
+		{"c-soon", timePointer(now.Add(36 * time.Hour))},
+	}
+	for _, c := range cases {
+		key := entities.ProcurementKey{Source: source, ExternalID: c.id}
+		_, err := db.db.ExecContext(ctx, `
+			INSERT INTO procurement (source, external_id, number, summary, status)
+			VALUES ($1, $2, '1', '{"status":"open","title":"Лицензия ПО"}'::JSONB, 'open')
+		`, key.Source, key.ExternalID)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, _ = db.db.ExecContext(context.Background(),
+				"DELETE FROM procurement WHERE source=$1 AND external_id=$2", key.Source, key.ExternalID)
+		})
+		card := entities.ProcurementCard{ProcurementSummary: entities.ProcurementSummary{
+			Key: key, Number: "1", Status: entities.ProcurementStatusOpen, Deadline: c.deadline,
+		}}
+		cardVersion, payload, err := encodeCard(card)
+		require.NoError(t, err)
+		_, err = db.saveCardVersion(ctx, key, card, cardVersion, payload)
+		require.NoError(t, err)
+		require.NoError(t, db.RunInTx(ctx, func(txCtx context.Context) error {
+			input, loadErr := db.qualificationInput(txCtx, key, version)
+			if loadErr != nil {
+				return loadErr
+			}
+			return db.scheduleQualificationInput(txCtx, input)
+		}))
+	}
+	var order []string
+	for range cases {
+		input, err := db.ClaimQualification(ctx, version)
+		require.NoError(t, err)
+		require.NotNil(t, input)
+		order = append(order, input.Key.ExternalID)
+	}
+	// the urgent one jumps the queue; the others keep the order they were scheduled in
+	require.Equal(t, []string{"c-soon", "a-no-date", "b-far"}, order)
+}
+
+func timePointer(value time.Time) *time.Time { return &value }

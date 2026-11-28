@@ -17,7 +17,7 @@ type subjectFirstRequeueCandidate struct {
 	admission []byte
 }
 
-// PreviewSubjectFirstRequeue builds a manifest entry for a current canary result without changing it.
+// PreviewSubjectFirstRequeue builds a manifest entry for a current subject-first (cascade) result without changing it.
 func (s *Storage) PreviewSubjectFirstRequeue(
 	ctx context.Context, key entities.ProcurementKey, pipeline, subjectVersion string,
 ) (storage.SubjectFirstRequeueEntry, storage.SubjectFirstRequeueStatus, error) {

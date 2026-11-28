@@ -79,6 +79,18 @@ func TestRenderedAPIConfigPreservesVersionsWithoutAgentSecrets(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, sourceSettings, projectedSettings)
 
+	// the cascade of the source reaches the API: its version is the one of the agent, not the common path alone
+	agentVersion, err := QualificationPipelineVersion(source)
+	require.NoError(t, err)
+	require.Equal(t, agentVersion, projectedSettings.QualificationVersion)
+	require.True(t, projected.Procurement.Qualification.SubjectFirst.SecondStage.Enabled)
+	commonOnly := *source
+	commonOnly.Procurement = ProcurementConfig{}
+	commonVersion, err := QualificationPipelineVersion(&commonOnly)
+	require.NoError(t, err)
+	require.NotEqual(t, commonVersion, projectedSettings.QualificationVersion)
+	require.Zero(t, projected.Procurement.Qualification.SubjectFirst.PriceInputPer1M)
+
 	require.True(t, projected.API.RequireVersionSettings)
 	require.Empty(t, projected.Cockroach.User)
 	require.Empty(t, projected.Cockroach.Password)
@@ -99,7 +111,7 @@ func TestRenderedAPIConfigPreservesVersionsWithoutAgentSecrets(t *testing.T) {
 func tenderVersionTestConfig() *Config {
 	stages := map[string]LLMStageConfig{
 		qualificationLLMStage: {
-			Provider: "openrouter", Model: "qualification-model", Reasoning: "low", MaxTokens: 2800,
+			Provider: "openrouter", Model: "openai/gpt-oss-20b", Reasoning: "low", MaxTokens: 2800,
 		},
 		"procurementMatchExtract": {
 			Provider: "openrouter", Model: "matching-model", Reasoning: "minimal", MaxTokens: 8192,

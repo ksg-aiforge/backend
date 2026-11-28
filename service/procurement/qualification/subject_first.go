@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"regexp"
 	"slices"
 	"strings"
@@ -95,19 +94,60 @@ func NewSubjectClassifier(
 	client proxyv1.NeuralProxyAPIClient, key string, settings SubjectSettings,
 ) (*SubjectClassifier, error) {
 
+	return newSubjectClassifier(client, key, settings, firstStageSpec())
+}
+
+// subjectSpec is what differs between the stages: the prompt, the identity tag and the allowed model
+// families, so the sessions and versions of the stages never mix.
+type subjectSpec struct {
+	prompt     string
+	tag        string
+	modelError string
+	allowed    func(model string) bool
+}
+
+// The short call is built and measured for open-source gpt-oss models through OpenRouter only.
+func firstStageSpec() subjectSpec {
+	return subjectSpec{
+		prompt: subjectPrompt, tag: "subject-first-v4",
+		modelError: "subject classifier needs an openai/gpt-oss-* model through openrouter",
+		allowed:    func(model string) bool { return strings.HasPrefix(model, subjectModelPrefix) },
+	}
+}
+
+// SubjectVersion is the version of the first stage for a reader: it needs no key and no connection,
+// and is the same value as SubjectClassifier.Info().Version for the same settings.
+func SubjectVersion(settings SubjectSettings) (string, error) {
+	checked, err := checkSubjectSettings(settings, firstStageSpec())
+	return checked.version, err
+}
+
+// subjectIdentity is the text a stage version is hashed from.
+func subjectIdentity(tag, model string, effort proxyv1.ReasoningEffort, maxTokens int32, prompt string) string {
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%q\x00%d\x00%s\x00%s",
+		tag, ProviderOpenRouter, model, effort, maxTokens, prompt, subjectSchema)
+}
+
+type checkedSubject struct {
+	model   string
+	effort  proxyv1.ReasoningEffort
+	system  string
+	timeout time.Duration
+	version string
+}
+
+// checkSubjectSettings validates the settings of a stage (without its key) and computes its version.
+func checkSubjectSettings(settings SubjectSettings, spec subjectSpec) (checkedSubject, error) {
+	var checked checkedSubject
 	model := strings.TrimSpace(settings.Model)
 	if model == "" || settings.MaxTokens <= 0 {
-		return nil, errors.New("subject classifier requires a model and a positive maxTokens")
+		return checked, errors.New("subject classifier requires a model and a positive maxTokens")
 	}
-	// The short call is built and measured for open-source gpt-oss models through OpenRouter only.
-	if settings.Provider != ProviderOpenRouter || !strings.HasPrefix(model, subjectModelPrefix) {
-		return nil, errors.New("subject classifier needs an openai/gpt-oss-* model through openrouter")
-	}
-	if strings.TrimSpace(key) == "" {
-		return nil, errors.New("subject classifier provider key is empty")
+	if settings.Provider != ProviderOpenRouter || !spec.allowed(model) {
+		return checked, errors.New(spec.modelError)
 	}
 	if settings.CallTimeout < 0 {
-		return nil, errors.New("subject classifier call timeout cannot be negative")
+		return checked, errors.New("subject classifier call timeout cannot be negative")
 	}
 	timeout := settings.CallTimeout
 	if timeout == 0 {
@@ -115,23 +155,35 @@ func NewSubjectClassifier(
 	}
 	effort, err := reasoningEffort(settings.Reasoning)
 	if err != nil {
+		return checked, err
+	}
+	system := strings.TrimSpace(spec.prompt)
+	if system == "" {
+		return checked, errors.New("subject classifier prompt is empty")
+	}
+	if settings.PriceInputPer1M < 0 || settings.PriceOutputPer1M < 0 {
+		return checked, errors.New("subject classifier prices cannot be negative")
+	}
+	version := fingerprintNeuralSettings(subjectIdentity(spec.tag, model, effort, settings.MaxTokens, system))
+	return checkedSubject{model: model, effort: effort, system: system, timeout: timeout, version: version}, nil
+}
+
+func newSubjectClassifier(
+	client proxyv1.NeuralProxyAPIClient, key string, settings SubjectSettings, spec subjectSpec,
+) (*SubjectClassifier, error) {
+
+	checked, err := checkSubjectSettings(settings, spec)
+	if err != nil {
 		return nil, err
 	}
-	system := strings.TrimSpace(subjectPrompt)
-	if system == "" {
-		return nil, errors.New("subject classifier prompt is empty")
+	if strings.TrimSpace(key) == "" {
+		return nil, errors.New("subject classifier provider key is empty")
 	}
-	identity := fmt.Sprintf("subject-first-v3\x00%s\x00%s\x00%q\x00%d\x00%s\x00%s",
-		ProviderOpenRouter, model, effort, settings.MaxTokens, system, subjectSchema)
-	if settings.PriceInputPer1M < 0 || settings.PriceOutputPer1M < 0 {
-		return nil, errors.New("subject classifier prices cannot be negative")
-	}
-	version := fingerprintNeuralSettings(identity)
 	return &SubjectClassifier{
-		client: client, key: key, model: model, reasoning: effort, maxTokens: settings.MaxTokens,
-		callTimeout: timeout, system: system, effortName: settings.Reasoning, version: version,
+		client: client, key: key, model: checked.model, reasoning: checked.effort, maxTokens: settings.MaxTokens,
+		callTimeout: checked.timeout, system: checked.system, effortName: settings.Reasoning, version: checked.version,
 		priceIn: settings.PriceInputPer1M, priceOut: settings.PriceOutputPer1M,
-		session: fingerprintNeuralSettings("ai-forge-procurement-subject\x00" + version),
+		session: fingerprintNeuralSettings("ai-forge-procurement-subject\x00" + checked.version),
 	}, nil
 }
 
@@ -140,24 +192,6 @@ func (c *SubjectClassifier) Info() SubjectInfo {
 	return SubjectInfo{
 		Model: c.model, Reasoning: c.effortName, MaxTokens: c.maxTokens, Version: c.version, CallTimeout: c.callTimeout,
 	}
-}
-
-// CanaryGroup is the 0..99 group of a procurement; it is in the canary when group < percent.
-func CanaryGroup(key entities.ProcurementKey) int {
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(key.Source + ":" + key.ExternalID))
-	return int(hash.Sum32() % 100)
-}
-
-// InCanary reports whether a procurement belongs to the subject-first sample.
-func InCanary(key entities.ProcurementKey, percent int) bool {
-	if percent <= 0 {
-		return false
-	}
-	if percent >= 100 {
-		return true
-	}
-	return CanaryGroup(key) < percent
 }
 
 type subjectAnswer struct {
@@ -462,19 +496,75 @@ func subjectNameCitationsReason(finding ModelFinding, set EvidenceSet) ([]entiti
 }
 
 // lotTextHasMarker screens every line of every subject fragment of the lot (title, subject,
-// all positions and their descriptions).
+// all positions and their descriptions). A line is read in its own context: a name line shows
+// every sign, a description line only the strong ones (see markerContext).
 func lotTextHasMarker(set EvidenceSet, lotID string) bool {
+	_, _, found := lotTextMarker(set, lotID)
+	return found
+}
+
+// lotTextMarker is lotTextHasMarker that also names the first sign found: its kind and the place
+// of the line (markerPlace*). It carries no text of the lot.
+func lotTextMarker(set EvidenceSet, lotID string) (string, string, bool) {
 	for _, fragment := range subjectFragments(set, lotID) {
 		for i, line := range strings.Split(fragment.Text, "\n") {
+			context := subjectLineContext(fragment, i)
 			if i == 0 {
 				line = subjectPropertyValue(fragment, line)
 			}
-			if subjectTextMarker(subjectQuoteTail.ReplaceAllString(line, "")) {
-				return true
+			if kind := subjectMarkerKind(subjectQuoteTail.ReplaceAllString(line, ""), context); kind != "" {
+				return kind, markerPlace(fragment, context), true
 			}
 		}
 	}
-	return false
+	return "", "", false
+}
+
+func markerPlace(fragment EvidenceFragment, context markerContext) string {
+	switch {
+	case fragment.Source == lotItemsSource:
+		return markerPlacePosition
+	case context == markerInName:
+		return markerPlaceName
+	default:
+		return markerPlaceDescription
+	}
+}
+
+// SubjectNoMarkerDetail says which sign stopped a subject-first "no" with the reason "marker": its
+// kind (strong_stem, name_stem, latin_long, latin_short, abbr, quoted_product, desc_strong_latin)
+// and the place it stood in (name, description, position). Both are empty when no sign stopped it.
+// The log carries these two words and no text of the lot.
+func SubjectNoMarkerDetail(finding ModelFinding, set EvidenceSet) (string, string) {
+	if finding.Verdict != entities.QualificationNo || !finding.subjectFirst() {
+		return "", ""
+	}
+	if kind, place, found := lotTextMarker(set, finding.LotID); found {
+		return kind, place
+	}
+	// The lot text is clean: the sign sits in the quote itself, which is a name by definition.
+	for _, citation := range finding.Evidence {
+		if kind := subjectMarkerKind(stripSubjectQuote(citation.Quote), markerInName); kind != "" {
+			return kind, markerPlaceName
+		}
+	}
+	return "", ""
+}
+
+// subjectLineContext tells whether line i of a fragment is a name (title, procedure subject, lot
+// name, the first line of a position) or a description (card properties, the rest of a position).
+func subjectLineContext(fragment EvidenceFragment, i int) markerContext {
+	switch {
+	case fragment.Source == lotItemsSource:
+		if i == 0 && !fragment.startsMidLine && !fragment.descriptionOnly {
+			return markerInName
+		}
+		return markerInDescription
+	case fragment.Source == cardTitleSource, fragment.procedureSubject, fragment.Source == lotSubjectSource:
+		return markerInName
+	default:
+		return markerInDescription
+	}
 }
 
 // subjectPropertyValue drops the property label ("description: ") the evidence builder puts in
@@ -577,6 +667,12 @@ func subjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
 	default:
 		return ""
 	}
+}
+
+// SubjectNoHeldForDocuments reports a subject-first "no" whose quotes were accepted and which only
+// the unread lot documents keep from being final.
+func SubjectNoHeldForDocuments(finding ModelFinding, set EvidenceSet) bool {
+	return finding.Verdict == entities.QualificationNo && SubjectQuoteRejection(finding, set) == quoteRejectedUnreadDocs
 }
 
 // matchSubjectCitationsReason also returns, when no citation was accepted, the most specific
@@ -749,35 +845,150 @@ func hasConcreteSubject(line string) bool {
 	return !placeholderSubject(line) && !informationSystemSubject.MatchString(subject) && hasSubjectWord(subject)
 }
 
-// subjectSoftwareMarkers are explicit IT markers in the loose form of a text (lower case, words
-// separated by one space). One marker sends the lot to the general path. Stems cover whole families
-// of names; products are listed only where no other sign (Latin letters, capital abbreviation)
-// catches them. Bare weak words ("подписка", "система", "ключ", "программа") are not markers.
-var subjectSoftwareMarkers = regexp.MustCompile(`(?:^| )(?:` + strings.Join([]string{
-	`эвм`, `1[сc]`, `сервер\S*`, `баз\S* данн\S*`,
-	`антивирус\S*`, `антиспам\S*`, `касперск\S*`, `лиценз\S*`, `хостинг\S*`, `сайт\S*`,
-	`документооборот\S*`, `облачн\S*`, `консультантплюс`, `консультант плюс`, `консультант(?:а|у|ом)?`,
-	`гарант(?:а|у|ом|е)?`, `справочно правов\S*`, `электронн\S* подпис\S*`, `подпис\S* электронн\S*`,
-	`ключ\S* активаци\S*`, `криптопро`, `доменн\S* им\S*`, `домен(?:а|ов|ы|у|ом)?`,
-	informationSystemPhrase, `информационн\S* ресурс\S*`, `автоматизированн\S*`,
-	`справочн\S*(?: \S+){0,2} систем\S*`, `электронн\S* журнал\S*`, `библиотечн\S*`, `торгов\S* площадк\S*`,
-	`доступ\S* к систем\S*`, `приложени\S*`, `портал\S*`, `веб\S*`, `виртуальн\S*`, `конфигурац\S*`,
-	`нейросет\S*`, `дата центр\S*`, `колокац\S*`, `телефони\S*`, `рутокен\S*`, `ред ос`, `мой ?офис\S*`,
-	`р7`, `битрикс\S*`, `сбис\S*`, `тензор\S*`, `яндекс\S*`, `гранд смет\S*`, `астрал\S*`, `контур\S*`,
-	`антиплагиат\S*`, `лань`,
+// subjectStrongMarkerStems are the explicit IT markers that mean software wherever they stand,
+// in a name and in a long description alike (lower case, words separated by one space). Stems cover
+// whole families of names; products are listed only where no other sign (Latin letters, capital
+// abbreviation) catches them. Bare weak words ("подписка", "система", "ключ", "программа" without
+// the stem below) are not markers.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
+var subjectStrongMarkerStems = []string{
+	`эвм`,
+	`1[сc]`,
+	`баз\S* данн\S*`,
+	`антивирус\S*`,
+	`антиспам\S*`,
+	`касперск\S*`,
+	`лиценз\S*`,
+	`документооборот\S*`,
+	`консультантплюс`,
+	`консультант плюс`,
+	`справочно правов\S*`,
+	`электронн\S* подпис\S*`,
+	`подпис\S* электронн\S*`,
+	`ключ\S* активаци\S*`,
+	`криптопро`,
+	informationSystemPhrase,
+	`информационн\S* ресурс\S*`,
+	`справочн\S*(?: \S+){0,2} систем\S*`,
+	`нейросет\S*`,
+	`рутокен\S*`,
+	`ред ос`,
+	`мой ?офис\S*`,
+	`р7`,
+	`битрикс\S*`,
+	`сбис\S*`,
+	`гранд смет\S*`,
+	`антиплагиат\S*`,
+	`операцион\S* систем\S*`,
+	`дистрибутив\S*`,
+	`защит\S* информац\S*`,
+	`информацион\S* безопасн\S*`,
+	`криптограф\S*`,
+	`искусственн\S* интеллект\S*`,
+	`машинн\S* обучени\S*`,
+	`програм\S*`,
+	`информатизац\S*`,
+	`ключ\S* продукт\S*`,
+	`неисключительн\S* прав\S*`,
+	`смэв\S*`,
+	`испдн\S*`,
+	`егисз\S*`,
+	`есиа\S*`,
+	// Latin and Russian products no other sign catches: Latin words of 4+ letters are signs in a name
+	// already, so these only matter in a description, where a phrase or a version code is needed.
+	`active directory`,
+	`(?:microsoft|ms) exchange`,
+	`exchange (?:server|online)`,
+	`r7 (?:офис|office|органайзер|organizer|почта|mail|диск|disk|грамотно|gramotno|сервер|server)`,
+	`континент\S* (?:верси\S*|апк|шлюз\S* безопасн\S*)`,
+	`(?:апк|шлюз\S* безопасн\S*) континент\S*`,
+	`dallas lock`,
+	// Python and Scratch are ordinary words of other goods ("Python Oil", "anti-scratch"): only
+	// next to a sign of IT
+	`python (?:\d\S*|разработ\S*|программ\S*|скрипт\S*)`,
+	`(?:язык\S*|курс\S*|среда|разработ\S*|программист\S*) (?:на )?python`,
+	`scratch (?:\d\S*|программ\S*|junior|юниор)`,
+	`(?:язык\S*|курс\S*|среда|платформ\S*|урок\S*) scratch`,
+	// round 3: families of IT that name the subject wherever they stand, a description included.
+	// "пользовател" alone is an ordinary word (a guest network, a room): only with an IT noun ("идентификация пользователей" of a guest Wi-Fi is not one).
+	`пользовател\S* (?:учетн|аутентификац|идентификац|доступ|реестр|кабинет)\S*`,
+	`(?:учетн|аутентификац|реестр|кабинет)\S* (?:запис\S* )?пользовател\S*`,
+	`хост(?:ов|а|ы|е|у|ом)?`,
+	`распознавани\S*`,
+	`роботизац\S*`,
+	`голосов\S* робот\S*`,
+	`программн\S* робот\S*`,
+	`уязвимост\S*`,
+	`виртуализац\S*`,
+	`геоинформацион\S*`,
+	`мессенджер\S*`,
+	`поддержк\S* принят\S* решени\S*`,
+	`цифров\S* двойник\S*`,
+	`электронн\S* (?:очеред\S*|архив\S*|дневник\S*|медицинск\S* карт\S*)`,
+	`облак\S*`,
+	`чат ?бот\S*`,
+	`резервн\S* копир\S*`,
+	`видеоаналитик\S*`,
+	`нсд`,
+	`асу`,
+	`эцп`,
+	`эдо`,
+	`сэд`,
+	`еис`,
+	`цод`,
+	`кэп`,
+	`укэп`,
+	`скзи`,
+	`егаис\S*`,
+}
+
+// subjectNameMarkerStems are the markers that prove software only in a name: they are ordinary
+// words of other purchases too (a server, a site, a portal, monitoring, an operating room), so in
+// a long description they say nothing.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
+var subjectNameMarkerStems = []string{
+	`сервер\S*`, `хостинг\S*`, `сайт\S*`, `облачн\S*`, `консультант(?:а|у|ом)?`, `гарант(?:а|у|ом|е)?`,
+	`доменн\S* им\S*`, `домен(?:а|ов|ы|у|ом)?`, `автоматизированн\S*`, `электронн\S* журнал\S*`,
+	`библиотечн\S*`, `торгов\S* площадк\S*`, `доступ\S* к систем\S*`, `приложени\S*`, `портал\S*`,
+	`веб\S*`, `виртуальн\S*`, `конфигурац\S*`, `дата центр\S*`, `колокац\S*`, `телефони\S*`,
+	`тензор\S*`, `яндекс\S*`, `астрал\S*`, `контур\S*`, `лань`,
 	// stem families of IT, information security, data and automation work
-	`автоматизац\S*`, `цифров\S*`, `операцион\S*`, `дистрибутив\S*`, `защит\S* информац\S*`,
-	`информацион\S* безопасн\S*`, `межсетев\S*`, `криптограф\S*`, `резервн\S* копир\S*`, `хранилищ\S*`,
-	`хранени\S* данн\S*`, `искусственн\S* интеллект\S*`, `нейрон\S*`, `чат ?бот\S*`, `аналитик\S*`,
-	`видеоаналитик\S*`, `машинн\S* обучени\S*`, `мониторинг\S*`, `госуслуг\S*`, `личн\S* кабинет\S*`,
-	`видеоконференц\S*`, `вычислительн\S*`, `програм\S*`, `интернет\S*`, `онлайн\S*`, `информатизац\S*`,
-	`токен\S*`, `ключ\S* продукт\S*`, `облак\S*`, `удален\S* рабоч\S* стол\S*`, `терминальн\S* доступ\S*`,
+	`автоматизац\S*`, `цифров\S*`, `операцион\S*`, `межсетев\S*`, `хранилищ\S*`,
+	`хранени\S* данн\S*`, `нейрон\S*`, `аналитик\S*`, `мониторинг\S*`,
+	`госуслуг\S*`, `личн\S* кабинет\S*`, `видеоконференц\S*`, `вычислительн\S*`, `интернет\S*`, `онлайн\S*`,
+	`токен\S*`, `удален\S* рабоч\S* стол\S*`, `терминальн\S* доступ\S*`,
 	`обработк\S* персональн\S* данн\S*`, `персональн\S* данн\S*`, `платформ\S* (?:цифров|обуч|дистанц)\S*`,
-	`корпоративн\S* почт\S*`, `электронн\S* почт\S*`, `неисключительн\S* прав\S*`, `электронн\S* систем\S*`,
-	`смэв\S*`, `испдн\S*`, `егисз\S*`, `есиа\S*`,
-	`асу`, `эцп`, `эдо`, `сэд`, `ис`, `еис`, `аис`, `гис`, `фгис`, `мис`, `арм`, `атс`, `суфд`, `эбс`, `этп`,
-	`цод`, `кэп`, `укэп`, `скзи`, `егаис\S*`,
-}, "|") + `)(?: |$)`)
+	`корпоративн\S* почт\S*`, `электронн\S* почт\S*`, `электронн\S* систем\S*`,
+	`hr систем\S*`, // "HR система" (a personnel system); "hr" alone is a code
+	`ис`, `аис`, `гис`, `фгис`, `мис`, `арм`, `атс`, `суфд`, `эбс`, `этп`,
+}
+
+// subjectDescriptionMarkerStems are the words of subjectNameMarkerStems that still prove software in
+// a description: a server, a cloud and a virtual machine named there are the thing that is bought
+// or hosted, while "сайт", "портал", "мониторинг" and the like are ordinary words of sale conditions.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
+var subjectDescriptionMarkerStems = []string{`сервер\S*`, `облачн\S*`, `виртуальн\S*`}
+
+func subjectMarkerRegexp(stems ...[]string) *regexp.Regexp {
+	var all []string
+	for _, list := range stems {
+		all = append(all, list...)
+	}
+	return regexp.MustCompile(`(?:^| )(?:` + strings.Join(all, "|") + `)(?: |$)`)
+}
+
+// subjectSoftwareMarkers are the signs read in a name; subjectDescriptionMarkers, the strong ones,
+// in a description. Both run on the loose form of a text.
+//
+//nolint:gochecknoglobals // Compiled once from the fixed lists above.
+var (
+	subjectSoftwareMarkers    = subjectMarkerRegexp(subjectStrongMarkerStems, subjectNameMarkerStems)
+	subjectDescriptionMarkers = subjectMarkerRegexp(subjectStrongMarkerStems, subjectDescriptionMarkerStems)
+	subjectStrongMarkers      = subjectMarkerRegexp(subjectStrongMarkerStems)
+)
 
 // A quoted proper name next to a support or delivery word ("Сопровождение «Парус-Бюджет»",
 // "модуля «Зарплата»") is the name of a software product: one such quote is a marker.
@@ -793,10 +1004,76 @@ func subjectMarkerLoose(text string) string {
 	return subjectNonProgramPhrases.ReplaceAllString(strings.ReplaceAll(subjectLoose(text), "ё", "е"), " ")
 }
 
-// safeLatinTokens are Latin words that are not signs of software (units of measure).
+// markerContext is the place a line of the lot text comes from. A name (title, procedure subject,
+// lot name, position name) is short and says what is bought, so every sign counts there. A
+// description (card properties, the rest of a position) is long free text of the customer: it
+// holds equipment makers, model codes, units and sale conditions, so only the strong signs count.
+type markerContext int
+
+const (
+	markerInName markerContext = iota
+	markerInDescription
+)
+
+// safeLatinTokens are Latin words that are not signs of software (lower case): units of measure,
+// connector and interface standards ("IP54" is read as "IP"), and the makers of ordinary office,
+// network and industrial equipment. Makers of software (Microsoft, Kaspersky, Adobe, Oracle, SAP,
+// Astra...) are never listed.
 //
 //nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
-var safeLatinTokens = map[string]bool{"kg": true, "mm": true, "cm": true, "ml": true, "pcs": true}
+var safeLatinTokens = map[string]bool{
+	"kg": true, "mm": true, "cm": true, "pcs": true,
+	"gb": true, "mb": true, "tb": true, "ghz": true, "mhz": true, "kw": true, "hz": true, "rpm": true,
+	"usb": true, "led": true, "lcd": true, "hdmi": true, "vga": true, "dvi": true, "ssd": true, "hdd": true,
+	"bnc": true, "rj": true, "utp": true, "wi": true, "fi": true, "uv": true, "ac": true, "dc": true,
+	"pc": true, "ip": true, "dn": true, "pn": true, "din": true, "iso": true,
+	"hp": true, "cisco": true, "lenovo": true, "dell": true, "asus": true, "acer": true, "samsung": true,
+	"lg": true, "canon": true, "epson": true, "kyocera": true, "brother": true, "xerox": true, "ricoh": true,
+	"siemens": true, "hitachi": true, "fujitsu": true, "bosch": true, "festo": true, "philips": true,
+	"panasonic": true, "toshiba": true, "sony": true, "hikvision": true, "dahua": true, "apc": true, "eaton": true,
+}
+
+const (
+	vpsToken          = "vps"
+	ispdnAbbreviation = "ИСПДН"
+	smevAbbreviation  = "СМЭВ"
+)
+
+// shortSoftwareTokens are the only Latin words of 2-3 letters read as a sign of software (lower
+// case). Any other short Latin word of a name is a model or type code ("AA", "PL", "MS", "SN"):
+// codes of this kind made one third of the false hits on lots that are not software.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
+var shortSoftwareTokens = map[string]bool{
+	"it": true, "bi": true, "ad": true, "ai": true, "ml": true, "os": true, "db": true, "vm": true,
+	"sql": true, "erp": true, "crm": true, "edr": true, "mdr": true, "xdr": true, "vpn": true, "pam": true,
+	"api": true, "sdk": true, "dlp": true, "sap": true, "bim": true, "cad": true, "cam": true, "gis": true,
+	"ocr": true, "ecm": true, "dms": true, "mes": true, "wms": true, "pdm": true, "plm": true, "ssl": true,
+	"tls": true, "iis": true, "pgp": true, "ssh": true, "ftp": true, "lms": true, "bpm": true, "hrm": true,
+	"mdm": true, "iam": true, "waf": true, "ips": true, "ids": true, "soc": true, "etl": true, "apm": true,
+	"cms": true, "dwh": true, "ide": true, "jdk": true, "dns": true, "vdi": true, vpsToken: true, "rdp": true,
+	"wps": true, "git": true, "aws": true, "vds": true, "iot": true, "pdf": true,
+}
+
+// descriptionStrongLatin are the Latin words that still mean software in a description, where
+// other Latin words are makers, models and codes. "office" alone is not listed: it is an ordinary
+// word of paper and stationery orders ("office paper"); Microsoft Office is caught by "microsoft".
+// "1С" is a stem (subjectStrongMarkerStems), not a token: the splitter cuts it at the digit.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
+var descriptionStrongLatin = map[string]bool{
+	"microsoft": true, "windows": true, "vmware": true, "veeam": true, "oracle": true, "sap": true,
+	"adobe": true, "autocad": true, "eset": true, "trueconf": true, "jira": true, "confluence": true,
+	"postgres": true, "linux": true, "ubuntu": true, "server": true, "cloud": true, "license": true,
+	"software": true, "saas": true, "kaspersky": true, "vipnet": true, "scada": true, "crm": true,
+	"erp": true, "sql": true, "vpn": true, vpsToken: true, "vds": true, "zoom": true, "android": true,
+	"aws": true, "git": true, "docker": true, "kubernetes": true,
+	"dicom": true, "pacs": true, "jacarta": true, "macroscop": true,
+	"maxpatrol": true, "zabbix": true, "moodle": true, "trassir": true, "revit": true, "arcgis": true,
+	"termidesk": true, "zvirt": true, "rubackup": true, "gigachat": true,
+	"jitsi": true, "bitrix": true,
+	"secret": true, // Secret Net Studio
+}
 
 // capitalITAbbreviations are the only Cyrillic capital abbreviations read as a sign of software.
 // An abbreviation outside the list is not a sign: on a golden sample the general rule "any unknown
@@ -808,36 +1085,106 @@ var capitalITAbbreviations = map[string]bool{
 	"СКУД": true, "АСУТП": true, "ЛВС": true, "СКС": true, "ИИ": true, "ЦОД": true, "КЭП": true, "ЭЦП": true,
 	"УКЭП": true, "ЭДО": true, "СЭД": true, "ЕИС": true, "ГИС": true, "МИС": true, "АРМ": true, "АТС": true,
 	"ЭТП": true, "ЭБС": true, "СУФД": true, "СКЗИ": true, "ЕГАИС": true, "АИС": true, "ИС": true,
-	"ИСПДН": true, "СМЭВ": true, "ЕСИА": true, "СХД": true, "ККТ": true, "ЭДМ": true, "ИСУ": true,
+	ispdnAbbreviation: true, smevAbbreviation: true, "ЕСИА": true, "СХД": true, "ККТ": true, "ЭДМ": true, "ИСУ": true,
 	"ЕСМЭВ": true, "РИС": true, "РМИС": true, "ЕБС": true, "ЕИАС": true,
 	"ЕГИСЗ": true, "ИБ": true, "КИИ": true, "ЭБ": true, "ЕРП": true, "СБИС": true, "ФГИС": true, "ПК": true,
 }
 
-// subjectTokenMarker reports the signs read from the original case: a Latin word (two or more
-// Latin letters), or a capital abbreviation of 2-5 letters from capitalITAbbreviations ("ПО", "ИС",
-// "ЕИС", "СУФД"; the lower-case preposition "по" is not a sign). The same list is applied to an
-// all-capital title, where ordinary words look like abbreviations.
-func subjectTokenMarker(text string) bool {
+// descriptionITAbbreviations are the capital abbreviations that still mean software in a
+// description (state and medical information systems, library systems among them). "ЭТП" (an electronic trading platform, named in the sale conditions of any lot),
+// "ИТ", "СКУД", "ККТ", "ПК", "АТС" and the like are ordinary words of other purchases there.
+//
+//nolint:gochecknoglobals // Fixed read-only lookup of the subject-first rules, never modified.
+var descriptionITAbbreviations = map[string]bool{
+	"ПО": true, "СЗИ": true, "СКЗИ": true, "СУБД": true, "САПР": true, "ЭЦП": true, "КЭП": true, "УКЭП": true,
+	"ЭДО": true, "СЭД": true, "ЕИС": true, "ЕГАИС": true, smevAbbreviation: true, "ЕСИА": true, ispdnAbbreviation: true,
+	"АИС": true, "ГИС": true, "ФГИС": true, "МИС": true, "ЭБС": true,
+}
+
+func itAbbreviations(context markerContext) map[string]bool {
+	if context == markerInDescription {
+		return descriptionITAbbreviations
+	}
+	return capitalITAbbreviations
+}
+
+// Kinds of the sign that stopped a "no" (marker_kind of the fallback log).
+const (
+	markerKindStrongStem    = "strong_stem"       // a strong stem: any place
+	markerKindNameStem      = "name_stem"         // a stem that counts only in a name
+	markerKindLatinLong     = "latin_long"        // a Latin word of 4 or more letters in a name
+	markerKindLatinShort    = "latin_short"       // a short Latin IT word of the list in a name
+	markerKindAbbr          = "abbr"              // a capital abbreviation of the list
+	markerKindQuotedProduct = "quoted_product"    // a quoted product next to a support word
+	markerKindDescLatin     = "desc_strong_latin" // a strong Latin word in a description
+)
+
+// Places of the line that held the sign (marker_context of the fallback log).
+const (
+	markerPlaceName        = "name"        // title, procedure subject, lot name
+	markerPlaceDescription = "description" // a property of the card
+	markerPlacePosition    = "position"    // a name or a description of a position of the lot
+)
+
+// subjectTokenMarker reports the signs read from the original case in a name.
+func subjectTokenMarker(text string) bool { return subjectTokenMarkerIn(text, markerInName) }
+
+// subjectTokenMarkerIn reports the signs read from the original case, see subjectTokenMarkerKind.
+func subjectTokenMarkerIn(text string, context markerContext) bool {
+	return subjectTokenMarkerKind(text, context) != ""
+}
+
+// subjectTokenMarkerKind returns the kind of the first sign read from the original case: a Latin
+// word of a name (two or more Latin letters; not a unit or an equipment maker, and, when it is as
+// short as 3 letters, only an IT abbreviation of the list), a strong Latin word of a description
+// (descriptionStrongLatin: makers, models and codes are not read there), or a capital abbreviation
+// of 2-5 letters from the list of the context ("ПО", "ИС", "ЕИС", "СУФД"; the lower-case
+// preposition "по" is not a sign). The same list is applied to an all-capital title, where
+// ordinary words look like abbreviations. It is empty when there is no sign.
+func subjectTokenMarkerKind(text string, context markerContext) string {
+	abbreviations := itAbbreviations(context)
 	for _, token := range strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) }) {
-		latin, upper, size := 0, true, 0
-		for _, r := range token {
-			size++
-			if r < unicode.MaxASCII && unicode.IsLetter(r) {
-				latin++
-			}
-			upper = upper && unicode.IsUpper(r)
-		}
-		if latin >= 2 && !safeLatinTokens[strings.ToLower(token)] {
-			return true
-		}
-		if upper && size >= 2 && size <= 5 && capitalITAbbreviations[token] {
-			return true
-		}
-		if latin == 0 && capitalITAbbreviation(token) {
-			return true
+		if kind := tokenMarkerKind(token, context, abbreviations); kind != "" {
+			return kind
 		}
 	}
-	return false
+	return ""
+}
+
+// tokenMarkerKind is subjectTokenMarkerKind for one word of the text.
+func tokenMarkerKind(token string, context markerContext, abbreviations map[string]bool) string {
+	latin, upper, size := 0, true, 0
+	for _, r := range token {
+		size++
+		if r < unicode.MaxASCII && unicode.IsLetter(r) {
+			latin++
+		}
+		upper = upper && unicode.IsUpper(r)
+	}
+	switch {
+	case latin >= 2 && context == markerInName && latinTokenMarker(token, size):
+		if size > 3 {
+			return markerKindLatinLong
+		}
+		return markerKindLatinShort
+	case latin >= 2 && latin == size && context == markerInDescription &&
+		descriptionStrongLatin[strings.ToLower(token)]:
+
+		return markerKindDescLatin
+	case upper && size >= 2 && size <= 5 && abbreviations[token],
+		latin == 0 && capitalITAbbreviationIn(token, abbreviations):
+
+		return markerKindAbbr
+	}
+	return ""
+}
+
+func latinTokenMarker(token string, size int) bool {
+	lower := strings.ToLower(token)
+	if safeLatinTokens[lower] {
+		return false
+	}
+	return size > 3 || shortSoftwareTokens[lower]
 }
 
 // abbreviationEndings are the lower-case case endings that may follow an upper-case abbreviation
@@ -888,35 +1235,78 @@ var mixedCaseITAbbreviations = map[string]bool{"ИСПДн": true}
 // mixed-case official spelling ("ИСПДн"). Whole upper-case words outside the list ("ОСИ", "АРМА")
 // and capitalised words ("ПОставка", "ИСтория") are not read.
 func capitalITAbbreviation(token string) bool {
+	return capitalITAbbreviationIn(token, capitalITAbbreviations)
+}
+
+// capitalITAbbreviationIn is capitalITAbbreviation over the abbreviations of one context.
+func capitalITAbbreviationIn(token string, abbreviations map[string]bool) bool {
 	runes := []rune(token)
 	if len(runes) < 3 || len(runes) > 7 || !unicode.IsUpper(runes[0]) || !unicode.IsUpper(runes[1]) {
 		return false
 	}
-	if mixedCaseITAbbreviations[token] || capitalITAbbreviations[token] {
+	if (mixedCaseITAbbreviations[token] && abbreviations[strings.ToUpper(token)]) || abbreviations[token] {
 		return true
 	}
 	for _, ending := range abbreviationEndings {
 		base, found := strings.CutSuffix(token, ending)
-		if found && base == strings.ToUpper(base) && capitalITAbbreviations[base] {
+		if found && base == strings.ToUpper(base) && abbreviations[base] {
 			return true
 		}
 	}
 	for _, ending := range upperAbbreviationEndings {
 		base, found := strings.CutSuffix(token, ending)
-		if found && len([]rune(base)) >= 3 && capitalITAbbreviations[base] && !upperEndingExcluded[base+"|"+ending] {
+		if found && len([]rune(base)) >= 3 && abbreviations[base] && !upperEndingExcluded[base+"|"+ending] {
 			return true
 		}
 	}
 	return false
 }
 
+var (
+	subjectHTMLTag = regexp.MustCompile(
+		`(?is)<!--.*?-->|</?(?:p|br|strong|b|em|i|u|span|div|ul|ol|li|table|tr|td|th|thead|tbody|a|h[1-6]|font|sup|sub|hr|img)` +
+			`(?:[\s/][^<>]*)?>`,
+	)
+	subjectHTMLEntity = regexp.MustCompile(`&(?:#[0-9]{1,6}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z]{2,8});`)
+)
+
+// subjectMarkerPlain drops HTML tags and entities from a line before the signs are read: the
+// descriptions of some sources are stored as HTML, and "strong", "br", "span", "nbsp" and "style"
+// look like Latin words. Only known HTML tags are dropped: "<Microsoft Office 2021>" is a text of
+// the customer, not a tag. Only the marker screen sees the cleaned line, the model text is untouched.
+func subjectMarkerPlain(text string) string {
+	return subjectHTMLEntity.ReplaceAllString(subjectHTMLTag.ReplaceAllString(text, " "), " ")
+}
+
 // subjectTextMarker reports whether a quote or a whole name line carries any sign of software.
-func subjectTextMarker(text string) bool {
-	if subjectTokenMarker(text) || subjectSoftwareMarkers.MatchString(subjectMarkerLoose(text)) {
-		return true
+func subjectTextMarker(text string) bool { return subjectTextMarkerIn(text, markerInName) }
+
+// subjectTextMarkerIn reports whether a line carries a sign of software that counts in its context.
+func subjectTextMarkerIn(text string, context markerContext) bool {
+	return subjectMarkerKind(text, context) != ""
+}
+
+// subjectMarkerKind returns the kind of the first sign of software a line carries in its context,
+// or "" when there is none.
+func subjectMarkerKind(text string, context markerContext) string {
+	text = subjectMarkerPlain(text)
+	if kind := subjectTokenMarkerKind(text, context); kind != "" {
+		return kind
+	}
+	loose := subjectMarkerLoose(text)
+	switch {
+	case context == markerInName && subjectStrongMarkers.MatchString(loose):
+		return markerKindStrongStem
+	case context == markerInName && subjectSoftwareMarkers.MatchString(loose):
+		return markerKindNameStem
+	case context == markerInDescription && subjectDescriptionMarkers.MatchString(loose):
+		return markerKindStrongStem
 	}
 	quoted := strings.ReplaceAll(strings.ToLower(strings.Join(strings.Fields(text), " ")), "ё", "е")
-	return subjectQuotedProduct.MatchString(quoted)
+	if subjectQuotedProduct.MatchString(quoted) {
+		return markerKindQuotedProduct
+	}
+	return ""
 }
 
 // nonSoftwareSubjectRejection screens the quote itself: it returns "" when the quote may prove a

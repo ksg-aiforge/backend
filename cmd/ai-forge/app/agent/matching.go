@@ -130,15 +130,7 @@ func matchingVersions(c *Config, modelsVersion string) (procurement.MatchingVers
 	if c.Search == nil {
 		return procurement.MatchingVersions{}, errors.New("missing meilisearch settings")
 	}
-	cfg := c.LLMStages[qualificationLLMStage]
-	v, err := qualification.PipelineVersion(
-		qualification.NeuralSettings{
-			Provider:  cfg.Provider,
-			Model:     cfg.Model,
-			Reasoning: cfg.Reasoning,
-			MaxTokens: cfg.MaxTokens,
-		},
-	)
+	v, err := QualificationPipelineVersion(c)
 	return procurement.MatchingVersions{
 		Index:         c.Search.Index,
 		Qualification: v,

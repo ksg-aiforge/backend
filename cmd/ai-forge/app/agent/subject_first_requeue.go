@@ -127,18 +127,17 @@ func (o *subjectFirstRequeueOptions) inputFile() (string, error) {
 	return o.keysFile, nil
 }
 
+// subjectFirstRequeuePipeline is the pipeline version of the results to requeue: the version of the
+// config the agents run with (the cascade is on by default, there is no percent to switch off).
 func subjectFirstRequeuePipeline(config *Config, apply bool) (string, error) {
-	settings := config.Procurement.Qualification
-	if apply && (settings == nil || settings.SubjectFirst.Percent != 0) {
-		return "", errors.New("requeue requires procurement.qualification.subjectFirst.percent: 0")
+	if apply && config.Procurement.Qualification == nil {
+		return "", errors.New("requeue requires procurement.qualification")
 	}
 	stage := config.LLMStages[qualificationLLMStage]
 	if stage.Provider != qualification.ProviderOpenRouter || stage.Model == "" || stage.MaxTokens <= 0 {
 		return "", errors.New("llmStages.procurementQualification must specify an openrouter model and maxTokens")
 	}
-	return qualification.PipelineVersion(qualification.NeuralSettings{
-		Provider: stage.Provider, Model: stage.Model, Reasoning: stage.Reasoning, MaxTokens: stage.MaxTokens,
-	})
+	return QualificationPipelineVersion(config)
 }
 
 func readSubjectFirstBatch[T any](
