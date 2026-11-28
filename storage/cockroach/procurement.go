@@ -88,27 +88,36 @@ func (s *Storage) SaveProcurementListPage(
 ) error {
 
 	return s.RunInTx(ctx, func(ctx context.Context) error {
-		result, err := s.connection(ctx).ExecContext(ctx, `
-			UPDATE procurement_source_state SET next_cursor = $3, lease_until = now() + $4::INTERVAL
-			WHERE source = $1 AND lease_token = $2 AND lease_until > now()
-		`, poll.Source, poll.Token, page.NextCursor, pollLease)
-		if err = requireLease(result, err, "saving source cursor"); err != nil {
-			return err
+		db := s.connection(ctx)
+		var active bool
+		if err := db.GetContext(ctx, &active, `
+			SELECT EXISTS (SELECT 1 FROM procurement_source_state
+			WHERE source = $1 AND lease_token = $2 AND lease_until > now())
+		`, poll.Source, poll.Token); err != nil {
+			return fmt.Errorf("checking source lease: %w", err)
+		}
+		if !active {
+			return storage.ErrStaleLease
 		}
 
 		for _, summary := range page.Records {
-			if err = s.saveSummary(ctx, summary, page.PublishedSince); err != nil {
+			if err := s.saveSummary(ctx, summary, page.PublishedSince); err != nil {
 				return err
 			}
 		}
 
 		if page.Raw != nil {
-			if err = s.saveRaw(ctx, entities.ProcurementKey{Source: poll.Source}, "list", *page.Raw); err != nil {
+			if err := s.saveRaw(ctx, entities.ProcurementKey{Source: poll.Source}, "list", *page.Raw); err != nil {
 				return err
 			}
 		}
 
-		return nil
+		// Fence the page without holding the source state lock while saving its records.
+		result, err := db.ExecContext(ctx, `
+			UPDATE procurement_source_state SET next_cursor = $3, lease_until = now() + $4::INTERVAL
+			WHERE source = $1 AND lease_token = $2 AND lease_until > now()
+		`, poll.Source, poll.Token, page.NextCursor, pollLease)
+		return requireLease(result, err, "saving source cursor")
 	})
 }
 
