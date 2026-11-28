@@ -52,8 +52,10 @@ func (m *TenderReadManager) ExportRows(
 			if err != nil {
 				return err
 			}
+			batchPage := page
+			batchPage.Keys = batch
 			items, err := m.materializeTenderList(
-				txCtx, now, batch, procedures, listSettings.QualificationVersion,
+				txCtx, now, batchPage, procedures, listSettings.QualificationVersion,
 			)
 			if err != nil {
 				return err

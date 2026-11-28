@@ -82,8 +82,8 @@ func TestTenderProductProjectionKeepsStaleResultsVisible(t *testing.T) {
 		_, err = db.ExecContext(ctx, `
 			INSERT INTO procurement_list_unit
 				(source,external_id,lot,public_source,number,title,customer,deadline_unix_nano,search_text,
-				 source_sort,title_sort,customer_sort,contract_format,admission_state)
-			VALUES ($1,$2,$3,$1,'1','Title','Customer',$4,'','\\x00','\\x00','\\x00','unknown','admitted')
+				 source_sort,title_sort,customer_sort,contract_format,admission_state,list_software_verdict,list_nmc_state)
+			VALUES ($1,$2,$3,$1,'1','Title','Customer',$4,'','\\x00','\\x00','\\x00','unknown','admitted','yes','known')
 		`, key.Source, key.ExternalID, lot, now.Add(time.Hour).UnixNano())
 		require.NoError(t, err)
 		_, err = db.ExecContext(ctx, `

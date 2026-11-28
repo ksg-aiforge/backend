@@ -61,9 +61,21 @@ func TestRebuildTenderListAdmissionStateKeepsTheOldStateWhileRecomputing(t *test
 	require.Equal(t, "excluded", admission)
 	require.Equal(t, "current", evaluation)
 
+	_, err = db.db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET
+			admission = '[{"lotId":"1","state":"admitted","evaluationState":"current"}]'::JSONB
+		WHERE (source, external_id) = ($1, $2)
+	`, key.Source, key.ExternalID)
+	require.NoError(t, err)
+	require.NoError(t, db.rebuildTenderListAdmissionState(ctx, key))
+	admission, evaluation = state()
+	require.Equal(t, "excluded", admission, "a result with a retry scheduled cannot replace the last decision")
+	require.Equal(t, "current", evaluation)
+
 	// the new result replaces it
 	_, err = db.db.ExecContext(ctx, `
-		UPDATE procurement_qualification SET admission = '[{"lotId":"1","state":"admitted","evaluationState":"current"}]'::JSONB
+		UPDATE procurement_qualification SET
+			admission = '[{"lotId":"1","state":"admitted","evaluationState":"current"}]'::JSONB, retry_at = NULL
 		WHERE (source, external_id) = ($1, $2)
 	`, key.Source, key.ExternalID)
 	require.NoError(t, err)
