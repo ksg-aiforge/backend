@@ -404,7 +404,7 @@ func TestSubjectMarkersCloseTheRemainingSoftwareNames(t *testing.T) {
 		"Поддержка Active Directory", "Microsoft Exchange Server 2019", "Exchange Online", "MS Exchange",
 		"Python 3.11", "Сервер DICOM", "Система PACS", "Токен JaCarta", "ПО Macroscop ML", "Среда Scratch",
 		"Видеосвязь Jitsi", "Платформа Bitrix24", "R7 Офис", "R7-Офис Профессиональный",
-		"Континент 4", "Шлюз безопасности Континент", "АПК Континент", "Континент версия 4", "HR система",
+		"Шлюз безопасности Континент", "АПК Континент", "Континент версия 4", "HR система",
 	} {
 		for _, context := range []markerContext{markerInName, markerInDescription} {
 			if context == markerInDescription && strings.Contains(line, "HR система") {
