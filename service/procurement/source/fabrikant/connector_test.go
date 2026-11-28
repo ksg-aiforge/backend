@@ -424,12 +424,15 @@ func TestDaySlicingNeverReturnsRowsNewerThanPreviousOnes(t *testing.T) {
 
 func TestParsePriceHandlesCurrencySuffixes(t *testing.T) {
 	for text, want := range map[string]string{
-		"58 410.18 RUB":   "58410.18",
-		"1 200,50 руб.":   "1200.50",
-		"15 000 руб.":     "15000",
-		"0.00 RUB":        "",
-		"":                "",
-		"цена не указана": "",
+		"58 410.18 RUB":                     "58410.18",
+		"58 410.18 RUB (НДС 20%)":           "58410.18",
+		"15\u00a0000 руб. (в т.ч. НДС 20%)": "15000",
+		"Цена 1 200,50 руб. за 2 шт":        "1200.50",
+		"1 200,50 руб.":                     "1200.50",
+		"15 000 руб.":                       "15000",
+		"0.00 RUB":                          "",
+		"":                                  "",
+		"цена не указана":                   "",
 	} {
 		got := parsePrice(text)
 		if want == "" {
@@ -465,4 +468,27 @@ func TestMissingTotalIsLoggedAndPollContinues(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, page.End)
 	require.Contains(t, logs.String(), "no readable total")
+}
+
+func TestEmptyDayDoesNotWarnAboutMissingTotal(t *testing.T) {
+	var logs strings.Builder
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<div class="mte-grid"><table><tr><td class="mte-grid-notfound">Данных не найдено</td></tr>` +
+			`</table><div class="mte-grid-paginator"></div></div>`))
+	}))
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	connector := New(server.Client(), endpoint)
+	connector.log = slog.New(slog.NewTextHandler(&logs, nil))
+
+	page, err := connector.List(t.Context(), source.ListQuery{
+		Mode:           entities.ProcurementPollBootstrap,
+		PublishedSince: time.Date(2026, 11, 25, 5, 0, 0, 0, time.UTC),
+		To:             time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC),
+		Cursor:         "2026-11-27|desc|1",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "2026-11-26|desc|1", page.NextCursor)
+	require.Empty(t, logs.String())
 }

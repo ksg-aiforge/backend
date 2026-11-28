@@ -136,7 +136,7 @@ func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.Li
 		return result, nil
 	}
 	// The registry shows at most registryMaxRows rows per window, so a larger window is read day by day.
-	if first, ok := c.firstDay(query); ok && position.page == 1 && c.total(ctx, root, position.page) > registryMaxRows {
+	if first, ok := c.firstDay(query); ok && position.page == 1 && c.total(ctx, root) > registryMaxRows {
 		// The day-by-day read starts with the newest day again, so this page is not handed out twice;
 		// the raw page is still stored.
 		result.Observations = nil
@@ -166,8 +166,12 @@ func (c *Connector) dayPage(
 	ctx context.Context, query source.ListQuery, position cursor, root *html.Node, result source.ListPage, empty bool,
 ) (source.ListPage, error) {
 
-	total := c.total(ctx, root, position.page)
+	total, hasTotal := totalRows(root)
 	finished := empty
+	if !empty && !hasTotal && position.dir == dirDesc && position.page >= registryMaxPages {
+		c.log.WarnContext(ctx, "fabrikant registry day has no readable total, its older rows may be missed",
+			slog.String("day", position.day))
+	}
 	if !empty {
 		last, err := pageBoundary(root, position.page)
 		if err != nil {
@@ -221,9 +225,9 @@ func ascendingPages(total int) int {
 
 // total reads "Всего: N"; when the registry page has no readable total the poll behaves as if it was small,
 // so the problem is only logged.
-func (c *Connector) total(ctx context.Context, root *html.Node, page int) int {
+func (c *Connector) total(ctx context.Context, root *html.Node) int {
 	total, ok := totalRows(root)
-	if !ok && page == 1 {
+	if !ok {
 		c.log.WarnContext(ctx, "fabrikant registry page has no readable total, large windows will not be sliced")
 	}
 
@@ -340,20 +344,18 @@ func (c *Connector) summary(row *html.Node) entities.ProcurementSummary {
 	return entities.ProcurementSummary{}
 }
 
-// parsePrice turns "58 410.18 RUB" into "58410.18"; zero or unreadable amounts yield nil.
+var firstNumber = regexp.MustCompile(`\d[\d ]*(?:[.,]\d+)?`)
+
+// parsePrice turns "58 410.18 RUB (НДС 20%)" into "58410.18": only the first number counts.
+// Zero or unreadable amounts yield nil.
 func parsePrice(text string) *string {
-	var digits strings.Builder
-	for _, char := range strings.ReplaceAll(text, ",", ".") {
-		if char >= '0' && char <= '9' || char == '.' || char == '-' {
-			digits.WriteRune(char)
-		}
-	}
-	amount, ok := new(big.Rat).SetString(strings.Trim(digits.String(), "."))
+	normalized := strings.Join(strings.Fields(text), " ")
+	number := firstNumber.FindString(normalized)
+	value := strings.ReplaceAll(strings.ReplaceAll(number, " ", ""), ",", ".")
+	amount, ok := new(big.Rat).SetString(value)
 	if !ok || amount.Sign() <= 0 {
 		return nil
 	}
-	// "руб." leaves a trailing dot that is not part of the number.
-	value := strings.Trim(digits.String(), ".")
 
 	return &value
 }
