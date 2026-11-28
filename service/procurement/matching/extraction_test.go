@@ -765,3 +765,25 @@ func TestOneArticleInTheDescriptionIsAccepted(t *testing.T) {
 	require.Empty(t, set.Lines[0].Questions)
 	require.Equal(t, "KL4863RAWFR", set.Lines[0].Value(skuField))
 }
+
+func TestMergedRowsKeepTheQuestionsOfEveryPart(t *testing.T) {
+	set := RequirementSet{Lines: []Line{
+		{Ref: "c1-1#1", Number: "1", Lot: "L1", Raw: "a", Sources: []string{"c1-1"}},
+		{
+			Ref:       "d1#1",
+			Number:    "1",
+			Lot:       "L1",
+			Raw:       "b",
+			Sources:   []string{"d1"},
+			Questions: []string{"Явный артикул не сохранён"},
+		},
+	}}
+	mergeRows(&set, map[string]string{})
+	require.Len(t, set.Lines, 1)
+	require.Equal(
+		t,
+		[]string{"Явный артикул не сохранён"},
+		set.Lines[0].Questions,
+		"a stop reason must survive the merge",
+	)
+}

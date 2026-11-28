@@ -445,6 +445,7 @@ func mergeRows(set *RequirementSet, refs map[string]string) {
 			refs[other.Ref] = first.Ref
 			first.Sources = append(first.Sources, other.Sources...)
 			first.Raw += "\n" + other.Raw
+			first.Questions = append(first.Questions, other.Questions...)
 			drop[i] = true
 		}
 	}
@@ -1006,8 +1007,8 @@ func checkArticle(l Line, facts []Fact, first Source) error {
 	}
 	named := articleTokens(first.Name)
 	if card && len(named) == 0 {
-		// The name has no article: the product article may stand anywhere in the text, but an
-		// article that is only mentioned as compatible or replaced is not the product.
+		// The name has no article: if the whole text names several different articles, which one
+		// is the product is not confirmed, so only this row stops with a question.
 		if distinctArticles(first.Text) > 1 {
 			return errAmbiguousArticle
 		}
