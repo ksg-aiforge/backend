@@ -68,11 +68,11 @@ func TestSubjectVerifierAllowsOnlyOpenModelsThroughOpenRouter(t *testing.T) {
 		})
 		return err
 	}
-	for _, model := range []string{"openai/gpt-oss-120b", "openai/gpt-oss-20b", "deepseek/deepseek-v4-flash"} {
+	for _, model := range []string{"openai/gpt-oss-120b", "openai/gpt-oss-20b", "deepseek/deepseek-v4-flash", "z-ai/glm-5.3-flash"} {
 		require.NoError(t, build(ProviderOpenRouter, model), model)
 	}
 	for _, model := range []string{
-		"z-ai/glm-5.3-flash", "z-ai/glm-4.6", "deepseek/deepseek-chat", "anthropic/claude-sonnet-4.5",
+		"z-ai/glm-4-plus", "z-ai/glm-4.6", "deepseek/deepseek-chat", "anthropic/claude-sonnet-4.5",
 		"anthropic/claude-haiku-4.5", "openai/gpt-4o", "openai/gpt-5", "google/gemini-2.5-pro", "",
 	} {
 		require.Error(t, build(ProviderOpenRouter, model), model)

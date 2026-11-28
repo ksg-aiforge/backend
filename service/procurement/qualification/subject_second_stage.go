@@ -17,10 +17,15 @@ import (
 var subjectSecondAddendum string
 
 // openSubjectModels is the explicit list of verified open-weight models the second stage may run on.
-// Add a model only after its licence has been checked (z-ai/glm-5.3-flash is not verified yet).
+// Add a model only after its licence has been checked.
+// glm-5.3-flash: open weights, MIT licence (checked against the Hugging Face card on 28.11;
+// read the LICENSE file before enabling it).
 func openSubjectModels() []string {
-	return []string{"openai/gpt-oss-120b", "openai/gpt-oss-20b", "deepseek/deepseek-v4-flash"}
+	return []string{"openai/gpt-oss-120b", "openai/gpt-oss-20b", "deepseek/deepseek-v4-flash", "z-ai/glm-5.3-flash"}
 }
+
+// OpenSubjectModels returns the names of the verified open-weight models, for configuration errors.
+func OpenSubjectModels() []string { return openSubjectModels() }
 
 // OpenSubjectModel reports whether the model is in the list of verified open-weight models. The
 // second stage runs only on them: any model outside the list, closed or unverified, is refused.

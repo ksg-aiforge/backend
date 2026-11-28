@@ -155,10 +155,15 @@ func TestSubjectSecondStageConfig(t *testing.T) {
 	require.EqualValues(t, 8192, second.MaxTokens)
 	require.InDelta(t, 0.05, second.PriceInputPer1M, 1e-12)
 
+	config, err = decode("procurement: {qualification: {subjectFirst: {percent: 5, secondStage: " +
+		"{enabled: true, model: z-ai/glm-5.3-flash}}}}")
+	require.NoError(t, err)
+	require.Equal(t, "z-ai/glm-5.3-flash", config.Procurement.Qualification.SubjectFirst.SecondStage.Model)
+
 	for name, input := range map[string]string{
 		"needs percent":    "procurement: {qualification: {subjectFirst: {secondStage: {enabled: true}}}}",
 		"closed model":     "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, model: anthropic/claude-sonnet-4.5}}}}",
-		"glm not verified": "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, model: z-ai/glm-5.3-flash}}}}",
+		"glm not verified": "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, model: z-ai/glm-4-plus}}}}",
 		"unknown model":    "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, model: openai/gpt-5}}}}",
 		"bad reasoning":    "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, reasoning: extreme}}}}",
 		"negative tokens":  "procurement: {qualification: {subjectFirst: {percent: 5, secondStage: {enabled: true, maxTokens: -1}}}}",

@@ -87,8 +87,8 @@ func (c *SecondStageConfig) applyDefaults(percent int) error {
 		return errors.New(secondStagePath + ".model is required when the second stage is enabled")
 	}
 	if !qualification.OpenSubjectModel(c.Model) {
-		return errors.New(secondStagePath + ".model must be a verified open-source model (openai/gpt-oss-120b, " +
-			"openai/gpt-oss-20b, deepseek/deepseek-v4-flash)")
+		return errors.New(secondStagePath + ".model must be a verified open-source model (" +
+			strings.Join(qualification.OpenSubjectModels(), ", ") + ")")
 	}
 	if c.Reasoning == "" {
 		c.Reasoning = subjectFirstDefaultReasoning
