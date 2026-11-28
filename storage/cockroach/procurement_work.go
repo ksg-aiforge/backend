@@ -72,6 +72,9 @@ func (s *Storage) ClaimProcurementWork(
 	ctx context.Context, stage entities.ProcurementStage, limit int, sources []string, preferred string,
 ) ([]entities.ProcurementClaim, error) {
 
+	if stage == entities.ProcurementStageAttachmentPDF {
+		return s.claimAttachmentPDF(ctx, limit, sources)
+	}
 	if len(sources) == 0 || limit < 1 {
 		return nil, nil
 	}
@@ -216,6 +219,16 @@ func (s *Storage) FailProcurementWork(
 	ctx context.Context, claim entities.ProcurementClaim, failure entities.ProcurementWorkFailure,
 ) error {
 
+	if claim.Stage == entities.ProcurementStageAttachmentPDF {
+		return s.failAttachmentPDF(ctx, claim, failure)
+	}
+	return s.failMarketplaceWork(ctx, claim, failure)
+}
+
+func (s *Storage) failMarketplaceWork(
+	ctx context.Context, claim entities.ProcurementClaim, failure entities.ProcurementWorkFailure,
+) error {
+
 	return s.RunInTx(ctx, func(ctx context.Context) error {
 		result, err := s.connection(ctx).ExecContext(ctx, `
 			UPDATE procurement_work SET lease_token = NULL, lease_until = NULL, retry_at = $6, last_error = $7
@@ -274,7 +287,7 @@ func (s *Storage) procurementFailureChangesAnalysis(
 			SELECT content_hash IS NULL OR content_hash = '' FROM procurement_file
 			WHERE (source, external_id, file_key) = ($1, $2, $3) AND active
 		`, claim.Key.Source, claim.Key.ExternalID, claim.FileKey)
-	case entities.ProcurementStageQualification:
+	case entities.ProcurementStageQualification, entities.ProcurementStageAttachmentPDF:
 		return false, nil
 	default:
 		return false, nil

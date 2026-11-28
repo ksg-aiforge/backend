@@ -240,6 +240,13 @@ func TestReadTenderProcedureTreatsChangedDocumentVersionAsPending(t *testing.T) 
 	require.NoError(t, err)
 	require.True(t, found)
 	require.False(t, current.QualificationPending)
+	access, found, err := store.ReadTenderFileAccess(ctx, key, settings)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.False(t, access.QualificationPending)
+	require.Equal(t, current.Admissions, access.Admissions)
+	require.Equal(t, current.InputVersion, access.InputVersion)
+	require.Empty(t, access.Facts)
 	_, err = store.db.ExecContext(ctx, `
 		UPDATE procurement SET qualification_summary = qualification_summary #- ARRAY['read','techSpecLots']
 		WHERE (source,external_id)=($1,$2)

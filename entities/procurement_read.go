@@ -2,6 +2,23 @@ package entities
 
 import "time"
 
+type TenderPreviewState string
+
+const (
+	TenderPreviewPending     TenderPreviewState = "pending"
+	TenderPreviewReady       TenderPreviewState = "ready"
+	TenderPreviewUnavailable TenderPreviewState = "unavailable"
+)
+
+type TenderReadFile struct {
+	FileKey      string
+	File         ProcurementFile
+	OriginalHash string
+	Original     *ProcurementObject
+	Preview      *ProcurementObject
+	PreviewState TenderPreviewState
+}
+
 // ProcurementReadProcedure is the current relational projection used by the public read API.
 type ProcurementReadProcedure struct {
 	Key                  ProcurementKey

@@ -8,6 +8,7 @@ values="$root/.helm/values.ai-forge.api.yaml"
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 config=ai-forge-api-config-0123456789ab-0123456789abcdef01234567
+shared=ai-forge-agent-config-0123456789abcdef01234567
 
 [[ $(helm show chart "$chart" | awk '$1 == "version:" {print $2}') == 0.1.7 ]]
 
@@ -18,6 +19,7 @@ render() {
     --set-string image.repository=registry.example.invalid/ai-forge-backend \
     --set-string image.tag=01234567 \
     --set-string "volumes[0].configMap.name=$config" \
+    --set-string "volumes[2].configMap.name=$shared" \
     "$@"
 }
 
@@ -57,6 +59,16 @@ def validate(node, path="document"):
 
 for index, document in enumerate(yaml.safe_load_all(open(sys.argv[1], encoding="utf-8"))):
     validate(document, f"document[{index}]")
+    if document and document.get("kind") == "Deployment":
+        pod = document["spec"]["template"]["spec"]
+        container = next(item for item in pod["containers"] if item["name"] == "ai-forge-api")
+        volume = next(item for item in pod["volumes"] if item["name"] == "shared-config")
+        assert volume["configMap"]["name"] == "ai-forge-agent-config-0123456789abcdef01234567"
+        assert volume["configMap"]["items"] == [{"key": "agent.yaml", "path": "agent.yaml"}]
+        mount = next(item for item in container["volumeMounts"] if item["name"] == volume["name"])
+        assert mount["mountPath"] == "/opt/ai-forge/shared" and mount["readOnly"] is True
+        assert container["args"][-2:] == ["--s3-config", "/opt/ai-forge/shared/agent.yaml"]
+        assert container["imagePullPolicy"] == "Always"
 PYTHON
 [[ $(grep -c '^kind: Deployment$' "$fixture/all.yaml") == 1 ]]
 [[ $(grep -c '^kind: Service$' "$fixture/all.yaml") == 1 ]]
