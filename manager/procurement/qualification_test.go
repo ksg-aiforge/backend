@@ -890,6 +890,9 @@ func logRecords(t *testing.T, out *bytes.Buffer, message string) []map[string]an
 	t.Helper()
 	var found []map[string]any
 	for _, line := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
 		var record map[string]any
 		require.NoError(t, json.Unmarshal(line, &record))
 		if record["msg"] == message {
@@ -1164,4 +1167,52 @@ func TestSubjectFirstCardShapesWithLotsAndDocuments(t *testing.T) {
 		require.Equal(t, entities.QualificationAdmitted, results[1].State)
 		require.Equal(t, entities.QualificationIncompleteSource, results[1].Conditions[0].ReasonCode)
 	})
+}
+
+func TestSubjectFirstSkippedLotsLogOnlyAfterEarlyExitsAndWithTheCanary(t *testing.T) {
+	var out bytes.Buffer
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(_ qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return nil, nil
+	})
+	m.log = slog.New(slog.NewJSONHandler(&out, nil))
+	closed := multiLotInput("70", subjectFirstMaxLots+1)
+	closed.Card.Status = entities.ProcurementStatusClosed
+	m.qualify(t.Context(), closed)
+	require.Empty(t, logRecords(t, &out, "qualification subject skipped"), "a closed procurement exits early")
+
+	out.Reset()
+	plain := NewQualificationManager(nil, nil, qualificationModelFunc(func(
+		context.Context, qualification.ModelRequest,
+	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+
+		return nil, qualification.ModelUsage{}, nil
+	}), "test", slog.New(slog.NewJSONHandler(&out, nil)))
+	plain.qualify(t.Context(), multiLotInput("71", subjectFirstMaxLots+1))
+	require.Empty(t, logRecords(t, &out, "qualification subject skipped"), "no classifier, no canary")
+
+	out.Reset()
+	m.log = slog.New(slog.NewJSONHandler(&out, nil))
+	m.qualify(t.Context(), multiLotInput("72", subjectFirstMaxLots+1))
+	require.Len(t, logRecords(t, &out, "qualification subject skipped"), 1)
+}
+
+func TestSubjectFirstLotWithoutTextIsLogged(t *testing.T) {
+	var out bytes.Buffer
+	input := subjectFirstInput("tektorg", "73")
+	input.Card.Title = ""
+	input.Card.Lots[0].Items = []entities.ProcurementItem{{Name: " "}}
+	input.Card.Properties = map[string]string{"Способ закупки": "Запрос предложений"}
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(_ qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return nil, nil
+	})
+	m.log = slog.New(slog.NewJSONHandler(&out, nil))
+	m.qualifyUnit(t.Context(), input, nil)
+	skipped := logRecords(t, &out, "qualification subject skipped")
+	require.Len(t, skipped, 1)
+	require.Equal(t, "no_subject_text", skipped[0]["reason"])
+	require.Equal(t, "tektorg:73", skipped[0]["key"])
+	require.Equal(t, "1", skipped[0]["lot"])
+	require.Equal(t, "common", skipped[0]["path"])
 }

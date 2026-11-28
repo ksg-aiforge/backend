@@ -110,16 +110,15 @@ func (m *QualificationManager) qualify(
 ) ([]entities.QualificationAdmission, bool) {
 
 	scoped := qualificationInputs(input)
-	if m.subject != nil && len(scoped) > subjectFirstMaxLots && qualification.InCanary(input.Key, m.subjectPercent) {
-		m.log.InfoContext(ctx, "qualification subject skipped",
-			append(m.canaryAttrs(input.Key, ""), slog.String("reason", "lots"), slog.Int("lots", len(scoped)),
-				slog.Int("limit", subjectFirstMaxLots), slog.String("path", "common"))...)
-	}
 	decisions := make([]entities.QualificationAdmission, 0, len(scoped))
 	texts := make(map[string]qualification.DocumentText)
 	failed := false
-	for _, unit := range scoped {
-		result, retry := m.qualifyScoped(ctx, unit, texts, len(scoped) <= subjectFirstMaxLots)
+	for i, unit := range scoped {
+		overLimit := 0
+		if len(scoped) > subjectFirstMaxLots && i == 0 {
+			overLimit = len(scoped) // reported once per procurement
+		}
+		result, retry := m.qualifyScoped(ctx, unit, texts, len(scoped) <= subjectFirstMaxLots, overLimit)
 		decisions = append(decisions, result)
 		failed = failed || retry
 	}
@@ -130,12 +129,12 @@ func (m *QualificationManager) qualifyUnit(
 	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
 ) (entities.QualificationAdmission, bool) {
 
-	return m.qualifyScoped(ctx, unit, texts, true)
+	return m.qualifyScoped(ctx, unit, texts, true, 0)
 }
 
 func (m *QualificationManager) qualifyScoped(
 	ctx context.Context, unit entities.QualificationInput, texts map[string]qualification.DocumentText,
-	subjectAllowed bool,
+	subjectAllowed bool, overLimit int,
 ) (entities.QualificationAdmission, bool) {
 
 	facts := qualificationCardFacts(unit)
@@ -151,6 +150,11 @@ func (m *QualificationManager) qualifyScoped(
 	}
 	if len(unit.Documents) == 0 && initial.State == entities.QualificationExcluded {
 		return initial, false
+	}
+	if overLimit > 0 && m.subject != nil && qualification.InCanary(unit.Key, m.subjectPercent) {
+		m.log.InfoContext(ctx, "qualification subject skipped",
+			append(m.canaryAttrs(unit.Key, ""), slog.String("reason", "lots"), slog.Int("lots", overLimit),
+				slog.Int("limit", subjectFirstMaxLots), slog.String("path", "common"))...)
 	}
 	docs, ok := m.extractDocuments(ctx, unit, texts)
 	evidence := qualification.BuildEvidence(unit, docs)
@@ -217,6 +221,9 @@ func (m *QualificationManager) trySubject(
 
 	subjectEvidence := qualification.SubjectEvidence(request.Evidence, unit.Card, unit.CardVersion)
 	if !qualification.HasSubjectText(subjectEvidence, facts.LotID) {
+		m.log.InfoContext(ctx, "qualification subject skipped",
+			append(m.canaryAttrs(unit.Key, facts.LotID), slog.String("reason", "no_subject_text"),
+				slog.String("path", "common"))...)
 		return false, false
 	}
 	if deadline, has := ctx.Deadline(); has && time.Until(deadline) < subjectFirstCallBudget {
