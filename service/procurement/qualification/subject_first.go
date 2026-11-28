@@ -433,8 +433,16 @@ func subjectPropertyValue(fragment EvidenceFragment, line string) string {
 
 		return line
 	}
-	if _, value, found := strings.Cut(line, ": "); found {
-		return value
+	return trimPropertyLabel(fragment.Source, line)
+}
+
+// trimPropertyLabel cuts exactly the "<property>: " prefix of the source "card.<property>" and
+// nothing else: a continuation of a long value has no label, and its own "Windows: 10" stays.
+func trimPropertyLabel(source, line string) string {
+	if key, ok := strings.CutPrefix(source, "card."); ok {
+		if value, found := strings.CutPrefix(line, key+": "); found {
+			return value
+		}
 	}
 	return line
 }
@@ -707,7 +715,7 @@ var capitalITAbbreviations = map[string]bool{
 	"УКЭП": true, "ЭДО": true, "СЭД": true, "ЕИС": true, "ГИС": true, "МИС": true, "АРМ": true, "АТС": true,
 	"ЭТП": true, "ЭБС": true, "СУФД": true, "СКЗИ": true, "ЕГАИС": true, "АИС": true, "ИС": true,
 	"ИСПДН": true, "СМЭВ": true, "ЕСИА": true, "СХД": true, "ККТ": true, "ЭДМ": true, "ИСУ": true,
-	"ЕСМЭВ": true, "РИС": true, "РМИС": true, "ЕБС": true, "ЕИАС": true, "ТОИР": true,
+	"ЕСМЭВ": true, "РИС": true, "РМИС": true, "ЕБС": true, "ЕИАС": true,
 	"ЕГИСЗ": true, "ИБ": true, "КИИ": true, "ЭБ": true, "ЕРП": true, "СБИС": true, "ФГИС": true, "ПК": true,
 }
 
@@ -738,23 +746,29 @@ func subjectTokenMarker(text string) bool {
 	return false
 }
 
-// abbreviationEndings are the case endings dropped from an abbreviation ("СМЭВу", "АРМов", "ЕГАИСе").
-var abbreviationEndings = [...]string{"ом", "ов", "у", "а", "е", "ы", "н", "и"}
+// abbreviationEndings are the lower-case case endings that may follow an upper-case abbreviation
+// ("СМЭВу", "АРМов", "ЕГАИСе", "АТСки").
+var abbreviationEndings = [...]string{"ом", "ов", "ки", "у", "а", "е", "ы", "и"}
 
-// capitalITAbbreviation reads a token that starts with two capitals and has at most two more
-// letters ("СМЭВу", "АРМов", "ИСПДн", "ТОиР"): it is put in upper case and compared with the list,
-// also without one case ending. A capitalised word ("ПОставка", "ИСтория") is longer and is not read.
+// mixedCaseITAbbreviations are the official spellings that mix cases inside the abbreviation.
+var mixedCaseITAbbreviations = map[string]bool{"ИСПДн": true}
+
+// capitalITAbbreviation reads a token of 3-7 letters that starts with two capitals: either the
+// whole token in capitals that exactly equals an entry of capitalITAbbreviations ("СМЭВ"), or such
+// an entry in capitals followed by one lower-case case ending ("СМЭВу", "АРМов", "АТСки"), or a
+// mixed-case official spelling ("ИСПДн"). Whole upper-case words outside the list ("ОСИ", "АРМА")
+// and capitalised words ("ПОставка", "ИСтория") are not read.
 func capitalITAbbreviation(token string) bool {
 	runes := []rune(token)
 	if len(runes) < 3 || len(runes) > 7 || !unicode.IsUpper(runes[0]) || !unicode.IsUpper(runes[1]) {
 		return false
 	}
-	upper := strings.ToUpper(token)
-	if capitalITAbbreviations[upper] {
+	if mixedCaseITAbbreviations[token] || capitalITAbbreviations[token] {
 		return true
 	}
 	for _, ending := range abbreviationEndings {
-		if base, found := strings.CutSuffix(upper, strings.ToUpper(ending)); found && capitalITAbbreviations[base] {
+		base, found := strings.CutSuffix(token, ending)
+		if found && base == strings.ToUpper(base) && capitalITAbbreviations[base] {
 			return true
 		}
 	}
@@ -924,8 +938,8 @@ func writeSubjectFragment(out *strings.Builder, fragment EvidenceFragment) {
 	for _, line := range strings.Split(fragment.Text, "\n") {
 		if label == subjectLabelDescription || label == subjectLabelSubject {
 			// property fragments are rendered as "key: value"; drop the key
-			if _, value, found := strings.Cut(line, ": "); found && !fragment.startsMidLine {
-				line = value
+			if !fragment.startsMidLine {
+				line = trimPropertyLabel(fragment.Source, line)
 			}
 		}
 		writeSubjectLine(out, label, line)

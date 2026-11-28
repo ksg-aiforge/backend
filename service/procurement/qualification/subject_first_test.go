@@ -916,7 +916,7 @@ var wideSoftwareNames = []string{
 	"Передача неисключительных прав на использование электронной системы «Госфинансы ВИП-версия»",
 	"Передача неисключительных прав на использование электронной системы \"Главная медсестра\"",
 	"Неисключительные права на использование программного комплекса",
-	"Техподдержка СМЭВу", "Доработка АРМов", "Обслуживание ЕГАИСе", "Защита ИСПДн", "Сопровождение ТОиР",
+	"Техподдержка СМЭВу", "Доработка АРМов", "Обслуживание ЕГАИСе", "Защита ИСПДн", "Обслуживание АТСки",
 	"Развитие ЕСМЭВ", "Поставка РИС", "Внедрение РМИС", "Доступ к ЕБС", "Работа в ЕИАС", "техподдержка смэв",
 	"Подключение к ЕСИА", "Сопровождение ЕГИСЗ",
 }
@@ -956,4 +956,26 @@ func TestPropertyLabelIsNotAMarker(t *testing.T) {
 	require.True(t, lotTextHasMarker(set, "1"))
 	set.Fragments[1].Text = "description: Работа с ЕГАИСе"
 	require.True(t, lotTextHasMarker(set, "1"))
+}
+
+func TestPropertyValueCutsOnlyExactLabel(t *testing.T) {
+	first := EvidenceFragment{Source: "card.description", Text: "description: Поставка: ноутбуки"}
+	next := EvidenceFragment{Source: "card.description", Text: "Лицензия Windows: 10 шт"}
+
+	require.Equal(t, "Поставка: ноутбуки", subjectPropertyValue(first, first.Text))
+	require.Equal(t, "Лицензия Windows: 10 шт", subjectPropertyValue(next, next.Text))
+
+	var out strings.Builder
+	writeSubjectFragment(&out, first)
+	writeSubjectFragment(&out, next)
+	require.Equal(t, "описание: Поставка: ноутбуки\nописание: Лицензия Windows: 10 шт\n", out.String())
+}
+
+func TestCapitalITAbbreviationEndings(t *testing.T) {
+	for _, token := range []string{"СМЭВу", "АРМов", "ИСПДн", "АТСки", "ЕГАИСе", "СМЭВ", "ИСПДН"} {
+		require.True(t, capitalITAbbreviation(token), token)
+	}
+	for _, token := range []string{"ОСИ", "ОСА", "ЭБУ", "ЭПУ", "ПКИ", "ПОУ", "МИСИ", "АРМА", "ТОиР", "ТОИР", "СМЭВУ", "ПОставка"} {
+		require.False(t, capitalITAbbreviation(token), token)
+	}
 }
