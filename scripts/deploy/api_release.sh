@@ -24,9 +24,7 @@ read_image() {
 }
 
 read_api_ready() {
-  # Keep kubectl's in-cluster config fallback enabled.
-  timeout 10 kubectl --namespace "$NAMESPACE" get --raw \
-    "/api/v1/namespaces/$NAMESPACE/services/ai-forge-api:health/proxy/health/ready"
+  timeout 10 wget -qO- "http://ai-forge-api.$NAMESPACE.svc.cluster.local:8081/health/ready"
 }
 
 verify_release() {
