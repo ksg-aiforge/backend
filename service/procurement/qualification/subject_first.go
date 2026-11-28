@@ -322,19 +322,37 @@ func GuardCanarySubjectNo(check *entities.QualificationCheck, evidence EvidenceS
 	if check.Verdict == entities.QualificationUnknown {
 		return true
 	}
-	if SubjectFirstVeto(ModelFinding{Verdict: entities.QualificationNo, LotID: lotID}, evidence) {
+	namedLot, lotMarker := addedLotSubject(evidence, lotID)
+	if lotMarker || SubjectFirstVeto(ModelFinding{Verdict: entities.QualificationNo, LotID: lotID}, evidence) {
 		check.Verdict, check.ReasonCode = entities.QualificationUnknown, entities.QualificationUnverifiedFinding
 		check.Note = "Данные закупки содержат признаки ПО."
 		return true
 	}
-	concrete := slices.ContainsFunc(check.Evidence, func(proof entities.QualificationEvidence) bool {
-		return hasConcreteSubject(proof.Quote)
-	})
-	if !ambiguous && concrete {
+	if !ambiguous && hasSubjectNoProof(check.Evidence, lotID, namedLot) {
 		return false
 	}
 	markSubjectUnverified(check, ambiguous)
 	return true
+}
+
+// The common request omits the added lot name, which may describe a different subject from the card title.
+func addedLotSubject(evidence EvidenceSet, lotID string) (bool, bool) {
+	present := false
+	for _, fragment := range evidence.Fragments {
+		if fragment.Source == lotSubjectSource && applicableFragment(fragment, lotID) {
+			present = true
+			if subjectTextMarker(fragment.Text) {
+				return true, true
+			}
+		}
+	}
+	return present, false
+}
+
+func hasSubjectNoProof(proofs []entities.QualificationEvidence, lotID string, requireLotProof bool) bool {
+	return slices.ContainsFunc(proofs, func(proof entities.QualificationEvidence) bool {
+		return (!requireLotProof || proof.LotID == lotID || proof.FileID != "") && hasConcreteSubject(proof.Quote)
+	})
 }
 
 func markSubjectUnverified(check *entities.QualificationCheck, ambiguous bool) {
@@ -493,6 +511,7 @@ const (
 	quoteRejectedNoMatch    = "nomatch"     // the quote fits no name line of the lot
 	quoteRejectedVeto       = "veto"        // signs of software in a source of the lot
 	quoteRejectedUnreadDocs = "unread_docs" // the lot documents are not read
+	quoteRejectedLotScope   = "lot_scope"   // the quote concerns only the general card title
 )
 
 // quoteRejectionRank orders the reasons: a bigger rank is the more specific one.
@@ -543,6 +562,7 @@ func SubjectQuoteRejection(finding ModelFinding, set EvidenceSet) string {
 
 func subjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
 	proofs, reason := subjectNameCitationsReason(finding, set)
+	namedLot, _ := addedLotSubject(set, finding.LotID)
 	switch {
 	case len(proofs) == 0 && reason == "":
 		return quoteRejectedNoMatch // a "no" without quotes
@@ -552,6 +572,8 @@ func subjectNoQuoteRejection(finding ModelFinding, set EvidenceSet) string {
 		return quoteRejectedVeto
 	case incompleteDocumentsFor(set, finding.LotID):
 		return quoteRejectedUnreadDocs
+	case namedLot && !hasSubjectNoProof(proofs, finding.LotID, true):
+		return quoteRejectedLotScope
 	default:
 		return ""
 	}

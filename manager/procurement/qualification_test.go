@@ -1000,7 +1000,7 @@ func commonNoByTitle(req qualification.ModelRequest) []qualification.ModelFindin
 func TestSubjectFirstDoesNotExcludeAmbiguousLots(t *testing.T) {
 	for name, ids := range map[string][]string{
 		"two bundled lots": {"1", "2"}, "five bundled lots": {"1", "2", "3", "4", "5"},
-		"missing lot ID": {""}, "repeated lot ID": {"1", "1"},
+		"explicit license in bundled lot": {"1", "2"}, "missing lot ID": {""}, "repeated lot ID": {"1", "1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			const title = "Возмещение транспортных расходов"
@@ -1011,6 +1011,9 @@ func TestSubjectFirstDoesNotExcludeAmbiguousLots(t *testing.T) {
 					input.Card.Lots,
 					entities.ProcurementLot{ID: id, Subject: "Обновление КиберЩит"},
 				)
+			}
+			if name == "explicit license in bundled lot" {
+				input.Card.Lots[1].Subject = "Лицензия на программное обеспечение"
 			}
 			if name == "repeated lot ID" {
 				input.Card.Lots[0].Subject = title
@@ -1071,12 +1074,72 @@ func TestSubjectFirstUsesLotNameWhenItIsTheOnlyEvidence(t *testing.T) {
 }
 
 func TestSubjectFirstFallbackKeepsVetoFromLotName(t *testing.T) {
-	input := lotSubjectInput("fallback-lot-name")
-	m, _ := subjectFirstFallbackManager(undecidedSubject, commonNoByTitle, "", false)
-	got, retry := m.qualifyUnit(t.Context(), input, nil)
-	require.False(t, retry)
-	require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
-	require.Equal(t, entities.QualificationUnverifiedFinding, got.Conditions[0].ReasonCode)
+	for _, name := range []string{"Поставка программного обеспечения", "Администрирование АИС"} {
+		t.Run(name, func(t *testing.T) {
+			input := lotSubjectInput("fallback-lot-name")
+			input.Card.Lots[0].Subject = name
+			m, _ := subjectFirstFallbackManager(undecidedSubject, commonNoByTitle, "", false)
+			got, retry := m.qualifyUnit(t.Context(), input, nil)
+			require.False(t, retry)
+			require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
+			require.Equal(t, entities.QualificationUnverifiedFinding, got.Conditions[0].ReasonCode)
+		})
+	}
+}
+
+func TestSubjectFirstRequiresEvidenceForNamedLot(t *testing.T) {
+	const title = "Возмещение транспортных расходов"
+	for _, flow := range []string{"short", "fallback", "budget"} {
+		t.Run(flow, func(t *testing.T) {
+			input := lotSubjectInput("named-lot")
+			input.Card.Title, input.Card.Lots[0].Subject = title, "Сопровождение КиберЩит"
+			answer := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+				if flow == "short" {
+					finding := subjectFinding(req, entities.QualificationNo, title)
+					finding[0].Evidence[0].ID = "e1"
+					return finding, nil
+				}
+				return undecidedSubject(req)
+			}
+			m, _ := subjectFirstFallbackManager(answer, commonNoByTitle, "", false)
+			ctx := t.Context()
+			if flow == "budget" {
+				bounded, cancel := context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				ctx = bounded
+			}
+			got, retry := m.qualifyUnit(ctx, input, nil)
+			require.False(t, retry)
+			require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
+			require.Equal(t, entities.QualificationUnverifiedFinding, got.Conditions[0].ReasonCode)
+		})
+	}
+
+	t.Run("specific document", func(t *testing.T) {
+		input := lotSubjectInput("named-lot-with-specification")
+		input.Card.Lots[0].Subject = "Обслуживание подъёмника"
+		input.Documents = subjectFirstInputWithDocument("named-lot-with-specification").Documents
+		const specification = "Предмет закупки: Техническое обслуживание подъёмника"
+		m, _ := subjectFirstFallbackManager(
+			undecidedSubject,
+			func(req qualification.ModelRequest) []qualification.ModelFinding {
+				for _, fragment := range req.Evidence.Fragments {
+					if fragment.FileID != "" {
+						return []qualification.ModelFinding{{
+							Code: entities.QualificationSoftware, Verdict: entities.QualificationNo, LotID: req.LotID,
+							Evidence: []qualification.ModelCitation{{ID: fragment.ID, Quote: specification}},
+						}}
+					}
+				}
+				return nil
+			},
+			specification,
+			false,
+		)
+		got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
+		require.False(t, retry)
+		require.Equal(t, entities.QualificationNo, got.Conditions[0].Verdict)
+	})
 }
 
 func TestSubjectFirstProtectsTimeForUncachedDocuments(t *testing.T) {

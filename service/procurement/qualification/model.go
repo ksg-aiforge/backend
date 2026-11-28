@@ -96,7 +96,7 @@ func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, inde
 	// The verdict may come from a general procedure title: re-run the lot document checks
 	// that the loop in the manager would skip after a confirmed refusal.
 	checkRoseltorgProcedureSubjectConflict(facts, evidence)
-	holdNoForUnreadDocuments(&facts.Conditions[index], evidence, facts.LotID)
+	GuardCanarySubjectNo(&facts.Conditions[index], evidence, facts.LotID, false)
 	if check := &facts.Conditions[index]; check.Verdict == entities.QualificationUnknown {
 		check.Note += subjectFirstCohortNote
 	}
