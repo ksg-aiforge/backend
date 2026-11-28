@@ -389,7 +389,9 @@ func (m *QualificationManager) qualifyUnit(
 	return m.qualifyScoped(ctx, unit, texts, subjectLotScope{})
 }
 
-func (subjectClassifierFunc) Info() qualification.SubjectInfo { return qualification.SubjectInfo{} }
+func (subjectClassifierFunc) Info() qualification.SubjectInfo {
+	return qualification.SubjectInfo{Version: "first-v-1"}
+}
 
 type subjectClassifierFunc func(
 	context.Context, qualification.ModelRequest,
@@ -439,7 +441,7 @@ func subjectFirstManager(
 		return findings, qualification.ModelUsage{}, err
 	})
 	return NewQualificationManager(
-		nil, nil, model, "test", slog.New(slog.DiscardHandler), WithSubjectFirst(subject, 100),
+		nil, nil, model, "test", slog.New(slog.DiscardHandler), WithSubjectFirst(subject),
 	)
 }
 
@@ -467,8 +469,7 @@ func TestSubjectFirstDisabledKeepsPreviousPath(t *testing.T) {
 	want, wantRetry := base.qualifyUnit(t.Context(), input, nil)
 
 	for name, option := range map[string]QualificationOption{
-		"percent zero":   WithSubjectFirst(subjectClassifierFunc(nil), 0),
-		"nil classifier": WithSubjectFirst(nil, 100),
+		"nil classifier": WithSubjectFirst(nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			var calls subjectFirstCalls
@@ -539,20 +540,9 @@ func TestSubjectFirstErrorIsModelErrorWithRetry(t *testing.T) {
 	require.Len(t, calls.model, 3, "other criteria are still checked")
 }
 
-func TestSubjectFirstCanaryIsSelectedByKeyHash(t *testing.T) {
-	var inside, outside entities.ProcurementKey
-	for i := range 100 {
+func TestSubjectFirstAppliesToEveryProcurement(t *testing.T) {
+	for i := range 20 {
 		key := entities.ProcurementKey{Source: "tektorg", ExternalID: strconv.Itoa(i)}
-		if qualification.InCanary(key, 50) && inside.Source == "" {
-			inside = key
-		}
-		if !qualification.InCanary(key, 50) && outside.Source == "" {
-			outside = key
-		}
-	}
-	require.NotEmpty(t, inside.Source)
-	require.NotEmpty(t, outside.Source)
-	for key, wantSubject := range map[entities.ProcurementKey]bool{inside: true, outside: false} {
 		var calls subjectFirstCalls
 		subject := subjectClassifierFunc(func(
 			_ context.Context, req qualification.ModelRequest,
@@ -569,13 +559,23 @@ func TestSubjectFirstCanaryIsSelectedByKeyHash(t *testing.T) {
 			return nil, qualification.ModelUsage{}, nil
 		})
 		m := NewQualificationManager(
-			nil, nil, model, "test", slog.New(slog.DiscardHandler), WithSubjectFirst(subject, 50),
+			nil, nil, model, "test", slog.New(slog.DiscardHandler), WithSubjectFirst(subject),
 		)
 		m.qualifyUnit(t.Context(), subjectFirstInput(key.Source, key.ExternalID), nil)
-		require.Equal(t, wantSubject, len(calls.subject) == 1, key)
-		// A stub that decides nothing sends the canary back to the common path.
+		require.Len(t, calls.subject, 1, key)
+		// A stub that decides nothing sends the lot back to the common path.
 		require.True(t, slices.Contains(calls.model, entities.QualificationSoftware), key)
 	}
+}
+
+func TestSubjectFirstProcurementOverTheLotLimitKeepsTheCommonPath(t *testing.T) {
+	var calls subjectFirstCalls
+	m := subjectFirstManager(&calls, func(qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return nil, errors.New("must not be called")
+	})
+	m.qualify(t.Context(), multiLotInput("50", subjectFirstMaxLots+1))
+	require.Empty(t, calls.subject)
+	require.Contains(t, calls.model, entities.QualificationSoftware)
 }
 
 func TestSubjectFirstLotWithoutSubjectTextTakesPreviousPath(t *testing.T) {
@@ -719,7 +719,7 @@ func subjectFirstWithDocument(
 		return findings, qualification.ModelUsage{}, err
 	})
 	return NewQualificationManager(
-		nil, extractor, model, "test", slog.New(slog.DiscardHandler), WithSubjectFirst(subject, 100),
+		nil, extractor, model, "test", slog.New(slog.DiscardHandler), WithSubjectFirst(subject),
 	)
 }
 
@@ -924,8 +924,7 @@ func TestSubjectFirstSkippedLogsLotsAndBudget(t *testing.T) {
 	require.Equal(t, "tektorg:43", skipped[0]["key"])
 	require.EqualValues(t, subjectFirstMaxLots+1, skipped[0]["lots"])
 	require.EqualValues(t, subjectFirstMaxLots, skipped[0]["limit"])
-	require.EqualValues(t, 100, skipped[0]["percent"])
-	require.Equal(t, "canary-common", skipped[0]["path"])
+	require.Equal(t, "cascade-common", skipped[0]["path"])
 
 	out.Reset()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -980,7 +979,7 @@ func subjectFirstFallbackManager(
 	})
 	var out bytes.Buffer
 	return NewQualificationManager(nil, extractor, model, "test", slog.New(slog.NewJSONHandler(&out, nil)),
-		WithSubjectFirst(classifier, 100)), &out
+		WithSubjectFirst(classifier)), &out
 }
 
 func undecidedSubject(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
@@ -1228,7 +1227,7 @@ func TestSubjectFirstSkippedCommonPathHoldsNoForUnreadDocuments(t *testing.T) {
 			require.Len(t, skips, 1)
 			require.Equal(t, reason, skips[0]["reason"])
 
-			m.subjectPercent = 0
+			m.subject = nil
 			control, retry := m.qualifyScoped(ctx, input, make(map[string]qualification.DocumentText), scope)
 			require.False(t, retry)
 			require.Equal(t, entities.QualificationNo, control.Conditions[0].Verdict)
@@ -1308,10 +1307,8 @@ func TestSubjectFirstFallbackLogCarriesKeyGroupAndPath(t *testing.T) {
 	require.Len(t, common, 1, "only the subject recheck carries the fallback path")
 	require.Equal(t, "tektorg:63", common[0]["key"])
 	require.Equal(t, "1", common[0]["lot"])
-	require.EqualValues(t, qualification.CanaryGroup(input.Key), common[0]["group"])
-	require.EqualValues(t, 100, common[0]["percent"])
 }
-func TestSubjectFirstLogCarriesGroupSettingsAndEstimatedCost(t *testing.T) {
+func TestSubjectFirstLogCarriesSettingsAndEstimatedCost(t *testing.T) {
 	var out bytes.Buffer
 	classifier := infoClassifier{}
 	m := NewQualificationManager(nil, nil, qualificationModelFunc(func(
@@ -1319,14 +1316,8 @@ func TestSubjectFirstLogCarriesGroupSettingsAndEstimatedCost(t *testing.T) {
 	) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
 
 		return nil, qualification.ModelUsage{}, nil
-	}), "test", slog.New(slog.NewJSONHandler(&out, nil)), WithSubjectFirst(classifier, 40))
+	}), "test", slog.New(slog.NewJSONHandler(&out, nil)), WithSubjectFirst(classifier))
 	key := entities.ProcurementKey{Source: "tektorg", ExternalID: "1"}
-	for i := range 100 {
-		key.ExternalID = strconv.Itoa(i)
-		if qualification.InCanary(key, 40) {
-			break
-		}
-	}
 	m.qualifyUnit(t.Context(), subjectFirstInput(key.Source, key.ExternalID), nil)
 	var found map[string]any
 	for _, line := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n")) {
@@ -1338,8 +1329,8 @@ func TestSubjectFirstLogCarriesGroupSettingsAndEstimatedCost(t *testing.T) {
 	}
 	require.NotNil(t, found)
 	require.Equal(t, key.Source+":"+key.ExternalID, found["key"])
-	require.EqualValues(t, qualification.CanaryGroup(key), found["group"])
-	require.EqualValues(t, 40, found["percent"])
+	require.NotContains(t, found, "group")
+	require.NotContains(t, found, "percent")
 	require.Equal(t, "test-model", found["subject_model"])
 	require.Equal(t, "low", found["subject_reasoning"])
 	require.EqualValues(t, 2800, found["subject_max_tokens"])
@@ -1466,7 +1457,7 @@ func TestSubjectFirstLotWithoutTextIsLogged(t *testing.T) {
 	require.Equal(t, "no_subject_text", skipped[0]["reason"])
 	require.Equal(t, "tektorg:73", skipped[0]["key"])
 	require.Equal(t, "1", skipped[0]["lot"])
-	require.Equal(t, "canary-common", skipped[0]["path"])
+	require.Equal(t, "cascade-common", skipped[0]["path"])
 }
 
 func TestSubjectFirstBudgetFollowsTheConfiguredTimeouts(t *testing.T) {
@@ -1500,10 +1491,7 @@ func TestSubjectFirstBudgetFollowsTheConfiguredTimeouts(t *testing.T) {
 				model,
 				"test",
 				slog.New(slog.DiscardHandler),
-				WithSubjectFirst(
-					timedClassifier{subject, 120 * time.Second},
-					100,
-				),
+				WithSubjectFirst(timedClassifier{subject, 120 * time.Second}),
 				WithCommonCallBudget(150*time.Second),
 			)
 			ctx, cancel := context.WithTimeout(t.Context(), tc.left)
@@ -1528,18 +1516,9 @@ func (c timedClassifier) Info() qualification.SubjectInfo {
 	return qualification.SubjectInfo{CallTimeout: c.timeout}
 }
 
-func TestModelUsageLogsCarryTheCohortOfEveryProcurement(t *testing.T) {
-	var inside, outside entities.ProcurementKey
-	for i := range 100 {
-		key := entities.ProcurementKey{Source: "tektorg", ExternalID: strconv.Itoa(i)}
-		if qualification.InCanary(key, 50) && inside.Source == "" {
-			inside = key
-		}
-		if !qualification.InCanary(key, 50) && outside.Source == "" {
-			outside = key
-		}
-	}
-	for key, wantPath := range map[entities.ProcurementKey]string{inside: "canary-common", outside: "control"} {
+func TestModelUsageLogsCarryThePathOfEveryProcurement(t *testing.T) {
+	key := entities.ProcurementKey{Source: "tektorg", ExternalID: "7"}
+	for withCascade, wantPath := range map[bool]string{true: "cascade-common", false: "common"} {
 		var out bytes.Buffer
 		model := qualificationModelFunc(func(
 			context.Context, qualification.ModelRequest,
@@ -1547,26 +1526,28 @@ func TestModelUsageLogsCarryTheCohortOfEveryProcurement(t *testing.T) {
 
 			return nil, qualification.ModelUsage{}, nil
 		})
-		subject := subjectClassifierFunc(func(
-			_ context.Context, req qualification.ModelRequest,
-		) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
+		var options []QualificationOption
+		if withCascade {
+			options = append(options, WithSubjectFirst(subjectClassifierFunc(func(
+				_ context.Context, req qualification.ModelRequest,
+			) ([]qualification.ModelFinding, qualification.ModelUsage, error) {
 
-			return undecidedFindings(req), qualification.ModelUsage{}, nil
-		})
-		m := NewQualificationManager(nil, nil, model, "test", slog.New(slog.NewJSONHandler(&out, nil)),
-			WithSubjectFirst(subject, 50))
+				return undecidedFindings(req), qualification.ModelUsage{}, nil
+			})))
+		}
+		m := NewQualificationManager(nil, nil, model, "test", slog.New(slog.NewJSONHandler(&out, nil)), options...)
 		m.qualifyUnit(t.Context(), subjectFirstInput(key.Source, key.ExternalID), nil)
 		records := logRecords(t, &out, "qualification model usage")
 		require.NotEmpty(t, records)
 		for _, record := range records {
 			require.Equal(t, key.Source+":"+key.ExternalID, record["key"])
-			require.EqualValues(t, qualification.CanaryGroup(key), record["group"])
-			require.EqualValues(t, 50, record["percent"])
+			require.NotContains(t, record, "group")
+			require.NotContains(t, record, "percent")
 			require.NotEmpty(t, record["criterion"])
 			if record["path"] == "subject-first-fallback" {
 				continue
 			}
-			require.Equal(t, wantPath, record["path"])
+			require.Equal(t, wantPath, record["path"], withCascade)
 		}
 	}
 }

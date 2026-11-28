@@ -395,3 +395,36 @@ func TestNewSubjectClassifierAllowsOnlyOpenSourceModelsThroughOpenRouter(t *test
 	require.NoError(t, err)
 	require.Equal(t, neuralCallTimeout, plain.Info().CallTimeout)
 }
+
+// Software that the first round of markers left open: a description line that names a directory
+// service, a mail server, a PACS, a Russian office suite, and a position name with a Latin "R7"
+// or "HR" beside "система".
+func TestSubjectMarkersCloseTheRemainingSoftwareNames(t *testing.T) {
+	for _, line := range []string{
+		"Поддержка Active Directory", "Microsoft Exchange Server 2019", "Exchange Online", "MS Exchange",
+		"Python 3.11", "Сервер DICOM", "Система PACS", "Токен JaCarta", "ПО Macroscop ML", "Среда Scratch",
+		"Видеосвязь Jitsi", "Платформа Bitrix24", "R7 Офис", "R7-Офис Профессиональный",
+		"Шлюз безопасности Континент", "АПК Континент", "Континент версия 4", "HR система",
+	} {
+		for _, context := range []markerContext{markerInName, markerInDescription} {
+			if context == markerInDescription && strings.Contains(line, "HR система") {
+				continue // a name-only sign
+			}
+			require.True(t, subjectTextMarkerIn(line, context), "%s (context %d)", line, context)
+		}
+	}
+	// Equipment and everyday words stay plain.
+	for _, line := range []string{
+		"Web-камера", "Видеокарта Radeon R7 240", "Обмен опытом exchange students",
+		"Active carbon filter", "Научный Directory of books", "Hr отдел кадров",
+	} {
+		require.False(t, subjectTextMarkerIn(line, markerInDescription), line)
+	}
+	require.False(t, subjectTextMarkerIn("Web-камера", markerInName))
+}
+
+func TestSubjectMarkerRoundTwoKeepsEverydayNames(t *testing.T) {
+	for _, name := range everydaySubjectNames {
+		require.False(t, subjectTextMarkerIn(name, markerInName), name)
+	}
+}

@@ -96,14 +96,40 @@ func (s *Storage) ScheduleQualification(ctx context.Context, version string, lim
 	})
 }
 
+// urgentHorizon is how far before its deadline a procurement starts to jump the qualification queue.
+const urgentHorizon = 30 * 24 * time.Hour
+
+// urgentRetryAt is the claim time of a freshly scheduled procurement: the nearer the deadline, the
+// earlier the time in the past, so ClaimQualification (ORDER BY retry_at) takes the urgent ones first
+// whatever the order the cursor scheduled them in. A procurement without a deadline, a far one and one
+// whose deadline has passed (its result would be stale) keep the plain time.
+func urgentRetryAt(deadline *time.Time, now time.Time) time.Time {
+	if deadline == nil || !deadline.After(now) {
+		return now
+	}
+	remaining := deadline.Sub(now)
+	if remaining >= urgentHorizon {
+		return now
+	}
+	return now.Add(-(urgentHorizon - remaining))
+}
+
 func (s *Storage) scheduleQualificationInput(ctx context.Context, input entities.QualificationInput) error {
 	ready := !input.WaitingForImport()
+	// The deadline shifts the claim time only when a new result is scheduled (a new input or pipeline
+	// version, or the first schedule). Rechecks of the same version, such as truncated evidence, keep
+	// the plain time so they cannot push themselves to the front on every pass of the cursor.
 	_, err := s.connection(ctx).ExecContext(ctx, `
 		INSERT INTO procurement_qualification (source, external_id, input_version, pipeline_version, retry_at)
-		VALUES ($1, $2, $3, $4, CASE WHEN $5::BOOL THEN now() END)
+		VALUES ($1, $2, $3, $4, CASE WHEN $5::BOOL THEN $6::TIMESTAMPTZ END)
 		ON CONFLICT (source, external_id) DO UPDATE SET
 			input_version = excluded.input_version, pipeline_version = excluded.pipeline_version,
-			retry_at = excluded.retry_at, attempts = 0, lease_token = NULL, lease_until = NULL, admission = NULL
+			retry_at = CASE
+				WHEN procurement_qualification.input_version <> excluded.input_version
+				  OR procurement_qualification.pipeline_version <> excluded.pipeline_version THEN excluded.retry_at
+				WHEN $5::BOOL THEN now()
+			END,
+			attempts = 0, lease_token = NULL, lease_until = NULL, admission = NULL
 		WHERE procurement_qualification.input_version <> excluded.input_version
 		   OR procurement_qualification.pipeline_version <> excluded.pipeline_version
 		   OR ($5 AND procurement_qualification.retry_at IS NULL
@@ -112,7 +138,8 @@ func (s *Storage) scheduleQualificationInput(ctx context.Context, input entities
 		          AND procurement_qualification.admission @> '[{"conditions":[{"reasonCode":"truncated_evidence"}]}]'::JSONB)
 		   OR (NOT $5 AND procurement_qualification.admission IS NOT NULL)
 		   OR (NOT $5 AND procurement_qualification.retry_at IS NOT NULL)
-	`, input.Key.Source, input.Key.ExternalID, input.Version, input.PipelineVersion, ready)
+	`, input.Key.Source, input.Key.ExternalID, input.Version, input.PipelineVersion, ready,
+		urgentRetryAt(input.Card.Deadline, time.Now()))
 	if err != nil {
 		return fmt.Errorf("scheduling procurement qualification: %w", err)
 	}

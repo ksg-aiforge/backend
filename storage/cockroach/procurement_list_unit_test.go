@@ -97,6 +97,37 @@ func TestTenderListProjectionNormalizesDefaultTupleAndVisibility(t *testing.T) {
 			},
 		},
 		{
+			name: "excluded stays hidden while the result is recomputed",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "open", AnalysisPending: true, QualificationPresent: true,
+				QualificationCurrent: false, AdmissionState: string(entities.QualificationExcluded),
+			},
+			want: tenderListProjection{
+				PublicStatus: "processing", QueueScore: 1, QueueNMC: 1,
+				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 0,
+			},
+		},
+		{
+			name: "admitted stays visible without a score while the result is recomputed",
+			in: tenderListProjectionInput{
+				ProcurementStatus: "open", AnalysisPending: true, QualificationPresent: true,
+				QualificationCurrent: false, AdmissionState: string(entities.QualificationAdmitted),
+				ContractFormat: "by_invoice", HasTechSpec: boolPtr(false),
+			},
+			want: tenderListProjection{
+				Visible: true, PublicStatus: "processing", QueueScore: 1, QueueNMC: 1,
+				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 0,
+			},
+		},
+		{
+			name: "a lot without any result yet is visible as processing",
+			in:   tenderListProjectionInput{ProcurementStatus: "open", AnalysisPending: true},
+			want: tenderListProjection{
+				Visible: true, PublicStatus: "processing", QueueScore: 1, QueueNMC: 1,
+				PaymentRisk: 3, VendorRisk: 1, Vendors: []string{}, StatusRank: 0,
+			},
+		},
+		{
 			name: "awaiting open is hidden even while pending",
 			in: tenderListProjectionInput{
 				ProcurementStatus: "awaiting_open", AnalysisPending: true, NMC: floatPtr(10),

@@ -23,10 +23,22 @@ s3:
   accessKeyId: raw-s3-key-must-not-leak
   secretAccessKey: raw-s3-secret-must-not-leak
 
+procurement:
+  qualification:
+    converterUrl: http://converter.example.invalid
+    subjectFirst:
+      reasoning: low
+      priceInputPer1M: 0.1
+      priceOutputPer1M: 0.5
+      secondStage:
+        enabled: true
+        model: openai/gpt-oss-120b
+        priceInputPer1M: 0.2
+
 llmStages:
   procurementQualification:
     provider: openrouter
-    model: qualification-model
+    model: openai/gpt-oss-20b
     reasoning: low
     maxTokens: 2800
     key: raw-qualification-key-must-not-leak

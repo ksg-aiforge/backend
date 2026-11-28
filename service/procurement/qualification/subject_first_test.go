@@ -2,7 +2,6 @@ package qualification
 
 import (
 	"context"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -101,31 +100,6 @@ func TestSubjectTextTruncatesByRunes(t *testing.T) {
 		{ID: "e1", Source: cardTitleSource, Text: strings.Repeat("я", 100)},
 	}}, "")
 	require.NotContains(t, short, "обрезано")
-}
-
-func TestInCanaryIsDeterministic(t *testing.T) {
-	key := entities.ProcurementKey{Source: "b2bcenter", ExternalID: "4676226"}
-	require.False(t, InCanary(key, 0))
-	require.True(t, InCanary(key, 100))
-	// fnv32a("b2bcenter:4676226") % 100 == 45 (standard FNV-1a, computed independently).
-	require.False(t, InCanary(key, 45))
-	require.True(t, InCanary(key, 46))
-	first := InCanary(key, 50)
-	for range 5 {
-		require.Equal(t, first, InCanary(key, 50))
-	}
-	hits := 0
-	for i := range 1000 {
-		if InCanary(entities.ProcurementKey{Source: "tektorg", ExternalID: strconv.Itoa(i)}, 20) {
-			hits++
-		}
-	}
-	require.InDelta(t, 200, hits, 60)
-	for percent := 1; percent < 100; percent++ {
-		if InCanary(key, percent) {
-			require.True(t, InCanary(key, percent+1))
-		}
-	}
 }
 
 func TestSubjectClassifierRequest(t *testing.T) {
@@ -333,17 +307,15 @@ func TestNewSubjectClassifierValidates(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestSubjectFirstDoesNotChangePipelineVersion(t *testing.T) {
-	settings := testNeuralSettings()
-	before, err := PipelineVersion(settings)
+func TestSubjectFirstDoesNotChangeTheCommonSessionVersion(t *testing.T) {
+	proxy, err := NewNeuralProxy(testChatClient(t, subjectReply("")), testKey, testNeuralSettings())
 	require.NoError(t, err)
-	proxy, err := NewNeuralProxy(testChatClient(t, subjectReply("")), testKey, settings)
-	require.NoError(t, err)
+	before := proxy.Version()
 	_, err = NewSubjectClassifier(testChatClient(t, subjectReply("")), testKey,
 		SubjectSettings{Provider: ProviderOpenRouter, Model: testModel, Reasoning: "high", MaxTokens: 8192})
 	require.NoError(t, err)
 	require.Equal(t, before, proxy.Version())
-	require.NotContains(t, subjectPrompt, "rules-v8")
+	require.NotContains(t, subjectPrompt, "rules-v")
 }
 
 func TestSubjectFirstOriginOnlyForSoftwareSubject(t *testing.T) {

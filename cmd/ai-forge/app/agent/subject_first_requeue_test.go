@@ -84,11 +84,27 @@ func TestSubjectFirstRequeueChecksWholeManifestBeforeApply(t *testing.T) {
 	require.Equal(t, []storage.SubjectFirstRequeueEntry{entry}, store.applied)
 }
 
-func TestSubjectFirstRequeueRefusesApplyWithEnabledCanary(t *testing.T) {
-	cfg := &Config{}
-	cfg.Procurement.Qualification = &QualificationConfig{SubjectFirst: SubjectFirstConfig{Percent: 20}}
-	_, err := subjectFirstRequeuePipeline(cfg, true)
-	require.ErrorContains(t, err, "percent")
+func TestSubjectFirstRequeueUsesThePipelineVersionOfTheCascadeConfig(t *testing.T) {
+	cfg := subjectFirstTestConfig(SubjectFirstConfig{})
+	require.NoError(t, cfg.Procurement.applyDefaults())
+	want, err := QualificationPipelineVersion(cfg)
+	require.NoError(t, err)
+	for _, apply := range []bool{false, true} {
+		got, pipelineErr := subjectFirstRequeuePipeline(cfg, apply)
+		require.NoError(t, pipelineErr)
+		require.Equal(t, want, got)
+	}
+
+	disabled := false
+	off := subjectFirstTestConfig(SubjectFirstConfig{Enabled: &disabled})
+	require.NoError(t, off.Procurement.applyDefaults())
+	got, err := subjectFirstRequeuePipeline(off, true)
+	require.NoError(t, err)
+	require.NotEqual(t, want, got, "a config without the cascade has another version: its manifests do not match")
+
+	cfg.Procurement.Qualification = nil
+	_, err = subjectFirstRequeuePipeline(cfg, true)
+	require.ErrorContains(t, err, "procurement.qualification")
 }
 
 func TestSubjectFirstRequeueRejectsDuplicateKeys(t *testing.T) {

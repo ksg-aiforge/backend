@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
-	"git.limits.run/ksg/ai_forge/backend/service/procurement/qualification"
 	"git.limits.run/ksg/ai_forge/backend/storage"
 )
 
@@ -195,26 +194,4 @@ func prepareSubjectFirstRequeue(
 	}
 	require.NoError(t, db.SaveQualification(ctx, *input, saved, nil))
 	return *input
-}
-
-func TestSubjectFirstCanaryHashMatchesCockroach(t *testing.T) {
-	db := procurementTestStore(t)
-	keys := []entities.ProcurementKey{
-		{Source: "tektorg", ExternalID: "963717"},
-		{Source: "roseltorg", ExternalID: "B1311261425549/1"},
-		{Source: "bidzaar", ExternalID: "01a20d87-ed05-7194-810a-6367dbfc73b9"},
-		{Source: "test", ExternalID: "закупка-№42"},
-		{Source: "test", ExternalID: "a:b"},
-	}
-	require.NoError(t, db.RunInReadTx(t.Context(), func(ctx context.Context) error {
-		for _, key := range keys {
-			var group int
-			if err := db.connection(ctx).GetContext(ctx, &group,
-				"SELECT fnv32a($1::STRING || ':' || $2::STRING) % 100", key.Source, key.ExternalID); err != nil {
-				return err
-			}
-			require.Equal(t, qualification.CanaryGroup(key), group, key)
-		}
-		return nil
-	}))
 }

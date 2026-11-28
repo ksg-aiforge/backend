@@ -44,6 +44,8 @@ const (
 	QualificationSubjectCanaryCommon QualificationSubjectPath = "canary-common"
 )
 
+// IsCanary reports whether the result went through the cascade (historical names: IsCanary,
+// QualificationSubjectCanaryCommon; to be renamed in a separate commit).
 func (p QualificationSubjectPath) IsCanary() bool {
 	return p == QualificationSubjectFirst || p == QualificationSubjectFallback || p == QualificationSubjectCanaryCommon
 }
@@ -78,7 +80,7 @@ type QualificationCheck struct {
 	Evidence   []QualificationEvidence `json:"evidence,omitempty"`
 	Conflict   bool                    `json:"-"`
 
-	// Path identifies canary participation in the stored subject result.
+	// Path is the cascade path the stored subject result went through.
 	Path           QualificationSubjectPath `json:"subjectPath,omitempty"`
 	SubjectVersion string                   `json:"subjectVersion,omitempty"`
 }
