@@ -2,6 +2,7 @@ package procurement
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 )
@@ -33,20 +34,24 @@ func (m *TenderReadManager) ExportRows(
 	}
 	var rows []TenderExportRow
 	txErr := m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
-		if err := m.setTenderMatchingScope(txCtx, &request); err != nil {
-			return err
+		listSettings, matchingScope, settingsErr := m.store.ReadTenderListSettings(txCtx)
+		if settingsErr != nil {
+			return fmt.Errorf("reading tender list settings: %w", settingsErr)
 		}
+		request.QualificationVersion, request.MatchingScope = listSettings.QualificationVersion, matchingScope
 		keys, keyErr := m.store.ReadTenderExportKeys(txCtx, request)
 		if keyErr != nil {
 			return keyErr
 		}
 		attempt := make([]TenderExportRow, 0, len(keys))
 		for batch := range slices.Chunk(keys, tenderExportBatchSize) {
-			procedures, err := m.readTenderListProcedures(txCtx, now, batch)
+			procedures, err := m.readTenderListProcedures(txCtx, now, batch, listSettings)
 			if err != nil {
 				return err
 			}
-			items, err := m.materializeTenderList(txCtx, now, batch, procedures)
+			items, err := m.materializeTenderList(
+				txCtx, now, batch, procedures, listSettings.QualificationVersion,
+			)
 			if err != nil {
 				return err
 			}

@@ -59,6 +59,8 @@ func NewHandler(
 	}), nil
 }
 
+const defaultDemoUserName = "Менеджер"
+
 type userNameContextKey struct{}
 
 // UserName returns the decoded demo-user name attached at the HTTP boundary.
@@ -69,7 +71,7 @@ func UserName(ctx context.Context) string {
 
 func userNameHandler(defaultName string, next http.Handler) http.Handler {
 	if strings.TrimSpace(defaultName) == "" {
-		defaultName = "Менеджер"
+		defaultName = defaultDemoUserName
 	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		name := defaultName
@@ -94,6 +96,10 @@ type frontendJSON struct {
 }
 
 func (m *frontendJSON) Marshal(value any) ([]byte, error) {
+	if comments, ok := value.(*procurementv1.ListCommentsResponse); ok {
+		// Keep an empty items array and omit timestamps that have not been set.
+		return (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(comments)
+	}
 	raw, err := m.JSONPb.Marshal(value)
 	if err != nil {
 		return nil, err
@@ -127,6 +133,7 @@ func (m *frontendJSON) NewEncoder(writer io.Writer) runtime.Encoder {
 }
 
 func fillListJSON(object map[string]any) {
+	delete(object, "total")
 	items, _ := object["items"].([]any)
 	if items == nil {
 		items = []any{}
@@ -322,7 +329,7 @@ func knownStub(method, path string) bool {
 	}
 	if len(segments) == 2 {
 		switch segments[1] {
-		case "status", "comments", "decision":
+		case "status", "decision":
 			return method == http.MethodPost
 		case "proposal":
 			return method == http.MethodPut || method == http.MethodGet

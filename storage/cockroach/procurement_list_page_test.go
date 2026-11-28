@@ -32,6 +32,23 @@ func TestTenderListOrderUsesAllowlistedExpressionsAndNoOrdinals(t *testing.T) {
 	require.NotContains(t, tenderListOrderSQL(tenderListOrder(request, nil)), "DROP")
 }
 
+func TestTenderListCustomOrdersEndWithUniqueLotKey(t *testing.T) {
+	t.Parallel()
+
+	cursor := &tenderListCursor{Source: "tektorg", ExternalID: "same", Lot: "lot-b"}
+	for _, key := range []string{
+		"score", "deadline", "nmc", "offer", "published", "title", "vendor", "customer", "source", "status",
+	} {
+		for _, direction := range []string{"asc", "desc"} {
+			terms := tenderListOrder(entities.TenderListPageRequest{
+				Sort: entities.TenderListSort{Key: key, Direction: direction},
+			}, cursor)
+			require.Equal(t, "lot", terms[len(terms)-1].expression, key+":"+direction)
+			require.Equal(t, "lot-b", terms[len(terms)-1].value, key+":"+direction)
+		}
+	}
+}
+
 func TestTenderListCursorBindsFilterAndContainsOnlyActiveSortKeys(t *testing.T) {
 	t.Parallel()
 
@@ -79,7 +96,7 @@ func TestTenderListCursorBindsFilterAndContainsOnlyActiveSortKeys(t *testing.T) 
 func TestTenderListFilterTreatsSearchWildcardsLiterally(t *testing.T) {
 	t.Parallel()
 
-	query, args := tenderListFiltersSQL(entities.TenderListPageRequest{Text: "  100%_Ready  "})
+	query, args := tenderListProjectionFiltersSQL(entities.TenderListPageRequest{Text: "  100%_Ready  "})
 	require.Contains(t, query, "strpos(search_text,?)>0")
 	require.NotContains(t, strings.ToLower(query), " like ")
 	require.Equal(t, "100%_ready", args[0])
@@ -107,4 +124,24 @@ func TestTenderListCursorNullableSortValuesUseSQLNullRank(t *testing.T) {
 		require.NotNil(t, tenderListCursorSortValue(cursor, key), key)
 		require.Equal(t, 0, tenderListCursorNullRank(cursor, key), key)
 	}
+}
+
+func TestTenderListDefaultPageUsesPreparedRangeWithoutCountOrDomainJoins(t *testing.T) {
+	t.Parallel()
+
+	query, args := tenderListPageSQL(entities.TenderListPageRequest{
+		Page: 1, PageSize: 50, Now: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC),
+	})
+	normalized := strings.ToLower(query)
+	require.NotContains(t, normalized, "count(")
+	require.NotContains(t, normalized, "procurement_qualification")
+	require.NotContains(t, normalized, "procurement_match")
+	require.NotContains(t, normalized, "catalog_products")
+	require.NotContains(t, normalized, "with candidates")
+	require.Contains(t, normalized, "from procurement_list_unit")
+	require.Contains(t, normalized, "where list_visible")
+	require.Contains(t, normalized,
+		"order by list_queue_score asc,list_payment_risk asc,list_vendor_risk asc,list_queue_nmc asc")
+	require.Contains(t, normalized, "limit ?")
+	require.Equal(t, 51, args[len(args)-1])
 }

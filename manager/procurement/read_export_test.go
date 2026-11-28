@@ -89,7 +89,7 @@ func TestTenderExportSQLMatchesList(t *testing.T) {
 	seedTenderListSQLFixtures(t, db)
 	manager := NewTenderReadManager(
 		storecockroach.New(slog.Default(), db),
-		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+		tenderListSQLSettings(),
 	)
 	now := tenderListSQLFixedNow()
 	for _, test := range tenderListSQLQueries() {
@@ -104,7 +104,6 @@ func TestTenderExportSQLMatchesList(t *testing.T) {
 					expected = append(expected, tenderExportRow(item))
 				}
 				if page.NextPageToken == "" {
-					require.Len(t, expected, page.Total)
 					break
 				}
 				require.NotEqual(t, query.PageToken, page.NextPageToken)
@@ -123,9 +122,19 @@ func TestTenderExportSQLExceedsListPageLimit(t *testing.T) {
 	deadline := now.Add(time.Hour)
 	seed := fixtureSQL("tektorg", "export-00000", "Закупка", "Заказчик", deadline, "800")
 	seed.Pending, seed.Admissions = true, nil
-	seedTenderListSQLFixture(t, db, seed)
-
+	settings := tenderListSQLSettings()
 	_, err := db.ExecContext(t.Context(), `
+		INSERT INTO catalog_search_index(name,attempt,lease_until,generation,document_count,completed_at)
+		VALUES($1,'seed',now(),'g1',1,now())
+	`, settings.Index)
+	require.NoError(t, err)
+	store := storecockroach.New(slog.Default(), db)
+	needed, err := store.PrepareTenderListProjection(t.Context(), settings, false, false)
+	require.NoError(t, err)
+	require.True(t, needed)
+	seedTenderListSQLFixture(t, db, seed, store, settings)
+
+	_, err = db.ExecContext(t.Context(), `
 		INSERT INTO procurement (
 			source, external_id, number, summary, last_seen, status, card_hash,
 			qualification_summary, analysis_pending
@@ -143,19 +152,24 @@ func TestTenderExportSQLExceedsListPageLimit(t *testing.T) {
 		INSERT INTO procurement_list_unit (
 			source, external_id, lot, public_source, number, title, customer,
 			published_unix_nano, deadline_unix_nano, nmc, search_text, source_sort,
-			title_sort, customer_sort, contract_format, has_tech_spec
+			title_sort, customer_sort, contract_format, has_tech_spec,list_visible,list_public_status,
+			list_status_rank,list_score,list_queue_score,list_queue_nmc,list_payment_risk,list_vendor_risk,
+			list_vendors,list_vendor_sort,list_published_unix_nano,list_lot_number,list_settings_fingerprint
 		)
 		SELECT u.source,p.external_id,u.lot,u.public_source,p.number,u.title,u.customer,
 			u.published_unix_nano,u.deadline_unix_nano,u.nmc,u.search_text,u.source_sort,
-			u.title_sort,u.customer_sort,u.contract_format,u.has_tech_spec
+			u.title_sort,u.customer_sort,u.contract_format,u.has_tech_spec,u.list_visible,u.list_public_status,
+			u.list_status_rank,u.list_score,u.list_queue_score,u.list_queue_nmc,u.list_payment_risk,u.list_vendor_risk,
+			u.list_vendors,u.list_vendor_sort,u.list_published_unix_nano,u.list_lot_number,u.list_settings_fingerprint
 		FROM procurement_list_unit u CROSS JOIN procurement p
 		WHERE u.external_id='export-00000' AND p.external_id<>'export-00000'
 	`)
 	require.NoError(t, err)
+	require.NoError(t, store.CompleteTenderListProjection(t.Context(), settings))
 
 	manager := NewTenderReadManager(
-		storecockroach.New(slog.Default(), db),
-		entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v1"},
+		store,
+		settings,
 	)
 	started := time.Now()
 	rows, err := manager.ExportRows(t.Context(), now, TenderReadQuery{Sources: []string{"tektorg"}})

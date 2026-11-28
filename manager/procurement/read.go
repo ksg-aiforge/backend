@@ -23,8 +23,12 @@ const (
 
 var errInvalidTenderID = errors.New("invalid tender ID")
 
-// TenderReadStore exposes the batch projections needed by the public read API.
+// TenderReadStore provides tender projections and comment persistence.
 type TenderReadStore interface {
+	RunInTx(context.Context, func(context.Context) error) error
+	InsertTenderComment(context.Context, entities.TenderListPageKey, string, string) error
+	ListTenderComments(context.Context, entities.TenderListPageKey) ([]entities.TenderComment, error)
+	CountTenderComments(context.Context, []entities.TenderListPageKey) (map[entities.TenderListPageKey]int, error)
 	RunInReadTx(context.Context, func(context.Context) error) error
 	ReadTenderProcedures(
 		context.Context,
@@ -45,6 +49,7 @@ type TenderReadStore interface {
 		time.Time,
 		[]entities.ProcurementKey,
 	) ([]entities.ProcurementReadProcedure, error)
+	ReadTenderListSettings(context.Context) (entities.ProcurementFixtureSettings, string, error)
 	ReadTenderSourceStates(context.Context) ([]entities.ProcurementSourceReadState, error)
 	IndexGeneration(context.Context, string) (string, error)
 	MatchRows(context.Context, entities.MatchKey) ([]entities.MatchState, error)
@@ -75,7 +80,6 @@ type TenderReadQuery struct {
 
 type TenderReadResult struct {
 	Items         []TenderSummary
-	Total         int
 	UpdatedAt     time.Time
 	Sources       []TenderSourceStatus
 	Now           time.Time
@@ -266,15 +270,21 @@ func (m *TenderReadManager) List(
 	var page entities.TenderListPage
 	var procedures []entities.ProcurementReadProcedure
 	var states []entities.ProcurementSourceReadState
+	var listSettings entities.ProcurementFixtureSettings
+	var commentCounts map[entities.TenderListPageKey]int
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
-		if err = m.setTenderMatchingScope(txCtx, &request); err != nil {
-			return err
+		var matchingScope string
+		var settingsErr error
+		listSettings, matchingScope, settingsErr = m.store.ReadTenderListSettings(txCtx)
+		if settingsErr != nil {
+			return fmt.Errorf("reading tender list settings: %w", settingsErr)
 		}
+		request.QualificationVersion, request.MatchingScope = listSettings.QualificationVersion, matchingScope
 		page, err = m.store.ReadTenderListPage(txCtx, request)
 		if err != nil {
 			return fmt.Errorf("reading tender list page: %w", err)
 		}
-		procedures, err = m.readTenderListProcedures(txCtx, now, page.Keys)
+		procedures, err = m.readTenderListProcedures(txCtx, now, page.Keys, listSettings)
 		if err != nil {
 			return err
 		}
@@ -282,15 +292,21 @@ func (m *TenderReadManager) List(
 		if err != nil {
 			return fmt.Errorf("reading tender source states: %w", err)
 		}
-		return nil
+		commentCounts, err = m.store.CountTenderComments(txCtx, page.Keys)
+		return err
 	})
 	if err != nil {
 		return TenderReadResult{}, err
 	}
 
-	items, err := m.materializeTenderList(ctx, now, page.Keys, procedures)
+	items, err := m.materializeTenderList(
+		ctx, now, page.Keys, procedures, listSettings.QualificationVersion,
+	)
 	if err != nil {
 		return TenderReadResult{}, err
+	}
+	for i, key := range page.Keys {
+		items[i].CommentsCount = commentCounts[key]
 	}
 	updatedAt := page.UpdatedAt
 	sources := make([]TenderSourceStatus, 0, len(states))
@@ -305,7 +321,7 @@ func (m *TenderReadManager) List(
 		}
 	}
 	return TenderReadResult{
-		Items: items, Total: page.Total, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
+		Items: items, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
 		NextPageToken: page.NextPageToken,
 	}, nil
 }
@@ -329,30 +345,11 @@ func (m *TenderReadManager) tenderListRequest(
 	}, nil
 }
 
-func (m *TenderReadManager) setTenderMatchingScope(
-	ctx context.Context, request *entities.TenderListPageRequest,
-) error {
-
-	request.MatchingScope = ""
-	if m.settings.Index == "" || m.settings.MatchingPipeline == "" || m.settings.QualificationVersion == "" {
-		return nil
-	}
-	generation, err := m.store.IndexGeneration(ctx, m.settings.Index)
-	if err != nil {
-		return fmt.Errorf("reading tender list matching generation: %w", err)
-	}
-	if generation != "" {
-		request.MatchingScope = matching.Digest(
-			m.settings.MatchingPipeline,
-			m.settings.QualificationVersion,
-			generation,
-		)
-	}
-	return nil
-}
-
 func (m *TenderReadManager) readTenderListProcedures(
-	ctx context.Context, now time.Time, keys []entities.TenderListPageKey,
+	ctx context.Context,
+	now time.Time,
+	keys []entities.TenderListPageKey,
+	settings entities.ProcurementFixtureSettings,
 ) ([]entities.ProcurementReadProcedure, error) {
 
 	if len(keys) == 0 {
@@ -366,7 +363,7 @@ func (m *TenderReadManager) readTenderListProcedures(
 			procurementKeys = append(procurementKeys, key.ProcurementKey)
 		}
 	}
-	procedures, err := m.store.ReadTenderListPageProcedures(ctx, m.settings, now, procurementKeys)
+	procedures, err := m.store.ReadTenderListPageProcedures(ctx, settings, now, procurementKeys)
 	if err != nil {
 		return nil, fmt.Errorf("reading tender page procedures: %w", err)
 	}
@@ -378,6 +375,7 @@ func (m *TenderReadManager) materializeTenderList(
 	now time.Time,
 	keys []entities.TenderListPageKey,
 	procedures []entities.ProcurementReadProcedure,
+	qualificationVersion string,
 ) ([]TenderSummary, error) {
 
 	byKey := make(map[entities.ProcurementKey]entities.ProcurementReadProcedure, len(procedures))
@@ -395,7 +393,7 @@ func (m *TenderReadManager) materializeTenderList(
 				"tender list projection is unavailable for %s/%s", key.Source, key.ExternalID,
 			)
 		}
-		item, ok := tenderSummaryForLot(procedure, m.settings.QualificationVersion, key.Lot, now)
+		item, ok := tenderSummaryForLot(procedure, qualificationVersion, key.Lot, now)
 		if !ok {
 			return nil, fmt.Errorf(
 				"selected tender list unit is not materializable for %s/%s/%s",
@@ -425,11 +423,18 @@ func (m *TenderReadManager) Get(
 	var procedure entities.ProcurementReadProcedure
 	var found bool
 	var rows []entities.MatchState
+	var commentCount int
 	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
 		procedure, found, err = m.store.ReadTenderProcedure(txCtx, key, m.settings, now)
 		if err != nil || !found {
 			return err
 		}
+		unit := entities.TenderListPageKey{ProcurementKey: key, Lot: lot}
+		counts, countErr := m.store.CountTenderComments(txCtx, []entities.TenderListPageKey{unit})
+		if countErr != nil {
+			return countErr
+		}
+		commentCount = counts[unit]
 		version, scope := "", ""
 		if m.settings.Index != "" && m.settings.MatchingPipeline != "" &&
 			m.settings.QualificationVersion != "" && procedure.InputVersion != "" {
@@ -470,6 +475,7 @@ func (m *TenderReadManager) Get(
 	if !ok {
 		return TenderDetail{}, false, nil
 	}
+	summary.CommentsCount = commentCount
 	match := MatchingResult{State: "not_started", Items: []MatchedItem{}}
 	if summary.Status != "processing" && len(rows) > 0 {
 		admission := admissionForLot(procedure.Admissions, lot)

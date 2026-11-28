@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	procurementv1 "git.limits.run/ksg/ai_forge/backend/gen/procurement/v1"
 	manager "git.limits.run/ksg/ai_forge/backend/manager/procurement"
@@ -33,6 +36,7 @@ type tenderReader struct {
 	found      bool
 	err        error
 	userName   string
+	feed       []manager.TenderFeedEntry
 	exportRows []manager.TenderExportRow
 }
 
@@ -51,12 +55,72 @@ func (r *tenderReader) Get(context.Context, time.Time, string) (manager.TenderDe
 	return r.detail, r.found, r.err
 }
 
+func (r *tenderReader) ListComments(
+	_ context.Context, _ time.Time, id string,
+) ([]manager.TenderFeedEntry, bool, error) {
+
+	return r.feed, id == "id-1", nil
+}
+
+func (r *tenderReader) AddComment(
+	_ context.Context, now time.Time, id, text, author string,
+) (manager.TenderDetail, bool, error) {
+
+	if id != "id-1" {
+		return manager.TenderDetail{}, false, nil
+	}
+	r.feed = append(r.feed, manager.TenderFeedEntry{
+		ID: "comment-1", Kind: "comment", AuthorName: author, CreatedAt: now, Text: text,
+	})
+	r.detail.CommentsCount = len(r.feed)
+	return r.detail, true, nil
+}
+
+func TestTenderCommentsGatewayReadsFeedAndReturnsUpdatedCount(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	reader := &tenderReader{detail: manager.TenderDetail{
+		TenderSummary: transportSummary(now),
+		Now:           now,
+	}}
+	_, handler := testTenderHandler(t, reader, now)
+	const commentsPath = "/api/v1/tenders/id-1/comments"
+	const missingPath = "/api/v1/tenders/missing/comments"
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-User-Name", url.QueryEscape("Иван Иванов"))
+		result := httptest.NewRecorder()
+		handler.ServeHTTP(result, req)
+		return result
+	}
+
+	empty := request(http.MethodGet, commentsPath, "")
+	require.Equal(t, http.StatusOK, empty.Code)
+	require.JSONEq(t, `{"items":[]}`, empty.Body.String())
+	require.Equal(t, http.StatusNotFound, request(http.MethodGet, missingPath, "").Code)
+	require.Equal(t, http.StatusBadRequest, request(http.MethodPost, commentsPath, `{"text":"   "}`).Code)
+	require.Equal(t, http.StatusNotFound, request(http.MethodPost, missingPath, `{"text":"test"}`).Code)
+
+	created := request(http.MethodPost, commentsPath, `{"text":"  Проверить лицензию  "}`)
+	require.Equal(t, http.StatusOK, created.Code, created.Body.String())
+	reply := decodeJSON(t, io.NopCloser(created.Body))
+	require.InDelta(t, 1, reply["commentsCount"], 0)
+	require.Empty(t, reply["comments"])
+
+	feed := request(http.MethodGet, commentsPath, "")
+	require.Equal(t, http.StatusOK, feed.Code)
+	require.JSONEq(t, `{"items":[{
+        "id":"comment-1","kind":"comment","authorName":"Иван Иванов",
+        "createdAt":"2026-11-28T12:00:00Z","text":"Проверить лицензию"
+    }]}`, feed.Body.String())
+}
+
 func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	summary := transportSummary(now)
 	reader := &tenderReader{
 		list: manager.TenderReadResult{
-			Items: []manager.TenderSummary{summary}, Total: 1, UpdatedAt: now.Add(-time.Minute),
+			Items: []manager.TenderSummary{summary}, UpdatedAt: now.Add(-time.Minute),
 			Sources: []manager.TenderSourceStatus{}, Now: now, NextPageToken: "next-cursor",
 		},
 		detail: manager.TenderDetail{
@@ -97,7 +161,7 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	require.Equal(t, "https://softline.ksg.rocks", response.Header.Get("Access-Control-Allow-Origin"))
 	body := decodeJSON(t, response.Body)
-	require.InDelta(t, 1, body["total"], 0)
+	require.NotContains(t, body, "total")
 	require.Equal(t, now.Format(time.RFC3339), body["now"])
 	row := body["items"].([]any)[0].(map[string]any)
 	require.Nil(t, row["decision"])
@@ -132,6 +196,30 @@ func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	require.Nil(t, system["payment"])
 	require.Nil(t, system["deliveryDate"])
 	require.Nil(t, system["validUntil"])
+}
+
+func TestListTendersWireOmitsDeprecatedTotalAndDecodesLegacy(t *testing.T) {
+	response, err := NewTenderServer(&tenderReader{}, nil).ListTenders(
+		t.Context(),
+		&procurementv1.ListTendersRequest{},
+	)
+	require.NoError(t, err)
+	wire, err := proto.Marshal(response)
+	require.NoError(t, err)
+	for len(wire) > 0 {
+		number, kind, tagLength := protowire.ConsumeTag(wire)
+		require.GreaterOrEqual(t, tagLength, 0)
+		require.NotEqual(t, protowire.Number(2), number)
+		valueLength := protowire.ConsumeFieldValue(number, kind, wire[tagLength:])
+		require.GreaterOrEqual(t, valueLength, 0)
+		wire = wire[tagLength+valueLength:]
+	}
+
+	legacyWire := protowire.AppendTag(nil, 2, protowire.VarintType)
+	legacyWire = protowire.AppendVarint(legacyWire, 37)
+	legacy := &procurementv1.ListTendersResponse{}
+	require.NoError(t, proto.Unmarshal(legacyWire, legacy))
+	require.Equal(t, int32(37), legacy.GetTotal()) //nolint:staticcheck // Verify deprecated wire compatibility.
 }
 
 func TestTenderServerMapsOnlyInvalidPageTokenToInvalidArgument(t *testing.T) {
@@ -170,7 +258,6 @@ func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {
 		path   string
 	}{
 		{http.MethodPost, "/api/v1/tenders/id/status"},
-		{http.MethodPost, "/api/v1/tenders/id/comments"},
 		{http.MethodPatch, "/api/v1/tenders/id/comments/comment"},
 		{http.MethodDelete, "/api/v1/tenders/id/comments/comment"},
 		{http.MethodPut, "/api/v1/tenders/id/proposal"},
@@ -267,7 +354,7 @@ func TestTenderHandlerCarriesTenThousandRowsWithinClientTimeout(t *testing.T) {
 		items[i].ID = fmt.Sprintf("id-%05d", i)
 	}
 	reader := &tenderReader{list: manager.TenderReadResult{
-		Items: items, Total: len(items), UpdatedAt: now, Sources: []manager.TenderSourceStatus{}, Now: now,
+		Items: items, UpdatedAt: now, Sources: []manager.TenderSourceStatus{}, Now: now,
 	}}
 	service := NewTenderServer(reader, func() time.Time { return now })
 	grpcServer := grpc.NewServer(grpc.MaxSendMsgSize(64 << 20))
