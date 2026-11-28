@@ -1061,7 +1061,10 @@ func (s *Storage) ReadTenderSourceStates(ctx context.Context) ([]entities.Procur
 	}
 	err := s.connection(ctx).SelectContext(ctx, &rows, `
 		WITH freshness AS (
-			SELECT source, max(last_seen) AS updated_at FROM procurement GROUP BY source
+			SELECT source, max(last_seen) AS updated_at
+			FROM procurement
+			WHERE source IN (SELECT source FROM procurement_source_state WHERE completed_through IS NULL)
+			GROUP BY source
 		)
 		SELECT s.source,
 			coalesce(s.completed_through, f.updated_at, '1970-01-01T00:00:00Z'::TIMESTAMPTZ) AS updated_at,
