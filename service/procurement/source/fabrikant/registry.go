@@ -220,6 +220,10 @@ func (s *registryScan) checkedTotal(root *html.Node, size int) (int, error) {
 }
 
 func checkRegistryPage(root *html.Node, page, total, size int) (bool, error) {
+	// A single-page registry keeps the pager containers but omits navigation.
+	if page == 1 && total <= registryPageSize && size == total && emptyRegistryPagination(root) {
+		return true, nil
+	}
 	last, err := pageBoundary(root, page)
 	if err != nil {
 		return false, err
@@ -231,6 +235,26 @@ func checkRegistryPage(root *html.Node, page, total, size int) (bool, error) {
 			page, size, expected)
 	}
 	return last, nil
+}
+
+func emptyRegistryPagination(root *html.Node) bool {
+	found := false
+	for node := range source.Elements(root, "") {
+		if !source.HasClass(node, "mte-grid-paginator") && !source.HasClass(node, "pagination") {
+			continue
+		}
+		found = true
+		if source.Text(node) != "" || source.FirstClass(node, "active") != nil {
+			return false
+		}
+		for control := range source.Elements(node, "") {
+			switch control.Data {
+			case "a", "button", "li":
+				return false
+			}
+		}
+	}
+	return found
 }
 
 func (s *registryScan) acceptRows(rows []entities.ProcurementSummary) ([]entities.ProcurementSummary, error) {
