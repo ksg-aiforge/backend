@@ -972,10 +972,22 @@ func TestPropertyValueCutsOnlyExactLabel(t *testing.T) {
 }
 
 func TestCapitalITAbbreviationEndings(t *testing.T) {
-	for _, token := range []string{"СМЭВу", "АРМов", "ИСПДн", "АТСки", "ЕГАИСе", "СМЭВ", "ИСПДН"} {
+	for _, token := range []string{"СМЭВу", "АРМов", "ИСПДн", "АТСки", "ЕГАИСе", "СМЭВ", "ИСПДН",
+		"АРМОВ", "СЭДА", "СЭДОВ", "ГИСА", "ФГИСЕ", "ЕИСОМ", "СКУДА", "СХДА", "ЦОДА", "КЭПОВ", "РМИСА", "ЕИАСА", "СМЭВУ", "ЕГАИСЕ"} {
 		require.True(t, capitalITAbbreviation(token), token)
 	}
-	for _, token := range []string{"ОСИ", "ОСА", "ЭБУ", "ЭПУ", "ПКИ", "ПОУ", "МИСИ", "АРМА", "ТОиР", "ТОИР", "СМЭВУ", "ПОставка"} {
+	for _, token := range []string{"ОСИ", "ОСА", "ЭБУ", "ЭПУ", "ПКИ", "ПОУ", "МИСИ", "АРМА", "ТОиР", "ТОИР", "ПОставка", "РИСА"} {
 		require.False(t, capitalITAbbreviation(token), token)
+	}
+}
+
+func TestCapitalITAbbreviationUpperEndingsInTitle(t *testing.T) {
+	for _, text := range []string{"ДОРАБОТКА АРМОВ", "СОПРОВОЖДЕНИЕ СЭДА", "ОБНОВЛЕНИЕ ГИСА", "РАБОТА В ФГИСЕ", "ИНТЕГРАЦИЯ С ЕИСОМ",
+		"МОДЕРНИЗАЦИЯ СКУДА", "РАСШИРЕНИЕ СХДА", "СОЗДАНИЕ ЦОДА", "ВЫПУСК КЭПОВ", "СОПРОВОЖДЕНИЕ РМИСА", "ДОРАБОТКА ЕИАСА",
+		"ПОДКЛЮЧЕНИЕ К СМЭВУ", "РАБОТЫ В ЕГАИСЕ", "ЗАЩИТА ИСПДН", "ДОРАБОТКА СЭДОВ", "ПОСТАВКА АТСКИ"} {
+		require.True(t, subjectTokenMarker(text), text)
+	}
+	for _, text := range []string{"РЕМОНТ ОСИ", "ЗАПЧАСТИ ЭПУ", "ООО АРМА", "ПКИ", "МИСИ", "ОСА", "ЭБУ", "ПОУ", "ИСЫ", "ИИН"} {
+		require.False(t, subjectTokenMarker(text), text)
 	}
 }

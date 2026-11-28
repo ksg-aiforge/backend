@@ -750,6 +750,19 @@ func subjectTokenMarker(text string) bool {
 // ("СМЭВу", "АРМов", "ЕГАИСе", "АТСки").
 var abbreviationEndings = [...]string{"ом", "ов", "ки", "у", "а", "е", "ы", "и"}
 
+// upperAbbreviationEndings are the case endings read after an abbreviation inside an all-capital
+// word ("ДОРАБОТКА АРМОВ", "ОБНОВЛЕНИЕ ГИСА"). Only a base of 3 or more letters takes them: a
+// two-letter base would turn "ОСИ", "ЭПУ", "ПКИ", "ЭБУ" into signs.
+var upperAbbreviationEndings = [...]string{"ОМ", "ОВ", "КИ", "А", "У", "Е", "Ы", "И"}
+
+// upperEndingExcluded lists "base|ending" pairs that are ordinary words in capitals: "АРМА" (army,
+// ООО "АРМА"), "МИСИ", "РИСА" (rice). Only "АРМОВ" is read for the base АРМ.
+var upperEndingExcluded = map[string]bool{
+	"АРМ|ОМ": true, "АРМ|КИ": true, "АРМ|А": true, "АРМ|У": true, "АРМ|Е": true, "АРМ|Ы": true, "АРМ|И": true,
+	"МИС|И":  true,
+	"РИС|ОМ": true, "РИС|ОВ": true, "РИС|КИ": true, "РИС|А": true, "РИС|У": true, "РИС|Е": true, "РИС|Ы": true, "РИС|И": true,
+}
+
 // mixedCaseITAbbreviations are the official spellings that mix cases inside the abbreviation.
 var mixedCaseITAbbreviations = map[string]bool{"ИСПДн": true}
 
@@ -769,6 +782,12 @@ func capitalITAbbreviation(token string) bool {
 	for _, ending := range abbreviationEndings {
 		base, found := strings.CutSuffix(token, ending)
 		if found && base == strings.ToUpper(base) && capitalITAbbreviations[base] {
+			return true
+		}
+	}
+	for _, ending := range upperAbbreviationEndings {
+		base, found := strings.CutSuffix(token, ending)
+		if found && len([]rune(base)) >= 3 && capitalITAbbreviations[base] && !upperEndingExcluded[base+"|"+ending] {
 			return true
 		}
 	}
