@@ -143,3 +143,21 @@ func TestQualificationSubjectFirstBuildsAndValidates(t *testing.T) {
 		subjectFirstTestConfig(SubjectFirstConfig{Percent: 10, Reasoning: "extreme"}), slog.Default(), nil, nil)
 	require.ErrorContains(t, err, "subjectFirst.reasoning")
 }
+
+func TestQualificationSubjectFirstNeedsAnOpenSourceModelThroughOpenRouter(t *testing.T) {
+	cfg := subjectFirstTestConfig(SubjectFirstConfig{Percent: 20})
+	stage := cfg.LLMStages[qualificationLLMStage]
+	stage.Model = "anthropic/claude-opus"
+	cfg.LLMStages[qualificationLLMStage] = stage
+	_, _, err := qualificationServices(cfg, slog.Default(), nil, nil)
+	require.ErrorContains(t, err, "gpt-oss")
+
+	// Percent 0 builds no classifier, so the common model alone decides what is allowed.
+	cfg = subjectFirstTestConfig(SubjectFirstConfig{})
+	stage = cfg.LLMStages[qualificationLLMStage]
+	stage.Model = "anthropic/claude-opus"
+	cfg.LLMStages[qualificationLLMStage] = stage
+	_, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(closeModel)
+}

@@ -111,7 +111,8 @@ func qualificationServices(
 	}
 	var options []procurement.QualificationOption
 	if subject != nil {
-		options = append(options, procurement.WithSubjectFirst(subject, subjectSettings.Percent))
+		options = append(options, procurement.WithSubjectFirst(subject, subjectSettings.Percent),
+			procurement.WithCommonCallTimeout(config.NeuralProxy.CallTimeout))
 	}
 	handler := procurement.NewQualificationManager(
 		db, qualification.NewConverter(client, converterURL, signer), model, model.Version(), log, options...,
@@ -165,6 +166,7 @@ func qualificationModel(
 		return model, nil, closeModel, nil
 	}
 	subject, err := qualification.NewSubjectClassifier(client, key, qualification.SubjectSettings{
+		Provider:    stage.Provider,
 		Model:       stage.Model,
 		Reasoning:   subjectFirst.Reasoning,
 		MaxTokens:   subjectFirst.MaxTokens,
