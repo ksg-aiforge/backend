@@ -762,3 +762,33 @@ func TestSubjectFirstUndecidedGoesBackToTheCommonPathWithDocuments(t *testing.T)
 		require.Equal(t, entities.QualificationModelError, got.Conditions[0].ReasonCode)
 	})
 }
+
+func TestSubjectFirstNoIsNotFinalWhenDocumentsAreUnread(t *testing.T) {
+	roofing := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return subjectFinding(req, entities.QualificationNo, "Кровельные работы на здании"), nil
+	}
+	for name, tc := range map[string]struct {
+		text    string
+		limited bool
+		want    entities.QualificationState
+	}{
+		"unread specification":    {"", true, entities.QualificationAdmitted},
+		"partly read":             {"Начало документа", true, entities.QualificationAdmitted},
+		"fully read, no software": {"Кровля, стропила", false, entities.QualificationExcluded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := subjectFirstInputWithDocument("30")
+			input.Card.Lots[0].Items[0].Name = "Кровельные работы на здании"
+			var calls subjectFirstCalls
+			m := subjectFirstWithDocument(&calls, roofing, tc.text, tc.limited)
+			got, retry := m.qualifyUnit(t.Context(), input, make(map[string]qualification.DocumentText))
+			require.False(t, retry)
+			require.Equal(t, tc.want, got.State)
+			if tc.want == entities.QualificationAdmitted {
+				require.True(t, got.NeedsReview)
+				require.Equal(t, entities.QualificationUnknown, got.Conditions[0].Verdict)
+				require.Equal(t, entities.QualificationIncompleteSource, got.Conditions[0].ReasonCode)
+			}
+		})
+	}
+}

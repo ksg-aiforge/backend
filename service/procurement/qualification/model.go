@@ -3,6 +3,7 @@ package qualification
 import (
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -91,9 +92,29 @@ func applyFinding(facts *entities.QualificationFacts, evidence EvidenceSet, inde
 	// The verdict may come from a general procedure title: re-run the lot document checks
 	// that the loop in the manager would skip after a confirmed refusal.
 	checkRoseltorgProcedureSubjectConflict(facts, evidence)
+	holdNoForUnreadDocuments(&facts.Conditions[index], evidence, facts.LotID)
 	if check := &facts.Conditions[index]; check.Verdict == entities.QualificationUnknown {
 		check.Note += subjectFirstCohortNote
 	}
+}
+
+// holdNoForUnreadDocuments keeps a "no" made from the short lot text from excluding a procurement
+// whose documents are unavailable or only partly read: the specification may name software.
+func holdNoForUnreadDocuments(check *entities.QualificationCheck, evidence EvidenceSet, lotID string) {
+	if check.Verdict != entities.QualificationNo || !incompleteDocumentsFor(evidence, lotID) {
+		return
+	}
+	check.Verdict = entities.QualificationUnknown
+	check.ReasonCode = entities.QualificationIncompleteSource
+	check.Note = "Название и позиции лота указывают на предмет вне категории ПО. " +
+		"Документы лота недоступны или прочитаны не полностью, ответ требует проверки."
+}
+
+func incompleteDocumentsFor(evidence EvidenceSet, lotID string) bool {
+	if lotID == "" {
+		return len(evidence.incompleteDocumentLots) > 0
+	}
+	return slices.Contains(evidence.incompleteDocumentLots, lotID) || slices.Contains(evidence.incompleteDocumentLots, "")
 }
 
 func applyCheckedFinding(

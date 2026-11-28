@@ -76,3 +76,49 @@ func TestSubjectEvidenceAddsOnlyTheNameOfASingleLot(t *testing.T) {
 		})
 	}
 }
+
+func TestSubjectFirstNoHeldForUnreadDocumentsOfTheLot(t *testing.T) {
+	card := entities.ProcurementCard{
+		ProcurementSummary: entities.ProcurementSummary{Title: "Кровельные работы на здании"},
+		Lots:               []entities.ProcurementLot{{ID: "1"}, {ID: "2"}},
+	}
+	build := func(docLot string, limited bool) EvidenceSet {
+		doc := DocumentText{
+			File: entities.QualificationDocument{
+				File:   entities.ProcurementFile{ID: "d", Name: "tz.docx", LotID: docLot},
+				Object: &entities.ProcurementObject{SHA256: "x"},
+			},
+			Text: "Кровля", Limited: limited,
+		}
+		return BuildEvidence(entities.QualificationInput{Card: card, CardVersion: "v1"}, []DocumentText{doc})
+	}
+	title := func(set EvidenceSet) string {
+		for _, fragment := range set.Fragments {
+			if fragment.Source == cardTitleSource {
+				return fragment.ID
+			}
+		}
+		return ""
+	}
+	for name, tc := range map[string]struct {
+		docLot  string
+		limited bool
+		want    entities.QualificationVerdict
+	}{
+		"own document unread":    {"1", true, entities.QualificationUnknown},
+		"common document unread": {"", true, entities.QualificationUnknown},
+		"other lot unread":       {"2", true, entities.QualificationNo},
+		"all read":               {"1", false, entities.QualificationNo},
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := build(tc.docLot, tc.limited)
+			facts := ApplyFindings(unknownSoftware("1"), set, noFinding(title(set), "Кровельные работы на здании", "1"))
+			check := facts.Conditions[softwareIndex]
+			require.Equal(t, tc.want, check.Verdict)
+			if tc.want == entities.QualificationUnknown {
+				require.Equal(t, entities.QualificationIncompleteSource, check.ReasonCode)
+				require.Contains(t, check.Note, subjectFirstCohortNote)
+			}
+		})
+	}
+}
