@@ -72,21 +72,22 @@ type TenderSort struct {
 
 // TenderReadQuery is the validated list query owned by the manager layer.
 type TenderReadQuery struct {
-	Text                  string
-	Sources               []string
-	Statuses              []string
-	Scores                []string
-	Vendors               []string
-	DeadlineFrom          *string
-	DeadlineTo            *string
-	NMCMin                *float64
-	NMCMax                *float64
-	IncludeArchived       bool
-	HideUnmatchedProducts bool
-	Sort                  TenderSort
-	Page                  int
-	PageSize              int
-	PageToken             string
+	Text                       string
+	Sources                    []string
+	Statuses                   []string
+	Scores                     []string
+	Vendors                    []string
+	DeadlineFrom               *string
+	DeadlineTo                 *string
+	NMCMin                     *float64
+	NMCMax                     *float64
+	IncludeArchived            bool
+	HideUnmatchedProducts      bool
+	IncludeUnconfirmedSoftware bool
+	Sort                       TenderSort
+	Page                       int
+	PageSize                   int
+	PageToken                  string
 }
 
 type TenderReadResult struct {
@@ -320,7 +321,7 @@ func (m *TenderReadManager) List(
 	}
 
 	items, err := m.materializeTenderList(
-		ctx, now, page.Keys, procedures, listSettings.QualificationVersion,
+		ctx, now, page, procedures, listSettings.QualificationVersion,
 	)
 	if err != nil {
 		return TenderReadResult{}, err
@@ -395,9 +396,10 @@ func (m *TenderReadManager) tenderListRequest(
 		Text: query.Text, Sources: query.Sources, Statuses: query.Statuses, Scores: query.Scores,
 		Vendors: query.Vendors, DeadlineFrom: from, DeadlineTo: to, NMCMin: query.NMCMin,
 		NMCMax: query.NMCMax, IncludeArchived: query.IncludeArchived,
-		HideUnmatchedProducts: query.HideUnmatchedProducts,
-		Sort:                  entities.TenderListSort{Key: query.Sort.Key, Direction: query.Sort.Direction},
-		Page:                  query.Page, PageSize: query.PageSize, PageToken: query.PageToken, Now: now,
+		HideUnmatchedProducts:      query.HideUnmatchedProducts,
+		IncludeUnconfirmedSoftware: query.IncludeUnconfirmedSoftware,
+		Sort:                       entities.TenderListSort{Key: query.Sort.Key, Direction: query.Sort.Direction},
+		Page:                       query.Page, PageSize: query.PageSize, PageToken: query.PageToken, Now: now,
 		QualificationVersion: m.settings.QualificationVersion,
 	}, nil
 }
@@ -430,7 +432,7 @@ func (m *TenderReadManager) readTenderListProcedures(
 func (m *TenderReadManager) materializeTenderList(
 	ctx context.Context,
 	now time.Time,
-	keys []entities.TenderListPageKey,
+	page entities.TenderListPage,
 	procedures []entities.ProcurementReadProcedure,
 	qualificationVersion string,
 ) ([]TenderSummary, error) {
@@ -439,8 +441,8 @@ func (m *TenderReadManager) materializeTenderList(
 	for i := range procedures {
 		byKey[procedures[i].Key] = procedures[i]
 	}
-	items := make([]TenderSummary, 0, len(keys))
-	for _, key := range keys {
+	items := make([]TenderSummary, 0, len(page.Keys))
+	for _, key := range page.Keys {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -458,6 +460,9 @@ func (m *TenderReadManager) materializeTenderList(
 				key.ExternalID,
 				key.Lot,
 			)
+		}
+		if page.WithoutNMC[key] {
+			item.NMC = TenderNMC{State: fixtureAbsent, VAT: fixtureUnknown}
 		}
 		items = append(items, item)
 	}

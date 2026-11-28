@@ -21,6 +21,7 @@ import (
 const tenderListCursorVersion = 1
 
 type tenderListKeyRow struct {
+	WithoutNMC   bool                        `db:"without_nmc"`
 	ProductState entities.TenderProductState `db:"product_state"`
 	Source       string                      `db:"source"`
 	ExternalID   string                      `db:"external_id"`
@@ -136,9 +137,13 @@ func (s *Storage) ReadTenderListPage(
 	}
 	result.Keys = make([]entities.TenderListPageKey, len(rows))
 	result.ProductStates = make(map[entities.ProcurementKey]entities.TenderProductState, len(rows))
+	result.WithoutNMC = make(map[entities.TenderListPageKey]bool)
 	for i, row := range rows {
 		result.Keys[i] = row.key()
 		result.ProductStates[result.Keys[i].ProcurementKey] = row.ProductState
+		if row.WithoutNMC {
+			result.WithoutNMC[result.Keys[i]] = true
+		}
 	}
 	return result, nil
 }
@@ -206,16 +211,22 @@ func (s *Storage) ReadTenderExportPage(
 	page := entities.TenderListPage{
 		Keys:          make([]entities.TenderListPageKey, len(rows)),
 		ProductStates: make(map[entities.ProcurementKey]entities.TenderProductState, len(rows)),
+		WithoutNMC:    make(map[entities.TenderListPageKey]bool),
 	}
 	for i, row := range rows {
 		page.Keys[i] = row.key()
 		page.ProductStates[page.Keys[i].ProcurementKey] = row.ProductState
+		if row.WithoutNMC {
+			page.WithoutNMC[page.Keys[i]] = true
+		}
 	}
 	return page, nil
 }
 
 func tenderListProjectionSQL(request entities.TenderListPageRequest, detailed bool) (string, []any) {
-	columns := "source,external_id,lot,CASE WHEN list_product_scope=? THEN list_product_state ELSE ? END AS product_state"
+	columns := `source,external_id,lot,
+		CASE WHEN list_product_scope=? THEN list_product_state ELSE ? END AS product_state,
+		coalesce(list_nmc_state='absent',false) AS without_nmc`
 	selectArgs := []any{request.MatchingScope, entities.TenderProductsNotCalculated}
 	if detailed {
 		columns += `,list_score AS score,deadline_unix_nano,nmc,
@@ -229,7 +240,12 @@ func tenderListProjectionSQL(request entities.TenderListPageRequest, detailed bo
 }
 
 func tenderListProjectionFiltersSQL(request entities.TenderListPageRequest) (string, []any) {
-	conditions := make([]string, 0, 10)
+	conditions := []string{"admission_state='admitted'", "list_nmc_state IN ('known','absent')"}
+	if request.IncludeUnconfirmedSoftware {
+		conditions = append(conditions, "list_software_verdict IS DISTINCT FROM 'no'")
+	} else {
+		conditions = append(conditions, "list_software_verdict='yes'")
+	}
 	args := make([]any, 0, 12)
 	if request.HideUnmatchedProducts && request.MatchingScope != "" {
 		conditions = append(conditions, "(list_product_scope<>? OR list_product_state<>?)")
@@ -266,9 +282,6 @@ func tenderListProjectionFiltersSQL(request entities.TenderListPageRequest) (str
 	if len(request.Scores) > 0 {
 		conditions = append(conditions, "coalesce(list_score::STRING,'none')=ANY(?::STRING[])")
 		args = append(args, request.Scores)
-	}
-	if len(conditions) == 0 {
-		return "", args
 	}
 	return " AND " + strings.Join(conditions, " AND "), args
 }

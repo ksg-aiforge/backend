@@ -138,6 +138,21 @@ func TestTenderCommentsGatewayReadsFeedAndReturnsUpdatedCount(t *testing.T) {
     }]}`, feed.Body.String())
 }
 
+func TestTenderGatewaySharesUnconfirmedSoftwareFilter(t *testing.T) {
+	reader := &tenderReader{}
+	_, handler := testTenderHandler(t, reader, time.Now())
+
+	for _, path := range []string{"/api/v1/tenders", "/api/v1/tenders/count"} {
+		request := httptest.NewRequestWithContext(
+			t.Context(), http.MethodGet, path+"?includeUnconfirmedSoftware=true", nil,
+		)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		require.True(t, reader.query.IncludeUnconfirmedSoftware, path)
+	}
+}
+
 func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	summary := transportSummary(now)

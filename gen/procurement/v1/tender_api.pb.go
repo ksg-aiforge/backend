@@ -124,8 +124,10 @@ type ListTendersRequest struct {
 	PageToken       *string                `protobuf:"bytes,14,opt,name=page_token,json=pageToken,proto3,oneof" json:"page_token,omitempty"`
 	// Hide only tenders whose current catalog matching found no products.
 	HideUnmatchedProducts bool `protobuf:"varint,15,opt,name=hide_unmatched_products,json=hideUnmatchedProducts,proto3" json:"hide_unmatched_products,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Includes lots whose software subject remains unconfirmed.
+	IncludeUnconfirmedSoftware bool `protobuf:"varint,16,opt,name=include_unconfirmed_software,json=includeUnconfirmedSoftware,proto3" json:"include_unconfirmed_software,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *ListTendersRequest) Reset() {
@@ -263,6 +265,13 @@ func (x *ListTendersRequest) GetHideUnmatchedProducts() bool {
 	return false
 }
 
+func (x *ListTendersRequest) GetIncludeUnconfirmedSoftware() bool {
+	if x != nil {
+		return x.IncludeUnconfirmedSoftware
+	}
+	return false
+}
+
 // CountTendersRequest carries only filters shared with the tender list.
 type CountTendersRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
@@ -278,8 +287,10 @@ type CountTendersRequest struct {
 	IncludeArchived bool                   `protobuf:"varint,10,opt,name=include_archived,json=includeArchived,proto3" json:"include_archived,omitempty"`
 	// Applies the same filter as ListTendersRequest.
 	HideUnmatchedProducts bool `protobuf:"varint,11,opt,name=hide_unmatched_products,json=hideUnmatchedProducts,proto3" json:"hide_unmatched_products,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Applies the same software filter as ListTendersRequest.
+	IncludeUnconfirmedSoftware bool `protobuf:"varint,12,opt,name=include_unconfirmed_software,json=includeUnconfirmedSoftware,proto3" json:"include_unconfirmed_software,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *CountTendersRequest) Reset() {
@@ -385,6 +396,13 @@ func (x *CountTendersRequest) GetIncludeArchived() bool {
 func (x *CountTendersRequest) GetHideUnmatchedProducts() bool {
 	if x != nil {
 		return x.HideUnmatchedProducts
+	}
+	return false
+}
+
+func (x *CountTendersRequest) GetIncludeUnconfirmedSoftware() bool {
+	if x != nil {
+		return x.IncludeUnconfirmedSoftware
 	}
 	return false
 }
@@ -779,7 +797,7 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\x1fprocurement/v1/tender_api.proto\x12\x0eprocurement.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1bprocurement/v1/tender.proto\"\r\n" +
 	"\vPingRequest\"<\n" +
 	"\fPingResponse\x12,\n" +
-	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\"\xf5\x03\n" +
+	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\"\xb7\x04\n" +
 	"\x12ListTendersRequest\x12\f\n" +
 	"\x01q\x18\x01 \x01(\tR\x01q\x12\x16\n" +
 	"\x06source\x18\x02 \x03(\tR\x06source\x12\x16\n" +
@@ -798,12 +816,13 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\tpage_size\x18\r \x01(\x05R\bpageSize\x12\"\n" +
 	"\n" +
 	"page_token\x18\x0e \x01(\tH\x02R\tpageToken\x88\x01\x01\x126\n" +
-	"\x17hide_unmatched_products\x18\x0f \x01(\bR\x15hideUnmatchedProductsB\n" +
+	"\x17hide_unmatched_products\x18\x0f \x01(\bR\x15hideUnmatchedProducts\x12@\n" +
+	"\x1cinclude_unconfirmed_software\x18\x10 \x01(\bR\x1aincludeUnconfirmedSoftwareB\n" +
 	"\n" +
 	"\b_nmc_minB\n" +
 	"\n" +
 	"\b_nmc_maxB\r\n" +
-	"\v_page_token\"\xfe\x02\n" +
+	"\v_page_token\"\xc0\x03\n" +
 	"\x13CountTendersRequest\x12\f\n" +
 	"\x01q\x18\x01 \x01(\tR\x01q\x12\x16\n" +
 	"\x06source\x18\x02 \x03(\tR\x06source\x12\x16\n" +
@@ -817,7 +836,8 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\anmc_max\x18\t \x01(\x01H\x01R\x06nmcMax\x88\x01\x01\x12)\n" +
 	"\x10include_archived\x18\n" +
 	" \x01(\bR\x0fincludeArchived\x126\n" +
-	"\x17hide_unmatched_products\x18\v \x01(\bR\x15hideUnmatchedProductsB\n" +
+	"\x17hide_unmatched_products\x18\v \x01(\bR\x15hideUnmatchedProducts\x12@\n" +
+	"\x1cinclude_unconfirmed_software\x18\f \x01(\bR\x1aincludeUnconfirmedSoftwareB\n" +
 	"\n" +
 	"\b_nmc_minB\n" +
 	"\n" +

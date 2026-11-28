@@ -182,8 +182,9 @@ func tenderReadQuery(request *procurementv1.ListTendersRequest) (manager.TenderR
 		Text: strings.TrimSpace(request.GetQ()), Sources: request.GetSource(), Statuses: request.GetStatus(),
 		Scores: request.GetScore(), Vendors: request.GetVendor(), NMCMin: request.NmcMin, NMCMax: request.NmcMax,
 		IncludeArchived: request.GetIncludeArchived(), Page: page, PageSize: pageSize,
-		HideUnmatchedProducts: request.GetHideUnmatchedProducts(),
-		PageToken:             request.GetPageToken(),
+		HideUnmatchedProducts:      request.GetHideUnmatchedProducts(),
+		IncludeUnconfirmedSoftware: request.GetIncludeUnconfirmedSoftware(),
+		PageToken:                  request.GetPageToken(),
 	}
 	if request.GetDeadlineFrom() != "" {
 		query.DeadlineFrom = &request.DeadlineFrom
@@ -209,7 +210,8 @@ func tenderCountQuery(request *procurementv1.CountTendersRequest) (manager.Tende
 		Q: request.GetQ(), Source: request.GetSource(), Status: request.GetStatus(), Score: request.GetScore(),
 		Vendor: request.GetVendor(), DeadlineFrom: request.GetDeadlineFrom(), DeadlineTo: request.GetDeadlineTo(),
 		NmcMin: request.NmcMin, NmcMax: request.NmcMax, IncludeArchived: request.GetIncludeArchived(),
-		HideUnmatchedProducts: request.GetHideUnmatchedProducts(),
+		HideUnmatchedProducts:      request.GetHideUnmatchedProducts(),
+		IncludeUnconfirmedSoftware: request.GetIncludeUnconfirmedSoftware(),
 	})
 	if err != nil {
 		return manager.TenderReadQuery{}, err

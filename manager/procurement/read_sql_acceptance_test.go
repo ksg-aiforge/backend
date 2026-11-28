@@ -134,6 +134,173 @@ func TestTenderListSQLCountMatchesUnpaginatedFilteredResult(t *testing.T) {
 	}
 }
 
+func TestTenderListSQLUsesLastCompletedAdmission(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	ctx, now := t.Context(), tenderListSQLFixedNow()
+	settings := tenderListSQLSettings()
+	store := storecockroach.New(slog.Default(), db)
+	reader := NewTenderReadManager(store, settings)
+	key := entities.ProcurementKey{Source: "tektorg", ExternalID: "admission-lifecycle"}
+	fixture := fixtureSQL(key.Source, key.ExternalID, "Два лота", "Заказчик", now.Add(time.Hour), "1000")
+	fixture.SeparateLots = true
+	fixture.Lots = []entities.ProcurementLot{
+		{ID: "lot-2", Number: "2", Subject: "Первый лот"},
+		{ID: "lot-10", Number: "10", Subject: "Второй лот"},
+	}
+	fixture.Admissions = []entities.QualificationAdmission{
+		tenderListSQLAdmission("lot-2", entities.QualificationAdmitted),
+		tenderListSQLAdmission("lot-10", entities.QualificationReview),
+	}
+	seedTenderListSQLFixture(t, db, fixture, store, settings)
+	query := TenderReadQuery{Text: key.ExternalID, Sources: []string{key.Source}, Page: 1, PageSize: 10}
+
+	check := func(expected map[string]string) {
+		t.Helper()
+		list, err := reader.List(ctx, now, query)
+		require.NoError(t, err)
+		total, err := reader.Count(ctx, now, query)
+		require.NoError(t, err)
+		require.Equal(t, int32(len(expected)), total)
+		statuses := make(map[string]string, len(list.Items))
+		for _, item := range list.Items {
+			actualKey, lot, parseErr := tenderID(item.ID)
+			require.NoError(t, parseErr)
+			require.Equal(t, key, actualKey)
+			statuses[lot] = item.Status
+		}
+		require.Equal(t, expected, statuses)
+	}
+	writeResult := func(retryAt *time.Time, decisions ...entities.QualificationAdmission) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, `
+			UPDATE procurement_qualification SET admission=$3::JSONB, retry_at=$4
+			WHERE (source,external_id)=($1,$2)
+		`, key.Source, key.ExternalID, mustJSON(t, decisions), retryAt)
+		require.NoError(t, err)
+		require.NoError(t, store.RebuildTenderState(ctx, key, settings))
+	}
+
+	check(map[string]string{"lot-2": "new"})
+	query.Text = "pending"
+	list, err := reader.List(ctx, now, query)
+	require.NoError(t, err)
+	require.Empty(t, list.Items)
+	total, err := reader.Count(ctx, now, query)
+	require.NoError(t, err)
+	require.Zero(t, total)
+	query.Text = key.ExternalID
+	retryAt := now.Add(time.Minute)
+	writeResult(&retryAt)
+	check(map[string]string{"lot-2": "processing"})
+
+	refused := tenderListSQLAdmission("lot-2", entities.QualificationExcluded)
+	approved := tenderListSQLAdmission("lot-10", entities.QualificationAdmitted)
+	writeResult(&retryAt, refused, approved)
+	check(map[string]string{"lot-2": "processing"})
+
+	pending := tenderListSQLAdmission("lot-2", entities.QualificationReview)
+	pending.EvaluationState = entities.QualificationEvaluationPending
+	writeResult(nil, pending, approved)
+	check(map[string]string{"lot-2": "processing", "lot-10": "new"})
+
+	writeResult(nil, refused, approved)
+	check(map[string]string{"lot-10": "new"})
+}
+
+func TestTenderListSQLRequiresConfirmedSoftwareAndEligibleNMC(t *testing.T) {
+	db := tenderListSQLDatabase(t)
+	seedTenderListSQLFixtures(t, db)
+	ctx, now := t.Context(), tenderListSQLFixedNow()
+	settings := tenderListSQLSettings()
+	store := storecockroach.New(slog.Default(), db)
+	reader := NewTenderReadManager(store, settings)
+
+	for _, tc := range []struct {
+		id, price    string
+		subject, nmc entities.QualificationVerdict
+		reason       entities.QualificationReasonCode
+	}{
+		{id: "confirmed", price: "1000000", subject: entities.QualificationYes, nmc: entities.QualificationYes},
+		{id: "unconfirmed", price: "500", subject: entities.QualificationUnknown, nmc: entities.QualificationYes},
+		{id: "other", price: "500", subject: entities.QualificationNo, nmc: entities.QualificationYes},
+		{id: "expensive", price: "1000001", subject: entities.QualificationYes, nmc: entities.QualificationNo},
+		{id: "unverified-price", price: "500", subject: entities.QualificationYes, nmc: entities.QualificationUnknown},
+		{id: "absent", price: "450", subject: entities.QualificationYes,
+			nmc: entities.QualificationUnknown, reason: entities.QualificationPriceAbsent},
+	} {
+		fixture := fixtureSQL("tektorg", "software-gate-"+tc.id, tc.id, "Заказчик", now.Add(time.Hour), tc.price)
+		for i := range fixture.Admissions[0].Conditions {
+			check := &fixture.Admissions[0].Conditions[i]
+			switch check.Code {
+			case entities.QualificationSoftware:
+				check.Verdict = tc.subject
+			case entities.QualificationNMC:
+				check.Verdict, check.ReasonCode = tc.nmc, tc.reason
+			}
+		}
+		seedTenderListSQLFixture(t, db, fixture, store, settings)
+	}
+
+	query := TenderReadQuery{Text: "software-gate-", Page: 1, PageSize: 50}
+	page, err := reader.List(ctx, now, query)
+	require.NoError(t, err)
+	total, err := reader.Count(ctx, now, query)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), total)
+	listed := make(map[string]TenderNMC, len(page.Items))
+	for _, item := range page.Items {
+		listed[item.Listings[0].Number] = item.NMC
+	}
+	require.Len(t, listed, 2)
+	require.Contains(t, listed, "software-gate-confirmed")
+	require.Contains(t, listed, "software-gate-absent")
+	require.Equal(t, "absent", listed["software-gate-absent"].State)
+	require.Nil(t, listed["software-gate-absent"].AmountRub)
+
+	_, err = db.ExecContext(ctx, `
+		UPDATE procurement_list_unit SET list_software_verdict=NULL,list_nmc_state=NULL
+		WHERE source='tektorg' AND external_id LIKE 'software-gate-%'
+	`)
+	require.NoError(t, err)
+	backfill, err := storecockroach.EmbedFS.ReadFile("migrations/000020_backfill_tender_list_subject_nmc.up.sql")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, string(backfill))
+	require.NoError(t, err)
+
+	rechecking := entities.ProcurementKey{Source: "tektorg", ExternalID: "software-gate-absent"}
+	_, err = db.ExecContext(ctx, `
+		UPDATE procurement_qualification SET admission=NULL,retry_at=$3
+		WHERE (source,external_id)=($1,$2)
+	`, rechecking.Source, rechecking.ExternalID, now)
+	require.NoError(t, err)
+	require.NoError(t, store.RebuildTenderState(ctx, rechecking, settings))
+
+	query.IncludeUnconfirmedSoftware = true
+	page, err = reader.List(ctx, now, query)
+	require.NoError(t, err)
+	total, err = reader.Count(ctx, now, query)
+	require.NoError(t, err)
+	require.Equal(t, int32(3), total)
+	require.Len(t, page.Items, 3)
+	var numbers []string
+	for _, item := range page.Items {
+		number := item.Listings[0].Number
+		numbers = append(numbers, number)
+		if number == rechecking.ExternalID {
+			require.Equal(t, "processing", item.Status)
+			require.Equal(t, "absent", item.NMC.State)
+			require.Nil(t, item.NMC.AmountRub)
+		}
+	}
+	want := []string{"software-gate-confirmed", "software-gate-unconfirmed", rechecking.ExternalID}
+	require.ElementsMatch(t, want, numbers)
+	query.IncludeUnconfirmedSoftware = false
+	total, err = reader.Count(ctx, now, query)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), total)
+}
+
 func TestTenderListSQLCursorWalkMatchesOneShot(t *testing.T) {
 	db := tenderListSQLDatabase(t)
 	seedTenderListSQLFixtures(t, db)

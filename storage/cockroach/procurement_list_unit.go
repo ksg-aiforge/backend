@@ -24,6 +24,7 @@ import (
 const (
 	tenderListStatusProcessing = "processing"
 	tenderListStatusNew        = "new"
+	tenderListNMCKnown         = "known"
 	tenderListPaymentPrepay    = "prepay"
 	tenderListPaymentPostpay   = "postpay"
 	tenderListContractInvoice  = "by_invoice"
@@ -657,40 +658,68 @@ func (s *Storage) rebuildTenderListAdmissionState(ctx context.Context, key entit
 	db := s.connection(ctx)
 	var data []byte
 	err := db.GetContext(ctx, &data, `
-		SELECT coalesce(admission,'null'::JSONB) FROM procurement_qualification
+		SELECT coalesce(CASE WHEN retry_at IS NULL THEN admission END,'null'::JSONB)
+		FROM procurement_qualification
 		WHERE (source,external_id)=($1,$2)
 	`, key.Source, key.ExternalID)
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {
 		return fmt.Errorf("reading tender list admission state: %w", err)
 	}
-	// A result being recomputed has no admission yet: keep the last known state of the lots until
-	// SaveQualification writes the new one, so the list does not flicker while a wave runs.
+	// Keep the last completed decision during rechecks, including attempts awaiting a retry.
 	if !missing && string(data) == tenderListJSONNull {
 		return nil
 	}
-	if _, err = db.ExecContext(ctx, `
-		UPDATE procurement_list_unit SET admission_state=NULL,evaluation_state=NULL
-		WHERE (source,external_id)=($1,$2)
-	`, key.Source, key.ExternalID); err != nil {
-		return fmt.Errorf("resetting tender list admission state: %w", err)
-	}
-	if missing {
-		return nil
-	}
 	var admissions []entities.QualificationAdmission
-	if err = json.Unmarshal(data, &admissions); err != nil {
-		return fmt.Errorf("decoding tender list admission state: %w", err)
-	}
-	for _, admission := range admissions {
-		if _, err = db.ExecContext(ctx, `
-			UPDATE procurement_list_unit SET admission_state=$4,evaluation_state=$5
-			WHERE (source,external_id,lot)=($1,$2,$3)
-		`, key.Source, key.ExternalID, admission.LotID, admission.State, admission.EvaluationState); err != nil {
-			return fmt.Errorf("saving tender list admission state: %w", err)
+	if !missing {
+		if err = json.Unmarshal(data, &admissions); err != nil {
+			return fmt.Errorf("decoding tender list admission state: %w", err)
 		}
 	}
+	lotIDs := make([]string, 0, len(admissions))
+	for _, admission := range admissions {
+		subject, nmc := tenderListAdmissionFacts(admission.Conditions)
+		if _, err = db.ExecContext(ctx, `
+			UPDATE procurement_list_unit SET
+				admission_state=CASE WHEN $5='pending' THEN admission_state ELSE $4 END,
+				evaluation_state=$5,
+				list_software_verdict=CASE WHEN $5='pending' THEN list_software_verdict ELSE NULLIF($6,'') END,
+				list_nmc_state=CASE WHEN $5='pending' THEN list_nmc_state ELSE NULLIF($7,'') END
+			WHERE (source,external_id,lot)=($1,$2,$3)
+		`, key.Source, key.ExternalID, admission.LotID, admission.State, admission.EvaluationState, subject, nmc); err != nil {
+			return fmt.Errorf("saving tender list admission state: %w", err)
+		}
+		lotIDs = append(lotIDs, admission.LotID)
+	}
+	if _, err = db.ExecContext(ctx, `
+		UPDATE procurement_list_unit SET admission_state=NULL,evaluation_state=NULL,
+			list_software_verdict=NULL,list_nmc_state=NULL
+		WHERE (source,external_id)=($1,$2) AND lot<>ALL($3::STRING[])
+		  AND (admission_state IS NOT NULL OR evaluation_state IS NOT NULL
+			OR list_software_verdict IS NOT NULL OR list_nmc_state IS NOT NULL)
+	`, key.Source, key.ExternalID, lotIDs); err != nil {
+		return fmt.Errorf("resetting tender list admission state: %w", err)
+	}
 	return nil
+}
+
+func tenderListAdmissionFacts(conditions []entities.QualificationCheck) (string, string) {
+	var subject, nmc string
+	for _, condition := range conditions {
+		switch condition.Code {
+		case entities.QualificationSoftware:
+			subject = string(condition.Verdict)
+		case entities.QualificationNMC:
+			switch {
+			case condition.Verdict == entities.QualificationYes:
+				nmc = tenderListNMCKnown
+			case condition.Verdict == entities.QualificationUnknown &&
+				condition.ReasonCode == entities.QualificationPriceAbsent:
+				nmc = "absent"
+			}
+		}
+	}
+	return subject, nmc
 }
 
 func (s *Storage) saveTenderListSummaryUnit(ctx context.Context, summary entities.ProcurementSummary) error {

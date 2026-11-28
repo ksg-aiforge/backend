@@ -16,8 +16,8 @@ func TestTenderCommentsSQLIsolateLotsAndUpdateCounts(t *testing.T) {
 	reader := NewTenderReadManager(storecockroach.New(slog.Default(), db), tenderListSQLSettings())
 	ctx := t.Context()
 	now := tenderListSQLFixedNow()
-	id := base64.RawURLEncoding.EncodeToString([]byte("tektorg\x1fmulti\x1flot-2"))
-	sibling := base64.RawURLEncoding.EncodeToString([]byte("tektorg\x1fmulti\x1flot-10"))
+	id := base64.RawURLEncoding.EncodeToString([]byte("tektorg\x1fmulti-tie\x1ftie-2"))
+	sibling := base64.RawURLEncoding.EncodeToString([]byte("tektorg\x1fmulti-tie\x1ftie-10"))
 	for _, text := range []string{"first comment", "second comment"} {
 		_, found, err := reader.AddComment(ctx, now, id, text, "Менеджер")
 		require.NoError(t, err)

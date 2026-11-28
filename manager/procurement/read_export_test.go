@@ -120,7 +120,6 @@ func TestTenderExportSQLExceedsListPageLimit(t *testing.T) {
 	now := tenderListSQLFixedNow()
 	deadline := now.Add(time.Hour)
 	seed := fixtureSQL("tektorg", "export-00000", "Закупка", "Заказчик", deadline, "800")
-	seed.Pending, seed.Admissions = true, nil
 	settings := tenderListSQLSettings()
 	_, err := db.ExecContext(t.Context(), `
 		INSERT INTO catalog_search_index(name,attempt,lease_until,generation,document_count,completed_at)
@@ -153,13 +152,15 @@ func TestTenderExportSQLExceedsListPageLimit(t *testing.T) {
 			published_unix_nano, deadline_unix_nano, nmc, search_text, source_sort,
 			title_sort, customer_sort, contract_format, has_tech_spec,list_visible,list_public_status,
 			list_status_rank,list_score,list_queue_score,list_queue_nmc,list_payment_risk,list_vendor_risk,
-			list_vendors,list_vendor_sort,list_published_unix_nano,list_lot_number,list_settings_fingerprint
+			list_vendors,list_vendor_sort,list_published_unix_nano,list_lot_number,list_settings_fingerprint,
+			admission_state,evaluation_state,list_software_verdict,list_nmc_state
 		)
 		SELECT u.source,p.external_id,u.lot,u.public_source,p.number,u.title,u.customer,
 			u.published_unix_nano,u.deadline_unix_nano,u.nmc,u.search_text,u.source_sort,
 			u.title_sort,u.customer_sort,u.contract_format,u.has_tech_spec,u.list_visible,u.list_public_status,
 			u.list_status_rank,u.list_score,u.list_queue_score,u.list_queue_nmc,u.list_payment_risk,u.list_vendor_risk,
-			u.list_vendors,u.list_vendor_sort,u.list_published_unix_nano,u.list_lot_number,u.list_settings_fingerprint
+			u.list_vendors,u.list_vendor_sort,u.list_published_unix_nano,u.list_lot_number,u.list_settings_fingerprint,
+			u.admission_state,u.evaluation_state,u.list_software_verdict,u.list_nmc_state
 		FROM procurement_list_unit u CROSS JOIN procurement p
 		WHERE u.external_id='export-00000' AND p.external_id<>'export-00000'
 	`)
