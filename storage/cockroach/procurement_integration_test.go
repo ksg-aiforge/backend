@@ -416,7 +416,28 @@ func TestProcurementUnavailableAttachmentRevivedByCardRefresh(t *testing.T) {
 			require.Equal(t, "validator", claims[0].ETag)
 			require.NoError(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{}))
 
+			preview := entities.ProcurementObject{SHA256: "preview", Key: "sha256/preview"}
+			pdfClaim := claimPDFTestFile(t, db, key)
+			require.NoError(t, db.SaveProcurementAttachmentPDF(ctx, pdfClaim, preview))
+
 			card.Title = "Revised procedure"
+			require.NoError(t, db.EnqueueDueProcurementCards(ctx, id, time.Now().UTC()))
+			saveCard()
+			files, err := db.ReadTenderFiles(ctx, key, "", fileKey)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			require.Equal(t, "version", files[0].OriginalHash)
+			require.NotNil(t, files[0].Original)
+			require.NotNil(t, files[0].Preview)
+			require.Equal(t, preview, *files[0].Preview)
+			claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{id}, "")
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			require.Equal(t, "validator", claims[0].ETag)
+			require.Equal(t, "yesterday", claims[0].LastModified)
+			require.NoError(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{}))
+
+			card.Files[0].URL += "/updated"
 			require.NoError(t, db.EnqueueDueProcurementCards(ctx, id, time.Now().UTC()))
 			saveCard()
 			claims, err = db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{id}, "")
@@ -424,9 +445,8 @@ func TestProcurementUnavailableAttachmentRevivedByCardRefresh(t *testing.T) {
 			require.Len(t, claims, 1)
 			require.Empty(t, claims[0].ETag)
 			require.Empty(t, claims[0].LastModified)
-			require.NoError(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{
-				Object: &entities.ProcurementObject{SHA256: "version", Key: "sha256/version"},
-			}))
+			require.ErrorIs(t, db.SaveProcurementAttachment(ctx, claims[0], entities.ProcurementAttachment{}),
+				storage.ErrAttachmentNotModifiedWithoutVersion)
 		})
 	}
 }

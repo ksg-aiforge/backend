@@ -68,3 +68,59 @@ procurement:
 	require.Equal(t, "report-model", cfg.LLMStages["reportGeneration"].Model)
 	require.Equal(t, "test-report-key", cfg.LLMStages["reportGeneration"].Key)
 }
+
+func TestSubjectFirstConfigDefaultsAndValidation(t *testing.T) {
+	decode := func(input string) (*Config, error) {
+		var document yaml.Node
+		require.NoError(t, yaml.Unmarshal([]byte(input), &document))
+		return DecodeConfigNode(document.Content[0])
+	}
+	config, err := decode("procurement: {qualification: {converterUrl: 'http://c.invalid'}}")
+	require.NoError(t, err)
+	require.Equal(t, SubjectFirstConfig{Percent: 0, Reasoning: "low", MaxTokens: 2800},
+		config.Procurement.Qualification.SubjectFirst)
+
+	config, err = decode("procurement: {qualification: {subjectFirst: {percent: 20, reasoning: high}}}")
+	require.NoError(t, err)
+	require.Equal(t, SubjectFirstConfig{Percent: 20, Reasoning: "high", MaxTokens: 8192},
+		config.Procurement.Qualification.SubjectFirst)
+
+	config, err = decode("procurement: {qualification: {subjectFirst: {percent: 99}}}")
+	require.NoError(t, err)
+	require.Equal(t, 99, config.Procurement.Qualification.SubjectFirst.Percent)
+
+	config, err = decode(
+		"procurement: {qualification: {subjectFirst: {percent: 5, reasoning: medium, maxTokens: 4000}}}")
+	require.NoError(t, err)
+	require.Equal(t, SubjectFirstConfig{Percent: 5, Reasoning: "medium", MaxTokens: 4000},
+		config.Procurement.Qualification.SubjectFirst)
+
+	for name, input := range map[string]string{
+		"percent 100":      "procurement: {qualification: {subjectFirst: {percent: 100}}}",
+		"percent over 100": "procurement: {qualification: {subjectFirst: {percent: 101}}}",
+		"negative percent": "procurement: {qualification: {subjectFirst: {percent: -1}}}",
+		"bad reasoning":    "procurement: {qualification: {subjectFirst: {reasoning: extreme}}}",
+		"negative tokens":  "procurement: {qualification: {subjectFirst: {maxTokens: -5}}}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, decodeErr := decode(input)
+			require.ErrorContains(t, decodeErr, "subjectFirst")
+		})
+	}
+}
+
+func TestSubjectFirstConfigPrices(t *testing.T) {
+	var document yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(
+		"procurement: {qualification: {subjectFirst: {percent: 5, priceInputPer1M: 0.1, priceOutputPer1M: 0.5}}}",
+	), &document))
+	config, err := DecodeConfigNode(document.Content[0])
+	require.NoError(t, err)
+	require.InDelta(t, 0.1, config.Procurement.Qualification.SubjectFirst.PriceInputPer1M, 1e-12)
+	require.InDelta(t, 0.5, config.Procurement.Qualification.SubjectFirst.PriceOutputPer1M, 1e-12)
+
+	require.NoError(t, yaml.Unmarshal([]byte(
+		"procurement: {qualification: {subjectFirst: {priceOutputPer1M: -1}}}"), &document))
+	_, err = DecodeConfigNode(document.Content[0])
+	require.ErrorContains(t, err, "prices")
+}

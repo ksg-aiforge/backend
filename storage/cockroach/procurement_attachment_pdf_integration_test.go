@@ -192,3 +192,51 @@ func claimPDFTestFile(t *testing.T, db *Storage, key entities.ProcurementKey) en
 	require.Equal(t, key, claims[0].Key)
 	return claims[0]
 }
+
+func TestAttachmentPDFRetriesAfterFileMetadataChangeWithSameBytes(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	key, fileKey := preparePDFTestFile(t, db)
+	original := savePDFTestOriginal(t, db, key, fileKey, "a")
+	prior := claimPDFTestFile(t, db, key)
+	require.NoError(t, db.FailProcurementWork(ctx, prior, entities.ProcurementWorkFailure{
+		Reason: "invalid_file_name",
+	}))
+
+	file := prior.File
+	file.Name = "Updated terms.docx"
+	require.NoError(t, db.RunInTx(ctx, func(ctx context.Context) error {
+		return db.saveFile(ctx, key, fileKey, file, true)
+	}))
+	refreshed := savePDFTestOriginal(t, db, key, fileKey, "a")
+	require.Equal(t, original.SHA256, refreshed.SHA256)
+	retry := claimPDFTestFile(t, db, key)
+	require.Equal(t, 1, retry.Attempt)
+	require.Equal(t, file.Name, retry.File.Name)
+}
+
+func TestAttachmentPDFRetriesAfterDownloadMetadataChangeWithSameBytes(t *testing.T) {
+	db := procurementTestStore(t)
+	ctx := t.Context()
+	key, fileKey := preparePDFTestFile(t, db)
+	refreshed := savePDFTestOriginal(t, db, key, fileKey, "a")
+	first := claimPDFTestFile(t, db, key)
+	require.NoError(t, db.FailProcurementWork(ctx, first, entities.ProcurementWorkFailure{
+		Reason: "invalid_file_name",
+	}))
+
+	refreshed.DownloadName = "Updated terms.docx"
+	refreshed.MediaType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	require.NoError(t, db.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, true))
+	downloads, err := db.ClaimProcurementWork(ctx, entities.ProcurementStageAttachment, 1, []string{key.Source}, "")
+	require.NoError(t, err)
+	require.Len(t, downloads, 1)
+	require.NoError(
+		t,
+		db.SaveProcurementAttachment(ctx, downloads[0], entities.ProcurementAttachment{Object: &refreshed}),
+	)
+
+	retry := claimPDFTestFile(t, db, key)
+	require.Equal(t, 1, retry.Attempt)
+	require.Equal(t, refreshed, retry.AttachmentPDF.Original)
+}

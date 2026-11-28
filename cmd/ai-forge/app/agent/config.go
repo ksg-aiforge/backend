@@ -211,6 +211,12 @@ func (c *ProcurementConfig) applyDefaults() error {
 		c.AttachmentWorkers = 3
 	}
 
+	if c.Qualification != nil {
+		if err := c.Qualification.SubjectFirst.applyDefaults(); err != nil {
+			return err
+		}
+	}
+
 	ids := make(map[string]struct{}, len(c.Sources))
 	for i := range c.Sources {
 		source := &c.Sources[i]

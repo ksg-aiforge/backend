@@ -228,7 +228,7 @@ func (s *Storage) updateFiles(
 }
 
 func (s *Storage) saveFile(
-	ctx context.Context, key entities.ProcurementKey, fileKey string, file entities.ProcurementFile, reset bool,
+	ctx context.Context, key entities.ProcurementKey, fileKey string, file entities.ProcurementFile, recheck bool,
 ) error {
 
 	data, err := json.Marshal(file)
@@ -237,17 +237,17 @@ func (s *Storage) saveFile(
 	}
 	db := s.connection(ctx)
 	var stored struct {
-		File   []byte `db:"file"`
-		Active bool   `db:"active"`
+		File       []byte `db:"file"`
+		Active     bool   `db:"active"`
+		HasContent bool   `db:"has_content"`
 	}
 	err = db.GetContext(ctx, &stored, `
-		SELECT file, active FROM procurement_file
-		WHERE (source, external_id, file_key) = ($1, $2, $3) AND content_hash IS NOT NULL
+		SELECT file, active, content_hash IS NOT NULL AS has_content FROM procurement_file
+		WHERE (source, external_id, file_key) = ($1, $2, $3)
 	`, key.Source, key.ExternalID, fileKey)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("reading stored procurement attachment: %w", err)
 	}
-	newFile := errors.Is(err, sql.ErrNoRows)
 	changed := false
 	if err == nil {
 		var previous entities.ProcurementFile
@@ -267,27 +267,27 @@ func (s *Storage) saveFile(
 			content_hash = CASE WHEN $5 THEN NULL ELSE procurement_file.content_hash END,
 			etag = CASE WHEN $5 THEN '' ELSE procurement_file.etag END,
 			last_modified = CASE WHEN $5 THEN '' ELSE procurement_file.last_modified END
-	`, key.Source, key.ExternalID, fileKey, string(data), reset || changed)
+	`, key.Source, key.ExternalID, fileKey, string(data), changed)
 	if err != nil {
 		return fmt.Errorf("saving procurement attachment: %w", err)
 	}
-	if newFile || changed {
+	if !stored.HasContent || changed {
 		if err = s.setTenderAnalysisPending(ctx, key, true); err != nil {
 			return err
 		}
 	}
 
-	if reset || changed {
+	if changed {
 		if _, err = db.ExecContext(ctx, `
-			UPDATE procurement_work SET lease_token = NULL, lease_until = NULL
+			DELETE FROM procurement_work
 			WHERE (source, external_id, stage, file_key) = ($1, $2, 'attachment_pdf', $3)
-			AND lease_token IS NOT NULL
 		`, key.Source, key.ExternalID, fileKey); err != nil {
-			return fmt.Errorf("invalidating procurement PDF claim: %w", err)
+			return fmt.Errorf("clearing outdated procurement PDF work: %w", err)
 		}
 	}
 
-	return s.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, reset || changed)
+	// A card change can trigger a conditional recheck while the current file stays available.
+	return s.enqueueWork(ctx, key, entities.ProcurementStageAttachment, fileKey, recheck || changed)
 }
 
 func samePublication(a, b entities.ProcurementFile) bool {
@@ -341,13 +341,24 @@ func (s *Storage) SaveProcurementAttachment(
 			return fmt.Errorf("reading current procurement attachment: %w", err)
 		}
 		_, err = db.ExecContext(ctx, `
+			WITH metadata AS (
+				SELECT jsonb_strip_nulls(jsonb_build_object(
+					'downloadName', nullif($5::JSONB->>'downloadName', ''),
+					'mediaType', nullif($5::JSONB->>'mediaType', '')
+				)) AS value
+			), outdated_pdf AS (
+				DELETE FROM procurement_work w USING procurement_file_version v, metadata m
+				WHERE (w.source, w.external_id, w.file_key, w.pdf_source_hash) = ($1, $2, $3, $4)
+				AND w.stage = 'attachment_pdf'
+				AND (v.source, v.external_id, v.file_key, v.hash) = ($1, $2, $3, $4)
+				AND (v.object || m.value) IS DISTINCT FROM v.object
+				RETURNING w.file_key
+			)
 			INSERT INTO procurement_file_version (source, external_id, file_key, hash, object)
 			VALUES ($1, $2, $3, $4, $5::JSONB)
 			ON CONFLICT (source, external_id, file_key, hash) DO UPDATE SET
 				last_seen = now(),
-				object = CASE WHEN excluded.object ? 'downloadName'
-					THEN procurement_file_version.object || jsonb_build_object('downloadName', excluded.object->'downloadName')
-					ELSE procurement_file_version.object END
+				object = procurement_file_version.object || (SELECT value FROM metadata)
 		`, key.Source, key.ExternalID, claim.FileKey, file.Object.SHA256, string(data))
 		if err != nil {
 			return fmt.Errorf("saving procurement attachment version: %w", err)

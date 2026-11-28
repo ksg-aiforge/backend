@@ -21,6 +21,17 @@ type tenderReadStore struct {
 	request      entities.TenderListPageRequest
 	listSettings *entities.ProcurementFixtureSettings
 	listScope    string
+	count        int64
+	countRequest entities.TenderListPageRequest
+}
+
+func (s *tenderReadStore) CountTenderList(
+	_ context.Context,
+	request entities.TenderListPageRequest,
+) (int64, error) {
+
+	s.countRequest = request
+	return s.count, nil
 }
 
 func (*tenderReadStore) ReadTenderFiles(
@@ -159,6 +170,31 @@ func TestTenderReadManagerUsesPublishedQualificationVersionForHydration(t *testi
 	require.NoError(t, err)
 	require.Len(t, result.Items, 1)
 	require.Equal(t, "processing", result.Items[0].Status)
+}
+
+func TestTenderReadManagerCountsWithPublishedSettingsAndListDateBounds(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	settings := entities.ProcurementFixtureSettings{QualificationVersion: "qualification-v2"}
+	store := &tenderReadStore{count: 37, listSettings: &settings, listScope: "matching-v2"}
+	manager := NewTenderReadManager(store, entities.ProcurementFixtureSettings{QualificationVersion: "configured"})
+	from, to := "2026-11-28", "2026-11-30"
+	total, err := manager.Count(t.Context(), now, TenderReadQuery{
+		Text: "license", Sources: []string{"tektorg"}, DeadlineFrom: &from, DeadlineTo: &to,
+		Page: 99, PageSize: 1, PageToken: "ignored", Sort: TenderSort{Key: "title", Direction: "desc"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(37), total)
+	require.Equal(t, "license", store.countRequest.Text)
+	require.Equal(t, []string{"tektorg"}, store.countRequest.Sources)
+	require.Equal(t, now, store.countRequest.Now)
+	require.Equal(t, time.Date(2026, 11, 27, 21, 0, 0, 0, time.UTC), *store.countRequest.DeadlineFrom)
+	require.Equal(t, time.Date(2026, 11, 30, 20, 59, 59, 999999999, time.UTC), *store.countRequest.DeadlineTo)
+	require.Equal(t, settings.QualificationVersion, store.countRequest.QualificationVersion)
+	require.Equal(t, "matching-v2", store.countRequest.MatchingScope)
+	require.Zero(t, store.countRequest.Page)
+	require.Zero(t, store.countRequest.PageSize)
+	require.Empty(t, store.countRequest.PageToken)
+	require.Empty(t, store.countRequest.Sort)
 }
 
 func (s *tenderReadStore) ReadTenderListPageProcedures(

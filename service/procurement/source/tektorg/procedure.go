@@ -69,15 +69,15 @@ type lot struct {
 	Status       string     `xml:"status"`
 	Customers    []party    `xml:"customers>customer"`
 	Documents    []document `xml:"documents>document"`
-	Units        []lotUnit  `xml:"lotUnits>lotUnit"`
+	Units        []lotUnit  `xml:"lotUnits>unit"`
 }
 
 type lotUnit struct {
 	ID       string `xml:"id"`
-	Name     string `xml:"title"`
+	Name     string `xml:"name"`
 	Quantity string `xml:"quantity"`
-	Code     string `xml:"code"`
-	Unit     string `xml:"unit"`
+	Code     string `xml:"okpd2_code"`
+	Unit     string `xml:"okeiCode"`
 }
 
 type procedure struct {
@@ -187,17 +187,65 @@ func (l lot) record() entities.ProcurementLot {
 	for _, customer := range l.Customers {
 		record.Customers = append(record.Customers, entities.ProcurementParty{Name: customer.Name, INN: customer.INN})
 	}
-	for _, item := range l.Units {
+	for index, item := range l.Units {
 		var quantity *string
 		if item.Quantity != "" {
 			quantity = &item.Quantity
 		}
+		// The registry gives units no ID, so the position in the lot identifies it.
+		itemID := item.ID
+		if itemID == "" {
+			itemID = fmt.Sprintf("%s-%d", record.ID, index+1)
+		}
 		record.Items = append(record.Items, entities.ProcurementItem{
-			ID: item.ID, Name: item.Name, OKPD2: item.Code, Unit: item.Unit, Quantity: quantity,
+			ID: itemID, Name: item.Name, OKPD2: item.Code, Unit: unitName(item.Unit), Quantity: quantity,
 		})
 	}
 
 	return record
+}
+
+// unitName names the most common OKEI codes; any other code is kept as "ОКЕИ <code>".
+func unitName(code string) string {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return ""
+	}
+	if name, ok := okeiUnits()[code]; ok {
+		return name
+	}
+
+	return "ОКЕИ " + code
+}
+
+func okeiUnits() map[string]string {
+	return map[string]string{
+		"003": "мм",
+		"004": "см",
+		"006": "м",
+		"008": "км",
+		"018": "пог. м",
+		"055": "м²",
+		"112": "л",
+		"113": "м³",
+		"163": "г",
+		"166": "кг",
+		"168": "т",
+		"356": "ч",
+		"359": "сут",
+		"362": "мес",
+		"366": "год",
+		"625": "лист",
+		"704": "набор",
+		"642": "ед.",
+		"715": "пара",
+		"736": "рулон",
+		"778": "упак",
+		"796": "шт",
+		"798": "тыс. шт",
+		"839": "компл",
+		"876": "усл. ед.",
+	}
 }
 
 func appendDocuments(files []entities.ProcurementFile, lotID string, items []document) []entities.ProcurementFile {

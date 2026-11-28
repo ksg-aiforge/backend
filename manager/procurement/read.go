@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net/url"
 	"slices"
@@ -50,6 +51,7 @@ type TenderReadStore interface {
 	) (entities.ProcurementReadProcedure, bool, error)
 	ReadTenderFiles(context.Context, entities.ProcurementKey, string, string) ([]entities.TenderReadFile, error)
 	ReadTenderListPage(context.Context, entities.TenderListPageRequest) (entities.TenderListPage, error)
+	CountTenderList(context.Context, entities.TenderListPageRequest) (int64, error)
 	ReadTenderExportKeys(context.Context, entities.TenderListPageRequest) ([]entities.TenderListPageKey, error)
 	ReadTenderListPageProcedures(
 		context.Context,
@@ -340,6 +342,38 @@ func (m *TenderReadManager) List(
 		Items: items, UpdatedAt: updatedAt.UTC(), Sources: sources, Now: now,
 		NextPageToken: page.NextPageToken,
 	}, nil
+}
+
+func (m *TenderReadManager) Count(
+	ctx context.Context,
+	now time.Time,
+	query TenderReadQuery,
+) (int32, error) {
+
+	request, err := m.tenderListRequest(now.UTC(), query)
+	if err != nil {
+		return 0, err
+	}
+	request.Sort = entities.TenderListSort{}
+	request.Page, request.PageSize, request.PageToken = 0, 0, ""
+	var total int64
+	err = m.store.RunInReadTx(ctx, func(txCtx context.Context) error {
+		settings, matchingScope, settingsErr := m.store.ReadTenderListSettings(txCtx)
+		if settingsErr != nil {
+			return fmt.Errorf("reading tender list settings: %w", settingsErr)
+		}
+		request.QualificationVersion, request.MatchingScope = settings.QualificationVersion, matchingScope
+		total, err = m.store.CountTenderList(txCtx, request)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	if total > math.MaxInt32 {
+		return 0, fmt.Errorf("tender count %d exceeds int32", total)
+	}
+	//nolint:gosec // The preceding bound check proves the conversion safe.
+	return int32(total), nil
 }
 
 func (m *TenderReadManager) tenderListRequest(

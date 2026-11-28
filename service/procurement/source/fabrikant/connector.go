@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/html"
@@ -26,6 +28,9 @@ type Connector struct {
 	client    *http.Client
 	eisClient *http.Client
 	endpoint  *url.URL
+
+	registryMu sync.Mutex
+	registry   *registryScan
 }
 
 func New(client *http.Client, endpoint *url.URL) *Connector {
@@ -36,68 +41,17 @@ func (c *Connector) Capabilities() source.Capabilities {
 	return source.Capabilities{PublishedNewestFirst: true}
 }
 
-func (c *Connector) List(ctx context.Context, query source.ListQuery) (source.ListPage, error) {
-	page, err := source.PageNumber(query.Cursor)
-	if err != nil {
-		return source.ListPage{}, err
-	}
-	endpoint := c.listURL(query, page)
-	raw, _, err := source.Fetch(ctx, c.client, source.HTTPRequest{Method: http.MethodGet, URL: endpoint})
-	result := source.ListPage{Raw: raw.Data, MediaType: raw.MediaType}
-	if err != nil {
-		return result, err
-	}
-
-	root, err := source.ParseHTML(raw.Data)
-	if err != nil {
-		return result, err
-	}
-	if source.FirstClass(root, "mte-grid") == nil && source.FirstClass(root, "mte-grid-paginator") == nil {
-		return result, errors.New("fabrikant registry markup is missing")
-	}
-
-	seen := make(map[string]bool)
-	for row := range source.Elements(root, "tr") {
-		summary := c.summary(row)
-		if summary.Key.ExternalID == "" || seen[summary.Key.ExternalID] {
-			continue
-		}
-		seen[summary.Key.ExternalID] = true
-		result.Observations = append(result.Observations, summary)
-	}
-	if page == 1 && len(result.Observations) == 0 &&
-		source.Text(source.FirstClass(root, "mte-grid-notfound")) == "Данных не найдено" {
-
-		result.End = true
-		return result, nil
-	}
-	result.End, err = pageBoundary(root, page)
-	if err != nil {
-		return result, err
-	}
-	if !result.End {
-		result.NextCursor = strconv.Itoa(page + 1)
-	}
-
-	return result, nil
-}
-
-func (c *Connector) listURL(query source.ListQuery, page int) *url.URL {
+func (c *Connector) registryURL(from, to time.Time, dir string, page int) *url.URL {
 	endpoint := c.endpoint.JoinPath("44/catalog/procedure")
 	values := url.Values{
 		"page": {strconv.Itoa(page)}, "lot_status_id[]": {"25", "103"},
-		"order": {"publication_datetime"}, "dir": {"desc"},
-	}
-	moscow := time.FixedZone("MSK", 3*60*60)
-	from := query.PublishedSince
-	if query.Mode == entities.ProcurementPollIncremental && query.From.After(from) {
-		from = query.From
+		"order": {"publication_datetime"}, "dir": {dir},
 	}
 	if !from.IsZero() {
-		values.Set("publication_datetime-from", from.In(moscow).Format("02.01.2006"))
+		values.Set("publication_datetime-from", from.Format(registryDate))
 	}
-	if !query.To.IsZero() {
-		values.Set("publication_datetime-to", query.To.In(moscow).Format("02.01.2006"))
+	if !to.IsZero() {
+		values.Set("publication_datetime-to", to.Format(registryDate))
 	}
 	endpoint.RawQuery = values.Encode()
 
@@ -116,7 +70,10 @@ func (c *Connector) summary(row *html.Node) entities.ProcurementSummary {
 		summary := entities.ProcurementSummary{
 			Key: entities.ProcurementKey{Source: ID, ExternalID: number}, Number: number,
 			Title: source.Text(link), URL: address.String(), Status: entities.ProcurementStatusUnknown,
-			PublishedAt: publicationDate(source.FirstClass(row, "row-publication_datetime")),
+			PublishedAt:  publicationDate(source.FirstClass(row, "row-publication_datetime")),
+			Deadline:     publicationDate(source.FirstClass(row, "row-request_end_give_datetime")),
+			InitialPrice: parsePrice(source.Text(source.FirstClass(row, "row-contract_start_price"))),
+			CustomerName: source.Text(source.FirstClass(row, "row-customer_name")),
 		}
 		setStatus(&summary, source.Text(source.FirstClass(row, "row-status")))
 		return summary
@@ -244,7 +201,9 @@ func parseCard(
 	record := entities.ProcurementCard{ProcurementSummary: query.Summary}
 	record.Key = query.Key
 	record.Number, record.URL = query.Key.ExternalID, address.String()
-	record.Currency = "RUB"
+	if record.InitialPrice != nil {
+		record.Currency = ruble
+	}
 	for title := range source.Elements(root, "h1") {
 		text := source.Text(title)
 		if text != "" && record.Title == "" {
@@ -261,6 +220,7 @@ func parseCard(
 			record.Deadline = date
 		}
 	}
+	applyCardFields(&record, root)
 	for link := range source.Elements(root, "a") {
 		ref := source.Attr(link, "href")
 		if strings.HasSuffix(ref, "/documentation") && strings.Contains(ref, query.Key.ExternalID) {
@@ -272,6 +232,142 @@ func parseCard(
 	}
 
 	return record, nil, nil
+}
+
+const (
+	fieldTitle    = "Наименование закупки"
+	fieldMethod   = "Способ определения поставщика"
+	fieldPrice    = "Начальная (максимальная) цена"
+	fieldDeadline = "Дата и время окончания срока подачи заявок"
+	fieldOrg      = "Наименование организации"
+	fieldIKZ      = "Идентификационный код закупки"
+	genericTitle  = "Сведения о закупке"
+	fieldCurrency = "Валюта"
+	ikzLength     = 36
+)
+
+var cardZone = regexp.MustCompile(`\((?:МСК|MSK)([+-]\d{2}:\d{2})\)`)
+
+// cardFields reads the label/value pairs of the current card markup.
+func cardFields(root *html.Node) map[string]string {
+	fields := make(map[string]string)
+	for node := range source.Elements(root, "") {
+		if source.Attr(node, "data-slot") != "field-root" {
+			continue
+		}
+		name := fieldLabel(node)
+		value := strings.TrimSpace(strings.TrimPrefix(source.Text(node), name))
+		if _, exists := fields[name]; name == "" || value == "" || exists {
+			continue
+		}
+		fields[name] = value
+	}
+
+	return fields
+}
+
+func fieldLabel(root *html.Node) string {
+	for child := range source.Elements(root, "label") {
+		if source.Attr(child, "data-slot") == "field-label" {
+			return source.Text(child)
+		}
+	}
+
+	return ""
+}
+
+// applyCardFields copies the main card fields into the record. Only a fixed set of properties is
+// kept (never contacts or other free-form pairs): ikz, okpd2Class, method and currency.
+func applyCardFields(record *entities.ProcurementCard, root *html.Node) {
+	fields := cardFields(root)
+	ikz := cardIKZ(root)
+	properties := make(map[string]string, 4)
+	if method := fields[fieldMethod]; method != "" {
+		properties["method"] = method
+	}
+	if currency := fields[fieldCurrency]; currency != "" {
+		properties["currency"] = currency
+	}
+	if len(properties) > 0 || ikz != "" {
+		record.Properties = properties
+	}
+	if ikz != "" {
+		record.Properties["ikz"] = ikz
+		if class := ikzOKPD2Class(ikz); class != "" {
+			record.Properties["okpd2Class"] = class
+		}
+	}
+
+	applyMainFields(record, fields)
+}
+
+func applyMainFields(record *entities.ProcurementCard, fields map[string]string) {
+	title := fields[fieldTitle]
+	if title != "" && (record.Title == "" || strings.HasPrefix(record.Title, genericTitle)) {
+		record.Title = title
+	}
+	if method := fields[fieldMethod]; method != "" {
+		record.Kind = method
+	}
+	applyCardPrice(record, fields[fieldPrice], fields[fieldCurrency])
+	if deadline := cardDate(fields[fieldDeadline]); deadline != nil {
+		record.Deadline = deadline
+	}
+	if org := fields[fieldOrg]; org != "" {
+		name, inn, _ := strings.Cut(org, "•")
+		record.Organizer.Name = strings.TrimSpace(name)
+		record.Organizer.INN = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(inn), "ИНН"))
+	}
+}
+
+// cardDate parses "07.12.2026 • 09:00 (МСК+00:00)" where the offset is relative to Moscow time.
+func cardDate(value string) *time.Time {
+	value = strings.ReplaceAll(value, "•", " ")
+	zone := cardZone.FindStringSubmatch(value)
+	if zone == nil {
+		return nil
+	}
+	moment := source.ParseMoscowDate(strings.TrimSpace(cardZone.ReplaceAllString(value, "")))
+	offset, err := time.Parse("-07:00", zone[1])
+	if moment == nil || err != nil {
+		return nil
+	}
+	_, seconds := offset.Zone()
+	utc := moment.Add(-time.Duration(seconds) * time.Second)
+
+	return &utc
+}
+
+// cardIKZ finds the IKZ, which the page renders as a label followed by a plain span.
+func cardIKZ(root *html.Node) string {
+	for label := range source.Elements(root, "div") {
+		if source.Attr(label, "data-slot") != "text" || source.Text(label) != fieldIKZ {
+			continue
+		}
+		for sibling := label.NextSibling; sibling != nil; sibling = sibling.NextSibling {
+			if sibling.Type != html.ElementNode {
+				continue
+			}
+			ikz := source.Text(sibling)
+			if len(ikz) != ikzLength || strings.Trim(ikz, "0123456789") != "" {
+				return ""
+			}
+
+			return ikz
+		}
+	}
+
+	return ""
+}
+
+// ikzOKPD2Class returns "62.02" for an IKZ with positions 30-33 "6202"; "0000" means several classes.
+func ikzOKPD2Class(ikz string) string {
+	code := ikz[29:33]
+	if code == "0000" {
+		return ""
+	}
+
+	return code[:2] + "." + code[2:]
 }
 
 func currentStage(root *html.Node) string {
