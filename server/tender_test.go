@@ -48,6 +48,7 @@ func (r *tenderReader) Count(
 	_ time.Time,
 	query manager.TenderReadQuery,
 ) (int32, error) {
+
 	r.query = query
 	return r.count, r.err
 }
@@ -268,6 +269,11 @@ func TestCountTendersUsesListFiltersAndReturnsZeroExplicitly(t *testing.T) {
 	))
 	require.Equal(t, http.StatusOK, httpResult.Code, httpResult.Body.String())
 	require.JSONEq(t, `{"total":0}`, httpResult.Body.String())
+	invalid := httptest.NewRecorder()
+	handler.ServeHTTP(invalid, httptest.NewRequest(
+		http.MethodGet, "/api/v1/tenders/count?nmcMin=NaN", nil,
+	))
+	require.Equal(t, http.StatusBadRequest, invalid.Code, invalid.Body.String())
 }
 
 func serverStringPtr(value string) *string { return &value }
@@ -366,7 +372,7 @@ func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {
 func TestTenderHandlerServesNativeGRPCOverSameH2CListener(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	summary := transportSummary(now)
-	reader := &tenderReader{found: true, detail: manager.TenderDetail{
+	reader := &tenderReader{found: true, count: 23, detail: manager.TenderDetail{
 		TenderSummary: summary, Items: []manager.TenderItem{}, Files: []manager.TenderFile{},
 		Proposal: manager.TenderProposal{System: manager.TenderProposalDraft{Rows: []manager.TenderProposalRow{}}},
 		Comments: []manager.TenderFeedEntry{}, DecisionHistory: []manager.TenderDecision{}, Now: now,
@@ -395,6 +401,9 @@ func TestTenderHandlerServesNativeGRPCOverSameH2CListener(t *testing.T) {
 	grpcDetail, err := client.GetTender(t.Context(), &procurementv1.GetTenderRequest{Id: "id-1"})
 	require.NoError(t, err)
 	require.Equal(t, "id-1", grpcDetail.GetTender().GetId())
+	grpcCount, err := client.CountTenders(t.Context(), &procurementv1.CountTendersRequest{Source: []string{"tektorg"}})
+	require.NoError(t, err)
+	require.Equal(t, int32(23), grpcCount.GetTotal())
 	httpResponse, err := http.Get("http://" + listener.Addr().String() + "/api/v1/tenders/id-1")
 	require.NoError(t, err)
 	require.Equal(t, "id-1", decodeJSON(t, httpResponse.Body)["id"])

@@ -829,9 +829,9 @@ const file_procurement_v1_tender_api_proto_rawDesc = "" +
 	"\x04text\x18\x02 \x01(\tR\x04text2\xb6\x05\n" +
 	"\tTenderAPI\x12W\n" +
 	"\x04Ping\x12\x1b.procurement.v1.PingRequest\x1a\x1c.procurement.v1.PingResponse\"\x14\x82\xd3\xe4\x93\x02\x0e\x12\f/api/v1/ping\x12o\n" +
-	"\vListTenders\x12\".procurement.v1.ListTendersRequest\x1a#.procurement.v1.ListTendersResponse\"\x17\x82\xd3\xe4\x93\x02\x11\x12\x0f/api/v1/tenders\x12x\n" +
-	"\fCountTenders\x12#.procurement.v1.CountTendersRequest\x1a$.procurement.v1.CountTendersResponse\"\x1d\x82\xd3\xe4\x93\x02\x17\x12\x15/api/v1/tenders/count\x12i\n" +
-	"\tGetTender\x12 .procurement.v1.GetTenderRequest\x1a\x1c.procurement.v1.TenderDetail\"\x1c\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/tenders/{id}\x12\x80\x01\n" +
+	"\vListTenders\x12\".procurement.v1.ListTendersRequest\x1a#.procurement.v1.ListTendersResponse\"\x17\x82\xd3\xe4\x93\x02\x11\x12\x0f/api/v1/tenders\x12i\n" +
+	"\tGetTender\x12 .procurement.v1.GetTenderRequest\x1a\x1c.procurement.v1.TenderDetail\"\x1c\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/tenders/{id}\x12x\n" +
+	"\fCountTenders\x12#.procurement.v1.CountTendersRequest\x1a$.procurement.v1.CountTendersResponse\"\x1d\x82\xd3\xe4\x93\x02\x17\x12\x15/api/v1/tenders/count\x12\x80\x01\n" +
 	"\fListComments\x12#.procurement.v1.ListCommentsRequest\x1a$.procurement.v1.ListCommentsResponse\"%\x82\xd3\xe4\x93\x02\x1f\x12\x1d/api/v1/tenders/{id}/comments\x12w\n" +
 	"\n" +
 	"AddComment\x12!.procurement.v1.AddCommentRequest\x1a\x1c.procurement.v1.TenderDetail\"(\x82\xd3\xe4\x93\x02\":\x01*\"\x1d/api/v1/tenders/{id}/commentsBFZDgit.limits.run/ksg/ai_forge/backend/gen/procurement/v1;procurementv1b\x06proto3"
@@ -875,14 +875,14 @@ var file_procurement_v1_tender_api_proto_depIdxs = []int32{
 	13, // 5: procurement.v1.ListCommentsResponse.items:type_name -> procurement.v1.FeedEntry
 	0,  // 6: procurement.v1.TenderAPI.Ping:input_type -> procurement.v1.PingRequest
 	2,  // 7: procurement.v1.TenderAPI.ListTenders:input_type -> procurement.v1.ListTendersRequest
-	3,  // 8: procurement.v1.TenderAPI.CountTenders:input_type -> procurement.v1.CountTendersRequest
-	7,  // 9: procurement.v1.TenderAPI.GetTender:input_type -> procurement.v1.GetTenderRequest
+	7,  // 8: procurement.v1.TenderAPI.GetTender:input_type -> procurement.v1.GetTenderRequest
+	3,  // 9: procurement.v1.TenderAPI.CountTenders:input_type -> procurement.v1.CountTendersRequest
 	8,  // 10: procurement.v1.TenderAPI.ListComments:input_type -> procurement.v1.ListCommentsRequest
 	10, // 11: procurement.v1.TenderAPI.AddComment:input_type -> procurement.v1.AddCommentRequest
 	1,  // 12: procurement.v1.TenderAPI.Ping:output_type -> procurement.v1.PingResponse
 	5,  // 13: procurement.v1.TenderAPI.ListTenders:output_type -> procurement.v1.ListTendersResponse
-	4,  // 14: procurement.v1.TenderAPI.CountTenders:output_type -> procurement.v1.CountTendersResponse
-	14, // 15: procurement.v1.TenderAPI.GetTender:output_type -> procurement.v1.TenderDetail
+	14, // 14: procurement.v1.TenderAPI.GetTender:output_type -> procurement.v1.TenderDetail
+	4,  // 15: procurement.v1.TenderAPI.CountTenders:output_type -> procurement.v1.CountTendersResponse
 	9,  // 16: procurement.v1.TenderAPI.ListComments:output_type -> procurement.v1.ListCommentsResponse
 	14, // 17: procurement.v1.TenderAPI.AddComment:output_type -> procurement.v1.TenderDetail
 	12, // [12:18] is the sub-list for method output_type

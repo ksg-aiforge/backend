@@ -29,6 +29,21 @@ type TenderReader interface {
 	AddComment(context.Context, time.Time, string, string, string) (manager.TenderDetail, bool, error)
 }
 
+type TenderServer struct {
+	procurementv1.UnimplementedTenderAPIServer
+
+	reader  TenderReader
+	objects TenderObjectReader
+	now     func() time.Time
+}
+
+func NewTenderServer(reader TenderReader, objects TenderObjectReader, now func() time.Time) *TenderServer {
+	if now == nil {
+		now = time.Now
+	}
+	return &TenderServer{reader: reader, objects: objects, now: now}
+}
+
 func (s *TenderServer) CountTenders(
 	ctx context.Context,
 	request *procurementv1.CountTendersRequest,
@@ -43,21 +58,6 @@ func (s *TenderServer) CountTenders(
 		return nil, status.Error(codes.Internal, "counting tenders")
 	}
 	return &procurementv1.CountTendersResponse{Total: total}, nil
-}
-
-type TenderServer struct {
-	procurementv1.UnimplementedTenderAPIServer
-
-	reader  TenderReader
-	objects TenderObjectReader
-	now     func() time.Time
-}
-
-func NewTenderServer(reader TenderReader, objects TenderObjectReader, now func() time.Time) *TenderServer {
-	if now == nil {
-		now = time.Now
-	}
-	return &TenderServer{reader: reader, objects: objects, now: now}
 }
 
 func (s *TenderServer) Ping(

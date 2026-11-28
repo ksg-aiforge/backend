@@ -39,9 +39,6 @@ func NewHandler(
 	if err := procurementv1.RegisterTenderAPIHandlerServer(ctx, gateway, service); err != nil {
 		return nil, err
 	}
-	if err := service.registerTenderCountRoute(gateway, marshaler); err != nil {
-		return nil, err
-	}
 	if err := gateway.HandlePath(http.MethodGet, tenderExportPath, service.exportTendersXLSX); err != nil {
 		return nil, fmt.Errorf("registering tender export route: %w", err)
 	}

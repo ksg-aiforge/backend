@@ -367,6 +367,7 @@ func (m *TenderReadManager) Count(
 	if total > math.MaxInt32 {
 		return 0, fmt.Errorf("tender count %d exceeds int32", total)
 	}
+	//nolint:gosec // The preceding bound check proves the conversion safe.
 	return int32(total), nil
 }
 
