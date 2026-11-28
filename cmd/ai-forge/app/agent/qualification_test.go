@@ -121,11 +121,12 @@ func TestQualificationSubjectFirstKeepsPipelineVersion(t *testing.T) {
 		{Percent: 20, Reasoning: "high", MaxTokens: 8192},
 	} {
 		cfg := subjectFirstTestConfig(subject)
-		model, classifier, closeModel, buildErr := qualificationModel(cfg.NeuralProxy, cfg.LLMStages, subject)
+		model, classifier, second, closeModel, buildErr := qualificationModel(cfg.NeuralProxy, cfg.LLMStages, subject)
 		require.NoError(t, buildErr)
 		t.Cleanup(closeModel)
 		require.Equal(t, want, model.Version())
 		require.Equal(t, subject.Percent != 0, classifier != nil)
+		require.Nil(t, second, "the second stage is off by default")
 	}
 }
 
@@ -160,4 +161,47 @@ func TestQualificationSubjectFirstNeedsAnOpenSourceModelThroughOpenRouter(t *tes
 	_, closeModel, err := qualificationServices(cfg, slog.Default(), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(closeModel)
+}
+
+func TestQualificationSecondStageBuildsOnlyWhenEnabledThroughOpenRouter(t *testing.T) {
+	build := func(subject SubjectFirstConfig, mutate func(*LLMStageConfig)) (*qualification.SubjectVerifier, error) {
+		cfg := subjectFirstTestConfig(subject)
+		stage := cfg.LLMStages[qualificationLLMStage]
+		if mutate != nil {
+			mutate(&stage)
+			cfg.LLMStages[qualificationLLMStage] = stage
+		}
+		require.NoError(t, subject.applyDefaults())
+		_, _, second, closeModel, err := qualificationModel(cfg.NeuralProxy, cfg.LLMStages, subject)
+		if closeModel != nil {
+			t.Cleanup(closeModel)
+		}
+		return second, err
+	}
+	second, err := build(SubjectFirstConfig{Percent: 20}, nil)
+	require.NoError(t, err)
+	require.Nil(t, second)
+
+	second, err = build(SubjectFirstConfig{Percent: 20, SecondStage: SecondStageConfig{Enabled: true}}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, second)
+	require.Equal(t, "z-ai/glm-5.3-flash", second.Info().Model)
+	require.Equal(t, "low", second.Info().Reasoning)
+
+	// percent 0 builds neither stage
+	second, err = build(SubjectFirstConfig{}, nil)
+	require.NoError(t, err)
+	require.Nil(t, second)
+
+	// the provider of the stage must be openrouter
+	_, err = build(SubjectFirstConfig{Percent: 20, SecondStage: SecondStageConfig{Enabled: true}},
+		func(stage *LLMStageConfig) { stage.Provider = "anthropic" })
+	require.Error(t, err)
+
+	services, closeModel, err := qualificationServices(subjectFirstTestConfig(SubjectFirstConfig{
+		Percent: 20, SecondStage: SecondStageConfig{Enabled: true, Model: "z-ai/glm-5.3-flash", Reasoning: "low"},
+	}), slog.Default(), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(closeModel)
+	require.Len(t, services, 2)
 }

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"git.limits.run/ksg/ai_forge/backend/entities"
@@ -32,6 +33,9 @@ const (
 	subjectFirstDefaultReasoning = "low"
 	subjectFirstDefaultMaxTokens = 2800
 	subjectFirstHighMaxTokens    = 8192
+	reasoningHigh                = "high"
+	secondStageDefaultModel      = "z-ai/glm-5.3-flash"
+	secondStagePath              = "procurement.qualification.subjectFirst.secondStage"
 )
 
 // SubjectFirstConfig enables the software-subject-first canary: Percent per cent of
@@ -44,6 +48,67 @@ type SubjectFirstConfig struct {
 	// Optional prices per 1M tokens for the cost estimate in the log ("estimate", not the bill).
 	PriceInputPer1M  float64 `yaml:"priceInputPer1M"`
 	PriceOutputPer1M float64 `yaml:"priceOutputPer1M"`
+
+	SecondStage SecondStageConfig `yaml:"secondStage"`
+}
+
+// SecondStageConfig is the second short call over lots the first stage accepted as software: it
+// weeds out lots that are not software. Provider and key are those of llmStages.procurementQualification
+// (openrouter); the model, reasoning and token limit are its own, and the model must be open-weight.
+// Off by default; works only with subjectFirst.percent > 0.
+type SecondStageConfig struct {
+	Enabled   bool   `yaml:"enabled"`
+	Model     string `yaml:"model"`
+	Reasoning string `yaml:"reasoning"`
+	MaxTokens int32  `yaml:"maxTokens"`
+	// Optional prices per 1M tokens for the cost estimate in the log.
+	PriceInputPer1M  float64 `yaml:"priceInputPer1M"`
+	PriceOutputPer1M float64 `yaml:"priceOutputPer1M"`
+}
+
+func (c *SecondStageConfig) applyDefaults(percent int) error {
+	if c.MaxTokens < 0 {
+		return errors.New(secondStagePath + ".maxTokens cannot be negative")
+	}
+	if c.PriceInputPer1M < 0 || c.PriceOutputPer1M < 0 {
+		return errors.New(secondStagePath + " prices cannot be negative")
+	}
+	if c.Reasoning != "" && !validReasoning(c.Reasoning) {
+		return errors.New(secondStagePath + ".reasoning must be off, minimal, low, medium or high")
+	}
+	if !c.Enabled {
+		return nil
+	}
+	if percent <= 0 {
+		return errors.New(secondStagePath + ".enabled requires procurement.qualification.subjectFirst.percent > 0")
+	}
+	c.Model = strings.TrimSpace(c.Model)
+	if c.Model == "" {
+		c.Model = secondStageDefaultModel
+	}
+	if !qualification.OpenSubjectModel(c.Model) {
+		return errors.New(secondStagePath + ".model must be an open-source model (openai/gpt-oss-*, z-ai/glm-*, " +
+			"deepseek/deepseek-*)")
+	}
+	if c.Reasoning == "" {
+		c.Reasoning = subjectFirstDefaultReasoning
+	}
+	if c.MaxTokens == 0 {
+		c.MaxTokens = subjectFirstDefaultMaxTokens
+		if c.Reasoning == reasoningHigh {
+			c.MaxTokens = subjectFirstHighMaxTokens
+		}
+	}
+	return nil
+}
+
+func validReasoning(value string) bool {
+	switch value {
+	case "off", "minimal", "low", "medium", reasoningHigh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *SubjectFirstConfig) applyDefaults() error {
@@ -61,18 +126,16 @@ func (c *SubjectFirstConfig) applyDefaults() error {
 	if c.Reasoning == "" {
 		c.Reasoning = subjectFirstDefaultReasoning
 	}
-	switch c.Reasoning {
-	case "off", "minimal", "low", "medium", "high":
-	default:
+	if !validReasoning(c.Reasoning) {
 		return errors.New("procurement.qualification.subjectFirst.reasoning must be off, minimal, low, medium or high")
 	}
 	if c.MaxTokens == 0 {
 		c.MaxTokens = subjectFirstDefaultMaxTokens
-		if c.Reasoning == "high" {
+		if c.Reasoning == reasoningHigh {
 			c.MaxTokens = subjectFirstHighMaxTokens
 		}
 	}
-	return nil
+	return c.SecondStage.applyDefaults(c.Percent)
 }
 
 func qualificationServices(
@@ -98,7 +161,7 @@ func qualificationServices(
 	if err = subjectSettings.applyDefaults(); err != nil {
 		return nil, nil, err
 	}
-	model, subject, closeModel, err := qualificationModel(config.NeuralProxy, config.LLMStages, subjectSettings)
+	model, subject, second, closeModel, err := qualificationModel(config.NeuralProxy, config.LLMStages, subjectSettings)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configuring qualification model: %w", err)
 	}
@@ -108,6 +171,9 @@ func qualificationServices(
 	if subject != nil {
 		options = append(options, procurement.WithSubjectFirst(subject, subjectSettings.Percent),
 			procurement.WithCommonCallTimeout(config.NeuralProxy.CallTimeout))
+	}
+	if second != nil {
+		options = append(options, procurement.WithSubjectSecondStage(second))
 	}
 	handler := procurement.NewQualificationManager(
 		db, qualification.NewConverter(client, converterURL, signer), model, model.Version(), log, options...,
@@ -134,22 +200,22 @@ func converterHTTPClient(timeout time.Duration) *http.Client {
 // the subject classifier sharing its connection and key. The classifier is nil at percent 0.
 func qualificationModel(
 	proxy *NeuralProxyConfig, stages map[string]LLMStageConfig, subjectFirst SubjectFirstConfig,
-) (*qualification.NeuralProxy, *qualification.SubjectClassifier, func(), error) {
+) (*qualification.NeuralProxy, *qualification.SubjectClassifier, *qualification.SubjectVerifier, func(), error) {
 
 	stage, ok := stages[qualificationLLMStage]
 	if !ok {
-		return nil, nil, nil, errors.New("llmStages.procurementQualification is required")
+		return nil, nil, nil, nil, errors.New("llmStages.procurementQualification is required")
 	}
 	key, err := stageKey(stage)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if key == "" {
-		return nil, nil, nil, errors.New("llmStages.procurementQualification.key is required")
+		return nil, nil, nil, nil, errors.New("llmStages.procurementQualification.key is required")
 	}
 	connection, err := openNeuralProxyConnection(proxy)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	closeModel := func() { _ = connection.Close() }
 	client := proxyv1.NewNeuralProxyAPIClient(connection)
@@ -164,10 +230,10 @@ func qualificationModel(
 	)
 	if err != nil {
 		closeModel()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if subjectFirst.Percent == 0 {
-		return model, nil, closeModel, nil
+		return model, nil, nil, closeModel, nil
 	}
 	subject, err := qualification.NewSubjectClassifier(client, key, qualification.SubjectSettings{
 		Provider:    stage.Provider,
@@ -179,10 +245,21 @@ func qualificationModel(
 	})
 	if err != nil {
 		closeModel()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	return model, subject, closeModel, nil
+	var second *qualification.SubjectVerifier
+	if sc := subjectFirst.SecondStage; sc.Enabled {
+		second, err = qualification.NewSubjectVerifier(client, key, qualification.SubjectSettings{
+			Provider: stage.Provider, Model: sc.Model, Reasoning: sc.Reasoning, MaxTokens: sc.MaxTokens,
+			CallTimeout: proxy.CallTimeout, PriceInputPer1M: sc.PriceInputPer1M, PriceOutputPer1M: sc.PriceOutputPer1M,
+		})
+		if err != nil {
+			closeModel()
+			return nil, nil, nil, nil, err
+		}
+	}
+	return model, subject, second, closeModel, nil
 }
 
 func qualificationURL(raw string) (*url.URL, error) {
