@@ -393,6 +393,11 @@ func subjectNameCitationsReason(finding ModelFinding, set EvidenceSet) ([]entiti
 	if ambiguousLots(set, finding.LotID) {
 		return nil, quoteRejectedAmbiguous
 	}
+	// One sign of software anywhere in the text of the lot sends it to the common path: a "no"
+	// quote that is harmless in itself may hide software in another position or the description.
+	if lotTextHasMarker(set, finding.LotID) {
+		return nil, quoteRejectedMarker
+	}
 	return matchSubjectCitationsReason(finding, set, cleanSubjectQuote,
 		func(fragment EvidenceFragment, line string) (string, bool) {
 			if !isSubjectNameLine(finding.LotID, fragment, line) {
@@ -400,6 +405,19 @@ func subjectNameCitationsReason(finding ModelFinding, set EvidenceSet) ([]entiti
 			}
 			return subjectCompact(subjectQuoteTail.ReplaceAllString(line, "")), true
 		})
+}
+
+// lotTextHasMarker screens every line of every subject fragment of the lot (title, subject,
+// all positions and their descriptions).
+func lotTextHasMarker(set EvidenceSet, lotID string) bool {
+	for _, fragment := range subjectFragments(set, lotID) {
+		for _, line := range strings.Split(fragment.Text, "\n") {
+			if subjectTextMarker(subjectQuoteTail.ReplaceAllString(line, "")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Reasons a "no" quote is not accepted (quote_rejected in the fallback log), most specific first:
@@ -619,7 +637,7 @@ func hasSubjectWord(loose string) bool {
 // of names; products are listed only where no other sign (Latin letters, capital abbreviation)
 // catches them. Bare weak words ("подписка", "система", "ключ", "программа") are not markers.
 var subjectSoftwareMarkers = regexp.MustCompile(`(?:^| )(?:` + strings.Join([]string{
-	`программн\S*`, `программ\S* для (?:эвм|электронн\S*)`, `эвм`, `1[сc]`, `сервер\S*`, `баз\S* данн\S*`,
+	`эвм`, `1[сc]`, `сервер\S*`, `баз\S* данн\S*`,
 	`антивирус\S*`, `антиспам\S*`, `касперск\S*`, `лиценз\S*`, `хостинг\S*`, `сайт\S*`,
 	`документооборот\S*`, `облачн\S*`, `консультантплюс`, `консультант плюс`, `консультант(?:а|у|ом)?`,
 	`гарант(?:а|у|ом|е)?`, `справочно правов\S*`, `электронн\S* подпис\S*`, `подпис\S* электронн\S*`,
@@ -630,9 +648,32 @@ var subjectSoftwareMarkers = regexp.MustCompile(`(?:^| )(?:` + strings.Join([]st
 	`нейросет\S*`, `дата центр\S*`, `колокац\S*`, `телефони\S*`, `рутокен\S*`, `ред ос`, `мой ?офис\S*`,
 	`р7`, `битрикс\S*`, `сбис\S*`, `тензор\S*`, `яндекс\S*`, `гранд смет\S*`, `астрал\S*`, `контур\S*`,
 	`антиплагиат\S*`, `лань`,
+	// stem families of IT, information security, data and automation work
+	`автоматизац\S*`, `цифров\S*`, `операцион\S*`, `дистрибутив\S*`, `защит\S* информац\S*`,
+	`информацион\S* безопасн\S*`, `межсетев\S*`, `криптограф\S*`, `резервн\S* копир\S*`, `хранилищ\S*`,
+	`хранени\S* данн\S*`, `искусственн\S* интеллект\S*`, `нейрон\S*`, `чат ?бот\S*`, `аналитик\S*`,
+	`видеоаналитик\S*`, `машинн\S* обучени\S*`, `мониторинг\S*`, `госуслуг\S*`, `личн\S* кабинет\S*`,
+	`видеоконференц\S*`, `вычислительн\S*`, `програм\S*`, `интернет\S*`, `онлайн\S*`, `информатизац\S*`,
+	`токен\S*`, `ключ\S* продукт\S*`, `облак\S*`, `удален\S* рабоч\S* стол\S*`, `терминальн\S* доступ\S*`,
+	`обработк\S* персональн\S* данн\S*`, `персональн\S* данн\S*`, `платформ\S* (?:цифров|обуч|дистанц)\S*`,
+	`корпоративн\S* почт\S*`, `электронн\S* почт\S*`,
 	`асу`, `эцп`, `эдо`, `сэд`, `ис`, `еис`, `аис`, `гис`, `фгис`, `мис`, `арм`, `атс`, `суфд`, `эбс`, `этп`,
 	`цод`, `кэп`, `укэп`, `скзи`, `егаис`,
 }, "|") + `)(?: |$)`)
+
+// A quoted proper name next to a support or delivery word ("Сопровождение «Парус-Бюджет»",
+// "модуля «Зарплата»") is the name of a software product: one such quote is a marker.
+var subjectQuotedProduct = regexp.MustCompile(
+	`(?:сопровожден|поддержк|доработк|внедрен)\S*(?: [^ «"“„]+){0,3} ?[«"“„]|` +
+		`постав\S* (?:систем|модул|программ)\S*(?: [^ «"“„]+){0,2} ?[«"“„]|модул\S*(?: [^ «"“„]+)? ?[«"“„]`)
+
+// subjectNonProgramPhrases are the only "програм" words that are not software.
+var subjectNonProgramPhrases = regexp.MustCompile(`програм\S* (?:обучени|питани|мероприят)\S*`)
+
+// subjectMarkerLoose is the loose form the stems are read from: "ё" is "е".
+func subjectMarkerLoose(text string) string {
+	return subjectNonProgramPhrases.ReplaceAllString(strings.ReplaceAll(subjectLoose(text), "ё", "е"), " ")
+}
 
 // safeLatinTokens are Latin words that are not signs of software (units of measure).
 var safeLatinTokens = map[string]bool{"kg": true, "mm": true, "cm": true, "ml": true, "pcs": true}
@@ -647,13 +688,21 @@ var nonITAbbreviations = map[string]bool{
 	"ПВХ": true, "ДСП": true, "МДФ": true, "ЛДСП": true, "ПНД": true, "ТЭЦ": true, "КТП": true, "ЛЭП": true,
 	"АЗС": true, "ТМЦ": true, "СМИ": true, "УЗИ": true, "ЭКГ": true, "МРТ": true, "ЭЭГ": true, "ДТП": true,
 	"НИР": true, "НИОКР": true, "ОКР": true, "ГО": true, "ЧС": true, "ТБ": true, "ПБ": true,
+	// vehicles, fuel, materials, medicine
+	"УАЗ": true, "КАМАЗ": true, "ПАЗ": true, "МТЗ": true, "АИ": true, "ДТ": true, "КРС": true, "СИЗ": true,
+	"ТБО": true, "ПЦР": true, "ИФА": true, "АКБ": true, "ЭЦВ": true, "СИП": true, "МНН": true,
 	// function words of an all-capital title
 	"ДЛЯ": true, "НА": true, "ИЗ": true, "ОТ": true, "ПРИ": true, "БЕЗ": true, "ПОД": true, "НАД": true,
 	"ИЛИ": true, "ВСЕ": true, "ЧТО": true, "КАК": true, "ПРО": true, "ДО": true, "ВО": true,
 }
 
 // capitalITAbbreviations are read from an all-capital text.
-var capitalITAbbreviations = map[string]bool{"ПО": true, "ИТ": true, "ЭП": true}
+var capitalITAbbreviations = map[string]bool{
+	"ПО": true, "ИТ": true, "ЭП": true, "ОС": true, "СЗИ": true, "СУБД": true, "САПР": true, "ВКС": true,
+	"СКУД": true, "АСУТП": true, "ЛВС": true, "СКС": true, "ИИ": true, "ЦОД": true, "КЭП": true, "ЭЦП": true,
+	"ЭДО": true, "СЭД": true, "ЕИС": true, "ГИС": true, "МИС": true, "АРМ": true, "АТС": true, "ЭТП": true,
+	"ЭБС": true, "СУФД": true, "СКЗИ": true, "ЕГАИС": true, "АИС": true, "ИС": true, "ИСПДН": true,
+}
 
 // subjectTokenMarker reports the signs read from the original case: a Latin word (two or more
 // Latin letters), or a capital abbreviation of 2-5 letters that is not a known non-IT one ("ПО",
@@ -686,7 +735,11 @@ func subjectTokenMarker(text string) bool {
 
 // subjectTextMarker reports whether a quote or a whole name line carries any sign of software.
 func subjectTextMarker(text string) bool {
-	return subjectTokenMarker(text) || subjectSoftwareMarkers.MatchString(subjectLoose(text))
+	if subjectTokenMarker(text) || subjectSoftwareMarkers.MatchString(subjectMarkerLoose(text)) {
+		return true
+	}
+	quoted := strings.ReplaceAll(strings.ToLower(strings.Join(strings.Fields(text), " ")), "ё", "е")
+	return subjectQuotedProduct.MatchString(quoted)
 }
 
 // nonSoftwareSubjectRejection screens the quote itself: it returns "" when the quote may prove a

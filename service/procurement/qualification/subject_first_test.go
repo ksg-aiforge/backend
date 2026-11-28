@@ -708,10 +708,18 @@ func TestSubjectNoQuoteRejectionReasons(t *testing.T) {
 		return SubjectNoQuoteRejection(noFinding("e1", quote, "1")[0], set)
 	}
 	require.Equal(t, quoteRejectedMarker, reason("Сопровождение программного обеспечения"))
-	require.Equal(t, quoteRejectedStoplist, reason("Оказание услуг"))
-	require.Equal(t, quoteRejectedNoMatch, reason("Ремонт дорог общего пользования"))
-	// The quote is accepted, but the software title of the first position vetoes the "no".
-	require.Equal(t, quoteRejectedVeto, reason("Ремонт кровли здания"))
+	// Software in another position of the lot is a marker for every quote of that lot.
+	require.Equal(t, quoteRejectedMarker, reason("Оказание услуг"))
+	plain := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+		{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Оказание услуг"},
+	}}
+	require.Equal(t, quoteRejectedStoplist, SubjectNoQuoteRejection(noFinding("e2", "Оказание услуг", "1")[0], plain))
+	require.Equal(t, quoteRejectedMarker, reason("Ремонт дорог общего пользования"))
+	require.Equal(t, quoteRejectedNoMatch,
+		SubjectNoQuoteRejection(noFinding("e3", "Ремонт дорог общего пользования", "1")[0],
+			EvidenceSet{Complete: true, Fragments: set.Fragments[2:]}))
+	// The quote is harmless, but the software position of the same lot is a marker.
+	require.Equal(t, quoteRejectedMarker, reason("Ремонт кровли здания"))
 	require.Empty(t, SubjectNoQuoteRejection(ModelFinding{Verdict: entities.QualificationYes}, set))
 	clean := EvidenceSet{Complete: true, Fragments: set.Fragments[2:]}
 	require.Empty(t, SubjectNoQuoteRejection(noFinding("e3", "Ремонт кровли здания", "1")[0], clean))
@@ -799,8 +807,9 @@ func TestSubjectNoQuoteRejectionMostSpecificAndExtraReasons(t *testing.T) {
 		return finding
 	}
 	require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(two("Оказание услуг", "Сопровождение 1С"), set))
+	plain := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{set.Fragments[0], set.Fragments[2]}}
 	require.Equal(t, quoteRejectedStoplist,
-		SubjectNoQuoteRejection(two("Ремонт дорог общего пользования", "Оказание услуг"), set))
+		SubjectNoQuoteRejection(two("Ремонт дорог общего пользования", "Оказание услуг"), plain))
 
 	several := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
 		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Ремонт кровли здания"},
@@ -811,11 +820,91 @@ func TestSubjectNoQuoteRejectionMostSpecificAndExtraReasons(t *testing.T) {
 
 	veto := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
 		{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Ремонт кровли здания"},
-		{ID: "e2", Source: "card.Описание", Text: "Передача права использования программного обеспечения"},
+		{ID: "e2", Source: "doc.txt", LotID: "1", document: true,
+			Text: "Передача права использования программного обеспечения"},
 	}}
 	require.Equal(t, quoteRejectedVeto, SubjectNoQuoteRejection(noFinding("e1", "Ремонт кровли здания", "1")[0], veto))
 
 	unread := EvidenceSet{Complete: true, incompleteDocumentLots: []string{"1"}, Fragments: set.Fragments[2:]}
 	require.Equal(t, quoteRejectedUnreadDocs,
 		SubjectNoQuoteRejection(noFinding("e3", "Ремонт кровли здания", "1")[0], unread))
+}
+
+// Subjects of software, IT, information security and data work that a "no" must never prove,
+// whatever the wording: stem families, capital abbreviations in an all-capital title, typos.
+var softwareLikeSubjectNames = []string{
+	"Автоматизация бухгалтерского учёта", "Цифровая трансформация учреждения", "Создание цифровой платформы",
+	"Разработка системы искусственного интеллекта", "Разработка чат-бота", "Нейронная сеть", "Машинное обучение",
+	"Услуги бизнес-аналитики", "Видеоаналитика", "Мониторинг сети и рабочих станций",
+	"Поставка операционной системы", "Операционная система «Астра Линукс»", "Операционная система Альт",
+	"Поставка дистрибутива операционной системы", "Ключ продукта для операционной системы", "Поставка токенов",
+	"Хранилище данных", "Система хранения данных", "Резервное копирование данных", "Обработка персональных данных",
+	"Средства защиты информации", "Обеспечение информационной безопасности", "Поставка межсетевого экрана",
+	"Поставка средств криптографической защиты", "Аттестация объекта информатизации", "Интеграция с Госуслугами",
+	"Разработка личного кабинета", "Платформа дистанционного обучения", "Видеоконференцсвязь",
+	"Корпоративная почта", "Аренда вычислительных мощностей", "Удалённый рабочий стол", "Терминальный доступ",
+	"Облако", "Разработка программ", "Обучающая программа", "Программа «Смета»", "Компьютерная программа",
+	"Сопровождение «Парус-Бюджет»", "Сопровождение системы «Дело»", "Сопровождение модуля «Зарплата»",
+	"Поставка програмного обеспечения", "ТЕХНИЧЕСКАЯ ПОДДЕРЖКА ПРОГРАМНОГО ОБЕСПЕЧЕНИЯ", "ПОСТАВКА ОС АСТРА",
+	"ПОСТАВКА СЗИ", "ПОСТАВКА СУБД", "ПОСТАВКА САПР КОМПАС", "ПОДДЕРЖКА ВКС",
+}
+
+// Plain subjects, some with a look-alike word, that a "no" may prove.
+var everydaySubjectNames = []string{
+	"Сопровождение автомобилей", "Обслуживание лифтов", "Система вентиляции", "Ремонт системы отопления",
+	"Ключи гаечные", "Электронные весы", "Программа обучения водителей", "Передача электроэнергии",
+	"Подписка на газеты", "Гарантийный ремонт автомобиля", "Банковская гарантия", "Ремонт доменной печи",
+	"Поставка сайдинга", "Изготовление ключей", "Поставка продуктов питания", "Ремонт кровли здания",
+	"Поставка бензина АИ-92 для УАЗ", "Поставка шин для КАМАЗ", "Поставка АКБ", "Поставка СИЗ",
+	"ПОСТАВКА ТБО КОНТЕЙНЕРОВ", "Поставка ПЦР тест-систем ИФА", "Поставка СИП 4х16", "Поставка ДТ для КРС",
+}
+
+func TestSoftwareLikeSubjectsAreNeverNoQuotes(t *testing.T) {
+	for _, name := range softwareLikeSubjectNames {
+		require.False(t, describesNonSoftwareSubject(name), name)
+		set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: name},
+		}}
+		facts := ApplyFindings(unknownSoftware("1"), set, noFinding("e1", name, "1"))
+		require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict, name)
+	}
+}
+
+func TestEverydaySubjectsAreAcceptedAsNoQuotes(t *testing.T) {
+	for _, name := range everydaySubjectNames {
+		require.True(t, describesNonSoftwareSubject(name), name)
+		set := EvidenceSet{Complete: true, Fragments: []EvidenceFragment{
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: name},
+		}}
+		facts := ApplyFindings(unknownSoftware("1"), set, noFinding("e1", name, "1"))
+		require.Equal(t, entities.QualificationNo, facts.Conditions[softwareIndex].Verdict, name)
+	}
+}
+
+// A marker anywhere in the text of the lot (title, subject, any position or description) rejects
+// a "no" whose own quote is harmless.
+func TestSubjectMarkerAnywhereInTheLotText(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fragments []EvidenceFragment
+	}{
+		{"description of the position", []EvidenceFragment{
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Поставка ноутбуков\nс ОС Windows 11 Pro"}}},
+		{"another position", []EvidenceFragment{
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Поставка камер"},
+			{ID: "e2", Source: "card.lots.items", LotID: "1", Text: "Камера\nПО Macroscop"}}},
+		{"the card title", []EvidenceFragment{
+			{ID: "e0", Source: "card.title", Text: "Сопровождение СБИС и поставка бумаги"},
+			{ID: "e1", Source: "card.lots.items", LotID: "1", Text: "Поставка бумаги"}}},
+	} {
+		set := EvidenceSet{Complete: true, Fragments: tc.fragments}
+		quote := map[string]string{
+			"description of the position": "Поставка ноутбуков", "another position": "Поставка камер",
+			"the card title": "Поставка бумаги",
+		}[tc.name]
+		finding := noFinding("e1", quote, "1")
+		facts := ApplyFindings(unknownSoftware("1"), set, finding)
+		require.Equal(t, entities.QualificationUnknown, facts.Conditions[softwareIndex].Verdict, tc.name)
+		require.Equal(t, quoteRejectedMarker, SubjectNoQuoteRejection(finding[0], set), tc.name)
+	}
 }
