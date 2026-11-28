@@ -269,7 +269,7 @@ func (s *Storage) PrepareTenderListProjection(
 			Index: settings.Index, MatchingPipeline: settings.MatchingPipeline, MatchingScope: scope, Prepared: true,
 		}
 		if !forceBatch && err == nil && current.Prepared {
-			if refreshErr := s.refreshTenderListProjectionRows(ctx, desired, nil); refreshErr != nil {
+			if refreshErr := s.refreshTenderListProjectionForSettings(ctx, current, desired, force); refreshErr != nil {
 				return refreshErr
 			}
 			_, updateErr := s.connection(ctx).ExecContext(ctx, `
@@ -302,6 +302,23 @@ func (s *Storage) PrepareTenderListProjection(
 		return nil
 	})
 	return needed, err
+}
+
+func (s *Storage) refreshTenderListProjectionForSettings(
+	ctx context.Context,
+	current, desired tenderListProjectionSettings,
+	force bool,
+) error {
+
+	if force || current.QualificationVersion != desired.QualificationVersion {
+		return s.refreshTenderListProjectionRows(ctx, desired, nil, nil)
+	}
+	if current.MatchingScope == desired.MatchingScope {
+		return nil
+	}
+
+	// Match writers update the projection with each root change. Only lots in either scope can gain or lose match data.
+	return s.refreshTenderListProjectionRows(ctx, desired, nil, []string{current.MatchingScope, desired.MatchingScope})
 }
 
 func (s *Storage) CompleteTenderListProjection(
@@ -424,18 +441,32 @@ func (s *Storage) refreshTenderListProjection(ctx context.Context, key entities.
 	if err != nil {
 		return fmt.Errorf("reading tender list projection settings: %w", err)
 	}
-	return s.refreshTenderListProjectionRows(ctx, settings, &key)
+	return s.refreshTenderListProjectionRows(ctx, settings, &key, nil)
 }
 
 func (s *Storage) refreshTenderListProjectionRows(
 	ctx context.Context,
 	settings tenderListProjectionSettings,
 	key *entities.ProcurementKey,
+	matchingScopes []string,
 ) error {
 
 	db := s.connection(ctx)
 	var rows []tenderListProjectionRow
-	query := `
+	var prefix string
+	var args []any
+	source := `FROM procurement_list_unit u JOIN procurement p USING(source,external_id)`
+	if len(matchingScopes) != 0 {
+		prefix = `WITH affected AS (
+			SELECT source,external_id,lot FROM procurement_match WHERE scope=ANY(?::STRING[])
+		)`
+		args = append(args, matchingScopes)
+		// Point lookups keep unrelated procurement writes out of the scope switch's transaction.
+		source = `FROM affected a
+			INNER LOOKUP JOIN procurement_list_unit u ON (u.source,u.external_id,u.lot)=(a.source,a.external_id,a.lot)
+			INNER LOOKUP JOIN procurement p ON (p.source,p.external_id)=(u.source,u.external_id)`
+	}
+	query := prefix + `
 		SELECT u.source,u.external_id,u.lot,p.status AS procurement_status,
 			(p.analysis_pending IS DISTINCT FROM false) AS analysis_pending,
 			(q.source IS NOT NULL) AS qualification_present,
@@ -450,15 +481,14 @@ func (s *Storage) refreshTenderListProjectionRows(
 				JOIN catalog_products product ON product.product_id=ids.product_id
 				WHERE product.vendor_slug<>'' ORDER BY product.vendor_slug)) AS list_vendors,
 			u.contract_format,u.has_tech_spec,u.published_unix_nano,p.last_seen,u.lot_number
-		FROM procurement_list_unit u
-		JOIN procurement p USING(source,external_id)
-		LEFT JOIN procurement_qualification q USING(source,external_id)
+		` + source + `
+		LEFT JOIN procurement_qualification q ON (q.source,q.external_id)=(u.source,u.external_id)
 		LEFT JOIN procurement_match m ON
 			(m.source,m.external_id,m.lot)=(u.source,u.external_id,u.lot) AND m.scope=?
 		LEFT JOIN procurement_match_work root ON
 			(root.source,root.external_id,root.lot,root.unit)=(m.source,m.external_id,m.lot,'')
 		WHERE true`
-	args := []any{settings.QualificationVersion, settings.MatchingScope}
+	args = append(args, settings.QualificationVersion, settings.MatchingScope)
 	if key != nil {
 		query += ` AND (u.source,u.external_id)=(?,?)`
 		args = append(args, key.Source, key.ExternalID)
