@@ -223,3 +223,46 @@ func TestRegistryRejectsMalformedAndConflictingEmptyTotals(t *testing.T) {
 		require.NotEmpty(t, page.Raw)
 	}
 }
+
+func TestRegistryValidatesUnpaginatedSinglePage(t *testing.T) {
+	const emptyPager = `<div class="mte-grid-paginator"><ul class="pagination pull-left"></ul></div>`
+	for _, tc := range []struct {
+		name  string
+		total int
+		pager string
+		valid bool
+	}{
+		{name: "single page", total: 1, pager: emptyPager, valid: true},
+		{name: "missing rows", total: 2, pager: emptyPager},
+		{name: "missing navigation", total: 11, pager: emptyPager},
+		{name: "different page", total: 1, pager: `<div class="mte-grid-paginator"><li class="active">2</li></div>`},
+		{
+			name: "contradictory second pager", total: 1, pager: emptyPager +
+				`<div class="mte-grid-paginator"><ul class="pagination"><li><a href="?page=2">→</a></li></ul></div>`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `<div class="mte-grid"><table><tr>
+					<td class="row-publication_datetime">15.11.2026 10:00:00<span class="tz">(MSK+00:00)</span></td>
+					<td><a href="/44/procedure/zmo/1">Example</a></td></tr></table>
+					<span class="input-group-addon">Всего: %d</span>
+					<div class="mte-grid-paginator"></div>%s</div>`, tc.total, tc.pager)
+			}))
+			t.Cleanup(server.Close)
+			endpoint, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			page, err := New(server.Client(), endpoint).List(t.Context(), source.ListQuery{})
+			require.NotEmpty(t, page.Raw)
+			if tc.valid {
+				require.NoError(t, err)
+				require.True(t, page.End)
+				require.Len(t, page.Observations, 1)
+			} else {
+				require.Error(t, err)
+				require.False(t, page.End)
+				require.Empty(t, page.Observations)
+			}
+		})
+	}
+}
