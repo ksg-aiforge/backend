@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ type tenderReader struct {
 	found      bool
 	err        error
 	userName   string
+	feed       []manager.TenderFeedEntry
 	exportRows []manager.TenderExportRow
 }
 
@@ -51,6 +53,66 @@ func (r *tenderReader) List(
 
 func (r *tenderReader) Get(context.Context, time.Time, string) (manager.TenderDetail, bool, error) {
 	return r.detail, r.found, r.err
+}
+
+func (r *tenderReader) ListComments(
+	_ context.Context, _ time.Time, id string,
+) ([]manager.TenderFeedEntry, bool, error) {
+
+	return r.feed, id == "id-1", nil
+}
+
+func (r *tenderReader) AddComment(
+	_ context.Context, now time.Time, id, text, author string,
+) (manager.TenderDetail, bool, error) {
+
+	if id != "id-1" {
+		return manager.TenderDetail{}, false, nil
+	}
+	r.feed = append(r.feed, manager.TenderFeedEntry{
+		ID: "comment-1", Kind: "comment", AuthorName: author, CreatedAt: now, Text: text,
+	})
+	r.detail.CommentsCount = len(r.feed)
+	return r.detail, true, nil
+}
+
+func TestTenderCommentsGatewayReadsFeedAndReturnsUpdatedCount(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	reader := &tenderReader{detail: manager.TenderDetail{
+		TenderSummary: transportSummary(now),
+		Now:           now,
+	}}
+	_, handler := testTenderHandler(t, reader, now)
+	const commentsPath = "/api/v1/tenders/id-1/comments"
+	const missingPath = "/api/v1/tenders/missing/comments"
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-User-Name", url.QueryEscape("Иван Иванов"))
+		result := httptest.NewRecorder()
+		handler.ServeHTTP(result, req)
+		return result
+	}
+
+	empty := request(http.MethodGet, commentsPath, "")
+	require.Equal(t, http.StatusOK, empty.Code)
+	require.JSONEq(t, `{"items":[]}`, empty.Body.String())
+	require.Equal(t, http.StatusNotFound, request(http.MethodGet, missingPath, "").Code)
+	require.Equal(t, http.StatusBadRequest, request(http.MethodPost, commentsPath, `{"text":"   "}`).Code)
+	require.Equal(t, http.StatusNotFound, request(http.MethodPost, missingPath, `{"text":"test"}`).Code)
+
+	created := request(http.MethodPost, commentsPath, `{"text":"  Проверить лицензию  "}`)
+	require.Equal(t, http.StatusOK, created.Code, created.Body.String())
+	reply := decodeJSON(t, io.NopCloser(created.Body))
+	require.InDelta(t, 1, reply["commentsCount"], 0)
+	require.Empty(t, reply["comments"])
+
+	feed := request(http.MethodGet, commentsPath, "")
+	require.Equal(t, http.StatusOK, feed.Code)
+	require.JSONEq(t, `{"items":[{
+        "id":"comment-1","kind":"comment","authorName":"Иван Иванов",
+        "createdAt":"2026-11-28T12:00:00Z","text":"Проверить лицензию"
+    }]}`, feed.Body.String())
 }
 
 func TestTenderGatewayUsesGeneratedRoutesAndFrontendJSON(t *testing.T) {
@@ -196,7 +258,6 @@ func TestTenderHandlerSeparatesStubsUnknownRoutesAndCORS(t *testing.T) {
 		path   string
 	}{
 		{http.MethodPost, "/api/v1/tenders/id/status"},
-		{http.MethodPost, "/api/v1/tenders/id/comments"},
 		{http.MethodPatch, "/api/v1/tenders/id/comments/comment"},
 		{http.MethodDelete, "/api/v1/tenders/id/comments/comment"},
 		{http.MethodPut, "/api/v1/tenders/id/proposal"},
