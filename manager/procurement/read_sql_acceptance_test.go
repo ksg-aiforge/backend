@@ -368,13 +368,14 @@ func TestTenderListSQLReadsSourcesDuringPageSave(t *testing.T) {
 	completed := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	_, err := db.ExecContext(ctx, `
 		INSERT INTO procurement_source_state (source, first_completed, completed_through, last_poll_error)
-		VALUES ('clickmarket', true, $1, 'http_503');
+		VALUES ('clickmarket', true, $1, 'http_503'), ('rts', false, NULL, 'timeout');
 	`, completed)
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, `
-		INSERT INTO procurement (source, external_id, number, summary, status)
-		VALUES ('clickmarket', 'held', 'old', '{}'::JSONB, 'closed')
-	`)
+		INSERT INTO procurement (source, external_id, number, summary, status, last_seen)
+		VALUES ('clickmarket', 'held', 'old', '{}'::JSONB, 'closed', now()),
+		       ('rts', 'held', 'old', '{}'::JSONB, 'closed', $1)
+	`, completed.Add(time.Hour))
 	require.NoError(t, err)
 	poll, err := store.BeginProcurementPoll(ctx, "clickmarket", entities.ProcurementPollIncremental)
 	require.NoError(t, err)
@@ -403,7 +404,7 @@ func TestTenderListSQLReadsSourcesDuringPageSave(t *testing.T) {
 	require.NoError(t, err)
 	_, err = holder.ExecContext(ctx, `
 		UPDATE procurement SET last_seen=last_seen+INTERVAL '1 second'
-		WHERE (source,external_id)=('clickmarket','held')
+		WHERE (source,external_id) IN (('clickmarket','held'),('rts','held'))
 	`)
 	require.NoError(t, err)
 
@@ -447,8 +448,11 @@ func TestTenderListSQLReadsSourcesDuringPageSave(t *testing.T) {
 	require.NoError(t, err, "source state should be readable while the page waits on a procurement row")
 	require.Empty(t, list.Items)
 	require.Equal(t, completed, list.UpdatedAt)
-	storedError := "http_503"
-	require.Equal(t, []TenderSourceStatus{{Source: "click", Error: &storedError}}, list.Sources)
+	clickError, rtsError := "http_503", "timeout"
+	require.Equal(t, []TenderSourceStatus{
+		{Source: "click", Error: &clickError},
+		{Source: "rts", Error: &rtsError},
+	}, list.Sources)
 	select {
 	case writerErr := <-done:
 		t.Fatalf("page writer finished before the held row was released: %v", writerErr)
