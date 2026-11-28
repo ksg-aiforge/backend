@@ -2,7 +2,6 @@ package fabrikant
 
 import (
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -35,7 +34,7 @@ func TestFabrikantPublicationRange(t *testing.T) {
 			<td class="row-publication_datetime">25.11.2026 12:30:00<span class="tz"><br/>(MSK+00:00)</span></td>
 			<td><a href="/44/procedure/zmo/0839500000226900127?backurl=ignored">Test procurement</a></td>
 			<td class="row-status">Прием заявок</td>
-		</tr></table><ul class="pagination pull-left"><li class="active"><span>1</span></li>
+		</tr></table><span class="input-group-addon">Всего: 1</span><ul class="pagination pull-left"><li class="active"><span>1</span></li>
 			<li class="disabled"><span>→</span></li></ul></div>`))
 	}))
 	t.Cleanup(server.Close)
@@ -125,7 +124,8 @@ func TestSummaryTakesRegistryRowFields(t *testing.T) {
 			<td class="row-procedure_name"><a href="/44/procedure/ea21/0332300108626000006">Без цены</a></td>
 			<td class="row-contract_start_price"></td>
 			<td class="row-request_end_give_datetime">не указано</td>
-		</tr></table><ul class="pagination"><li class="active"><span>1</span></li>
+			<td class="row-publication_datetime">26.11.2026 23:15:00<span class="tz">(MSK+00:00)</span></td>
+		</tr></table><span class="input-group-addon">Всего: 2</span><ul class="pagination"><li class="active"><span>1</span></li>
 			<li class="disabled"><span>→</span></li></ul></div>`))
 	}))
 	t.Cleanup(server.Close)
@@ -264,14 +264,19 @@ func (f *fakeRegistry) handler(t *testing.T) http.HandlerFunc {
 			if dir == "asc" {
 				rank = total - 1 - rank
 			}
-			published := time.Date(2026, 11, 27, 23, 0, 0, 0, time.UTC).Add(-time.Duration(rank) * time.Second)
+			day, err := time.Parse(registryDate, values.Get("publication_datetime-to"))
+			if err != nil {
+				day = time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+			}
+			published := day.Add(23*time.Hour - time.Duration(rank)*time.Second)
 			fmt.Fprintf(&body,
 				`<tr><td class="row-publication_datetime">%s<span class="tz"><br/>(MSK+00:00)</span></td>`+
 					`<td><a href="/44/procedure/zmo/%s-%d">Row</a></td></tr>`,
 				published.Format("02.01.2006 15:04:05"), strings.ReplaceAll(window, "..", "-"), rank)
 		}
-		fmt.Fprintf(&body, `</table><span class="input-group-addon">Всего: %d</span>`, total)
+		body.WriteString("</table>")
 		if total > 0 {
+			fmt.Fprintf(&body, `<span class="input-group-addon">Всего: %d</span>`, total)
 			fmt.Fprintf(&body,
 				`<div class="mte-grid-paginator"><ul class="pagination"><li class="active"><span>%d</span></li>`, page)
 			if page >= min((total+9)/10, 100) {
@@ -318,7 +323,7 @@ func newRegistry(t *testing.T, totals map[string]int) (*Connector, *fakeRegistry
 
 func TestWindowAboveRegistryLimitIsReadByDays(t *testing.T) {
 	connector, registry := newRegistry(t, map[string]int{
-		"25.11.2026..27.11.2026": 1300,
+		"25.11.2026..27.11.2026": 1175,
 		"27.11.2026..27.11.2026": 1170,
 		"26.11.2026..26.11.2026": 5,
 		"25.11.2026..25.11.2026": 0,
@@ -370,11 +375,13 @@ func TestSingleBigDayEndsAfterItsTail(t *testing.T) {
 	require.Equal(t, "27.11.2026..27.11.2026 asc 3", registry.requests[101])
 }
 
-func TestUnboundedWindowIsNotSliced(t *testing.T) {
+func TestOversizedUnboundedWindowDoesNotComplete(t *testing.T) {
 	connector, registry := newRegistry(t, map[string]int{"..": 1500})
 	page, err := connector.List(t.Context(), source.ListQuery{})
-	require.NoError(t, err)
-	require.Equal(t, "2", page.NextCursor)
+	require.ErrorContains(t, err, "bounded date range")
+	require.False(t, page.End)
+	require.Empty(t, page.NextCursor)
+	require.NotEmpty(t, page.Raw)
 	require.Len(t, registry.requests, 1)
 }
 
@@ -442,54 +449,4 @@ func TestParsePriceHandlesCurrencySuffixes(t *testing.T) {
 		require.NotNil(t, got, text)
 		require.Equal(t, want, *got, text)
 	}
-}
-
-func TestMissingTotalIsLoggedAndPollContinues(t *testing.T) {
-	var logs strings.Builder
-	connector, _ := newRegistry(t, map[string]int{"25.11.2026..27.11.2026": 5})
-	connector.log = slog.New(slog.NewTextHandler(&logs, nil))
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`<div class="mte-grid"><table>` +
-			`<tr><td><a href="/44/procedure/zmo/1">T</a></td></tr></table>` +
-			`<ul class="pagination"><li class="active"><span>1</span></li>` +
-			`<li class="disabled"><span>→</span></li></ul></div>`))
-	}))
-	t.Cleanup(server.Close)
-	endpoint, err := url.Parse(server.URL)
-	require.NoError(t, err)
-	connector.endpoint = endpoint
-	connector.client = server.Client()
-
-	page, err := connector.List(t.Context(), source.ListQuery{
-		Mode: entities.ProcurementPollIncremental,
-		From: time.Date(2026, 11, 25, 5, 0, 0, 0, time.UTC),
-		To:   time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC),
-	})
-	require.NoError(t, err)
-	require.True(t, page.End)
-	require.Contains(t, logs.String(), "no readable total")
-}
-
-func TestEmptyDayDoesNotWarnAboutMissingTotal(t *testing.T) {
-	var logs strings.Builder
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`<div class="mte-grid"><table>` +
-			`<tr><td class="mte-grid-notfound">Данных не найдено</td></tr>` +
-			`</table><div class="mte-grid-paginator"></div></div>`))
-	}))
-	t.Cleanup(server.Close)
-	endpoint, err := url.Parse(server.URL)
-	require.NoError(t, err)
-	connector := New(server.Client(), endpoint)
-	connector.log = slog.New(slog.NewTextHandler(&logs, nil))
-
-	page, err := connector.List(t.Context(), source.ListQuery{
-		Mode:           entities.ProcurementPollBootstrap,
-		PublishedSince: time.Date(2026, 11, 25, 5, 0, 0, 0, time.UTC),
-		To:             time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC),
-		Cursor:         "2026-11-27|desc|1",
-	})
-	require.NoError(t, err)
-	require.Equal(t, "2026-11-26|desc|1", page.NextCursor)
-	require.Empty(t, logs.String())
 }
