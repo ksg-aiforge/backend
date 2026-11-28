@@ -121,7 +121,7 @@ func NewSubjectClassifier(
 	if system == "" {
 		return nil, errors.New("subject classifier prompt is empty")
 	}
-	identity := fmt.Sprintf("subject-first-v2\x00%s\x00%s\x00%q\x00%d\x00%s\x00%s",
+	identity := fmt.Sprintf("subject-first-v3\x00%s\x00%s\x00%q\x00%d\x00%s\x00%s",
 		ProviderOpenRouter, model, effort, settings.MaxTokens, system, subjectSchema)
 	if settings.PriceInputPer1M < 0 || settings.PriceOutputPer1M < 0 {
 		return nil, errors.New("subject classifier prices cannot be negative")
@@ -674,21 +674,27 @@ func quoteText(verdict entities.QualificationVerdict, quote string) string {
 	return quote
 }
 
-// genericSubjectWord reports the words of a general title ("Оказание услуг", "Поставка товара").
-// A "no" quote needs at least one word that is not among them (and not a bare number).
+var genericSubjectInflection = regexp.MustCompile(
+	`^(?:(?:оказани|выполнени|приобретени|проведени|осуществлени)(?:е|я|ю|ем|и)|` +
+		`организаци(?:я|и|ю|ей|ею|й|ям|ями|ях)|` +
+		`комплекс(?:а|у|ом|е|ы|ов|ам|ами|ах)?|` +
+		`(?:полн|комплексн|необходим|разов|проч|различн|сопутствующ)` +
+		`(?:ый|ой|ий|ая|яя|ое|ее|ые|ие|ого|его|ому|ему|ую|юю|ою|ею|ей|ым|им|ыми|ими|ых|их|ом|ем))$`)
+
+// Generic procurement actions, quantities and modifiers do not identify what is being bought.
 func genericSubjectWord(word string) bool {
 	switch word {
-	case "оказание", "оказания", "оказанию", "оказанием", "услуг", "услуги", "услуга", "услугу", "услуге",
-		"услугам", "услугами", "услугах", "выполнение", "выполнения", "выполнению", "выполнением",
-		"работ", "работы", "работа", "работу", "работам", "работами", "работах", "поставка", "поставки",
+	case "услуг", "услуги", "услуга", "услугу", "услуге", "услугой", "услугам", "услугами", "услугах",
+		"работ", "работы", "работа", "работу", "работе", "работой", "работам", "работами", "работах", "поставка", "поставки",
 		"поставку", "поставке", "поставкой", "товар", "товара", "товаров", "товары", "товару", "товарам",
 		"товарами", "товарах", "продукции", "продукция", "продукцию", "продукцией", "закупка", "закупки",
-		"закупку", "закупке", "закупок", "приобретение", "приобретения", "приобретению", "приобретением",
-		"для", "нужд", "нужды", "по", "на", "и", "в", "из", "года", "год", "г", "лот", "лота", "заказчика",
-		"организации", "учреждения", "предприятия", "разовая", "разовой":
+		"закупку", "закупке", "закупкой", "закупок",
+		"для", "нужд", "нужды", "по", "на", "и", "в", "во", "из", "с", "со", "к", "ко", "о", "об",
+		"от", "до", "без", "при", "под", "над", "между", "или", "либо",
+		"года", "год", "г", "лот", "лота", "заказчика", "учреждения", "предприятия":
 		return true
 	default:
-		return false
+		return genericSubjectInflection.MatchString(word)
 	}
 }
 
@@ -730,12 +736,17 @@ var subjectBoilerplateTail = regexp.MustCompile(
 	`(?:^| )(?:(?:в соответствии с|согласно|на основании|в рамках|по) ` +
 		`(?:тз|техническ\S* задан\S*|документац\S*|спецификац\S*|заявк\S*|договор\S*)|для нужд)(?: |$).*$`)
 
+const informationSystemPhrase = `информационн\S*(?: \S+){0,2} систем\S*`
+
+var informationSystemSubject = regexp.MustCompile(`(?:^| )` + informationSystemPhrase + `(?: |$)`)
+
 func hasConcreteSubject(line string) bool {
 	line = stripSubjectQuote(line)
 	if subject, _ := labeledSubject(normalized(line)); subject != "" {
 		line = subject
 	}
-	return !placeholderSubject(line) && hasSubjectWord(subjectBoilerplateTail.ReplaceAllString(subjectLoose(line), ""))
+	subject := subjectBoilerplateTail.ReplaceAllString(subjectLoose(line), "")
+	return !placeholderSubject(line) && !informationSystemSubject.MatchString(subject) && hasSubjectWord(subject)
 }
 
 // subjectSoftwareMarkers are explicit IT markers in the loose form of a text (lower case, words
@@ -748,7 +759,7 @@ var subjectSoftwareMarkers = regexp.MustCompile(`(?:^| )(?:` + strings.Join([]st
 	`документооборот\S*`, `облачн\S*`, `консультантплюс`, `консультант плюс`, `консультант(?:а|у|ом)?`,
 	`гарант(?:а|у|ом|е)?`, `справочно правов\S*`, `электронн\S* подпис\S*`, `подпис\S* электронн\S*`,
 	`ключ\S* активаци\S*`, `криптопро`, `доменн\S* им\S*`, `домен(?:а|ов|ы|у|ом)?`,
-	`информационн\S*(?: \S+){0,2} систем\S*`, `информационн\S* ресурс\S*`, `автоматизированн\S*`,
+	informationSystemPhrase, `информационн\S* ресурс\S*`, `автоматизированн\S*`,
 	`справочн\S*(?: \S+){0,2} систем\S*`, `электронн\S* журнал\S*`, `библиотечн\S*`, `торгов\S* площадк\S*`,
 	`доступ\S* к систем\S*`, `приложени\S*`, `портал\S*`, `веб\S*`, `виртуальн\S*`, `конфигурац\S*`,
 	`нейросет\S*`, `дата центр\S*`, `колокац\S*`, `телефони\S*`, `рутокен\S*`, `ред ос`, `мой ?офис\S*`,

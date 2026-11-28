@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -15,8 +16,9 @@ import (
 )
 
 type subjectFirstResetStub struct {
-	planned storage.SubjectFirstRequeueEntry
-	applied []storage.SubjectFirstRequeueEntry
+	planned    storage.SubjectFirstRequeueEntry
+	applied    []storage.SubjectFirstRequeueEntry
+	previewErr error
 }
 
 func (s *subjectFirstResetStub) PreviewSubjectFirstRequeue(
@@ -26,7 +28,7 @@ func (s *subjectFirstResetStub) PreviewSubjectFirstRequeue(
 	if key == s.planned.Key && pipeline == s.planned.PipelineVersion && subjectVersion == s.planned.SubjectVersion {
 		return s.planned, storage.SubjectFirstRequeueReady, nil
 	}
-	return storage.SubjectFirstRequeueEntry{}, storage.SubjectFirstRequeueUnmarked, nil
+	return storage.SubjectFirstRequeueEntry{}, storage.SubjectFirstRequeueUnmarked, s.previewErr
 }
 
 func (s *subjectFirstResetStub) RequeueSubjectFirst(
@@ -51,6 +53,17 @@ func TestSubjectFirstRequeueWritesOnlyManifestToPreviewOutput(t *testing.T) {
 	require.ErrorIs(t, decoder.Decode(&got), io.EOF)
 	require.Contains(t, diagnostics.String(), "no_matching_subject_result")
 	require.Empty(t, store.applied)
+}
+
+func TestSubjectFirstRequeueDiscardsPreviewOnLateError(t *testing.T) {
+	entry := subjectFirstTestEntry()
+	previewErr := errors.New("preview unavailable")
+	store := &subjectFirstResetStub{planned: entry, previewErr: previewErr}
+	var manifest bytes.Buffer
+	keys := []entities.ProcurementKey{entry.Key, {Source: "test", ExternalID: "unavailable"}}
+	require.ErrorIs(t, previewSubjectFirstRequeue(t.Context(), store, keys, entry.PipelineVersion, entry.SubjectVersion,
+		&manifest, io.Discard), previewErr)
+	require.Empty(t, manifest.String())
 }
 
 func TestSubjectFirstRequeueChecksWholeManifestBeforeApply(t *testing.T) {

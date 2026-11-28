@@ -1045,13 +1045,22 @@ func TestSubjectFirstDoesNotExcludeAmbiguousLots(t *testing.T) {
 }
 
 func TestSubjectFirstFallbackRejectsGenericTitle(t *testing.T) {
-	m, _ := subjectFirstFallbackManager(undecidedSubject, commonNoByTitle, "", false)
-	input := subjectFirstInput("tektorg", "generic")
-	input.Card.Lots[0].Items = nil
-	result, retry := m.qualifyUnit(t.Context(), input, nil)
-	require.False(t, retry)
-	require.Equal(t, entities.QualificationUnknown, result.Conditions[0].Verdict)
-	require.Equal(t, entities.QualificationUnverifiedFinding, result.Conditions[0].ReasonCode)
+	for _, title := range []string{
+		"Оказание услуг", "Оказание услуг с предоставлением доступа", "Оказание комплекса услуг",
+		"Проведение работ", "Организация работ", "Оказание полного комплекса услуг",
+		"Оказание комплексных услуг", "Комплексное оказание услуг", "Оказание прочей услуги",
+		"Оказание сопутствующей услуги", "Единая информационная система",
+	} {
+		t.Run(title, func(t *testing.T) {
+			m, _ := subjectFirstFallbackManager(undecidedSubject, commonNoByTitle, "", false)
+			input := subjectFirstInput("tektorg", "generic")
+			input.Card.Title, input.Card.Lots = title, nil
+			result, retry := m.qualifyUnit(t.Context(), input, nil)
+			require.False(t, retry)
+			require.Equal(t, entities.QualificationUnknown, result.Conditions[0].Verdict)
+			require.Equal(t, entities.QualificationUnverifiedFinding, result.Conditions[0].ReasonCode)
+		})
+	}
 }
 
 func TestSubjectFirstUsesLotNameWhenItIsTheOnlyEvidence(t *testing.T) {

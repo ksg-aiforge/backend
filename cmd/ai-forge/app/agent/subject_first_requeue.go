@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -176,7 +177,8 @@ func previewSubjectFirstRequeue(
 	pipeline, subjectVersion string, manifest, diagnostics io.Writer,
 ) error {
 
-	encoder := json.NewEncoder(manifest)
+	var pending bytes.Buffer
+	encoder := json.NewEncoder(&pending)
 	for _, key := range keys {
 		entry, status, err := store.PreviewSubjectFirstRequeue(ctx, key, pipeline, subjectVersion)
 		if err != nil {
@@ -189,8 +191,11 @@ func previewSubjectFirstRequeue(
 			continue
 		}
 		if err = encoder.Encode(entry); err != nil {
-			return fmt.Errorf("writing requeue manifest: %w", err)
+			return fmt.Errorf("encoding requeue manifest: %w", err)
 		}
+	}
+	if _, err := pending.WriteTo(manifest); err != nil {
+		return fmt.Errorf("writing requeue manifest: %w", err)
 	}
 	return nil
 }
