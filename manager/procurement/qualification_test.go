@@ -910,3 +910,59 @@ func (infoClassifier) Classify(
 	estimate := 0.0012
 	return nil, qualification.ModelUsage{Model: "test-model", CostEstimate: &estimate}, nil
 }
+
+func TestSubjectFirstCardShapesWithLotsAndDocuments(t *testing.T) {
+	paper := func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+		return subjectFinding(req, entities.QualificationNo, "Бумага офисная А4"), nil
+	}
+	build := func(id string) entities.QualificationInput {
+		input := subjectFirstInputWithDocument(id)
+		input.Card.Title = "Оказание услуг"
+		input.Card.Lots[0].Subject = "Поставка бумаги"
+		input.Card.Lots[0].Items = []entities.ProcurementItem{{Name: "Бумага офисная А4"}}
+		return input
+	}
+	for name, tc := range map[string]struct {
+		text    string
+		limited bool
+		state   entities.QualificationState
+		verdict entities.QualificationVerdict
+	}{
+		"readable specification without software": {"Бумага, 500 листов", false,
+			entities.QualificationExcluded, entities.QualificationNo},
+		"specification names a license": {"Предмет закупки: Лицензия Kaspersky Endpoint Security", false,
+			entities.QualificationAdmitted, entities.QualificationYes},
+		"unread specification": {"", true, entities.QualificationAdmitted, entities.QualificationUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls subjectFirstCalls
+			m := subjectFirstWithDocument(&calls, paper, tc.text, tc.limited)
+			got, _ := m.qualifyUnit(t.Context(), build("50"), make(map[string]qualification.DocumentText))
+			require.Equal(t, tc.state, got.State)
+			require.Equal(t, tc.verdict, got.Conditions[0].Verdict)
+		})
+	}
+
+	t.Run("several lots, only one has an unread specification", func(t *testing.T) {
+		input := multiLotInput("51", 2)
+		input.Documents = []entities.QualificationDocument{{
+			File: entities.ProcurementFile{ID: "tz2", Name: "tz2.docx", LotID: "2"}, State: qualificationDocumentReady,
+			Object: &entities.ProcurementObject{SHA256: "tz2"},
+		}}
+		var calls subjectFirstCalls
+		m := subjectFirstWithDocument(
+			&calls,
+			func(req qualification.ModelRequest) ([]qualification.ModelFinding, error) {
+				lot := req.LotID
+				return subjectFinding(req, entities.QualificationNo, "Бумага офисная номер "+lot), nil
+			},
+			"",
+			true,
+		)
+		results, _ := m.qualify(t.Context(), input)
+		require.Len(t, results, 2)
+		require.Equal(t, entities.QualificationExcluded, results[0].State, "lot 1 has no documents of its own")
+		require.Equal(t, entities.QualificationAdmitted, results[1].State)
+		require.Equal(t, entities.QualificationIncompleteSource, results[1].Conditions[0].ReasonCode)
+	})
+}
